@@ -209,6 +209,7 @@ async def import_shipment_from_outgoing_upd(
     outgoing: DiadocOutgoingDocument,
     *,
     our_inn: Optional[str] = None,
+    brand_index: Optional[BrandIndex] = None,
 ) -> dict[str, Any]:
     """Создаёт импортную реализацию по одному исходящему УПД."""
     existing = await session.scalar(
@@ -273,7 +274,8 @@ async def import_shipment_from_outgoing_upd(
 
     matched = 0
     review: list[dict[str, Any]] = []
-    brand_index = await load_brand_index(session)
+    if brand_index is None:
+        brand_index = await load_brand_index(session)
     for line in upd.items:
         if not line.quantity or line.quantity <= 0:
             continue
@@ -447,11 +449,14 @@ async def import_pending_upd_shipments(
         .all()
     )
     result: dict[str, Any] = {"checked": 0, "created": 0, "skipped": {}, "errors": []}
+    brand_index = await load_brand_index(session)
     for outgoing in rows:
         result["checked"] += 1
         try:
             async with session.begin_nested():
-                item = await import_shipment_from_outgoing_upd(session, outgoing, our_inn=our_inn)
+                item = await import_shipment_from_outgoing_upd(
+                    session, outgoing, our_inn=our_inn, brand_index=brand_index
+                )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Shipment import failed for diadoc doc %s", outgoing.id)
             result["errors"].append(f"{outgoing.id}: {exc}"[:300])
