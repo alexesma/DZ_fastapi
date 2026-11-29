@@ -19,17 +19,19 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
+from dz_fastapi.crud.brand import brand_crud
 from dz_fastapi.models.autopart import AutoPart, preprocess_oem_number
+from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.diadoc import DiadocOutgoingDocument
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentItem,
     ShipmentDocumentStatus,
+    StockLot,
     SyncStatus,
 )
 from dz_fastapi.models.partner import Customer
@@ -72,36 +74,59 @@ async def _find_customer(
 
 
 _WORD_RE = re.compile(r"[0-9a-zа-яё]{3,}", re.IGNORECASE)
-MATCH_THRESHOLD = 0.5
+_BRAND_CLEAN_RE = re.compile(r"[^0-9a-zа-яё]+", re.IGNORECASE)
+MIN_BRAND_LEN = 3
 
 
-def _name_tokens(value: Optional[str]) -> set[str]:
-    return {w.lower().replace("ё", "е") for w in _WORD_RE.findall(value or "")}
+def _brand_key(value: Optional[str]) -> str:
+    return _BRAND_CLEAN_RE.sub("", (value or "").lower().replace("ё", "е"))
 
 
-def name_score(upd_name: Optional[str], part_name: Optional[str], brand: Optional[str]) -> float:
-    """Похожесть названия строки УПД на название номенклатуры (0..1).
+class BrandIndex:
+    """Бренды с синонимами: ключ названия -> канонический бренд."""
 
-    Артикулы разных брендов совпадают (21968 у FEBI и у другого бренда), поэтому
-    одного артикула мало: сверяем и слова названия, и упоминание бренда.
-    """
-    a, b = _name_tokens(upd_name), _name_tokens(part_name)
-    if not a or not b:
-        return 0.0
-    common = len(a & b)
-    score = max(common / len(a | b), common / min(len(a), len(b)) * 0.8)
-    if brand and brand.lower() in (upd_name or "").lower():
-        score = min(1.0, score + 0.3)
-    return round(score, 3)
+    def __init__(self, brands: list[Brand]):
+        canonical = brand_crud.build_canonical_brand_map(brands)
+        self.canonical_id: dict[int, int] = {b.id: canonical.get(b.id, b).id for b in brands}
+        self.id_by_key: dict[str, int] = {}
+        for brand in brands:
+            key = _brand_key(brand.name)
+            if len(key) >= MIN_BRAND_LEN:
+                self.id_by_key[key] = self.canonical_id[brand.id]
+
+    def canonical(self, brand_id: Optional[int]) -> Optional[int]:
+        if brand_id is None:
+            return None
+        return self.canonical_id.get(brand_id, brand_id)
+
+    def brands_in_text(self, text: Optional[str]) -> set[int]:
+        """Канонические бренды, названия которых встречаются в тексте строки УПД."""
+        words = {_brand_key(w) for w in _WORD_RE.findall(text or "")}
+        found = {self.id_by_key[w] for w in words if w in self.id_by_key}
+        compact = _brand_key(text)
+        for key, brand_id in self.id_by_key.items():
+            if len(key) >= 4 and key in compact:
+                found.add(brand_id)
+        return found
+
+
+async def load_brand_index(session: AsyncSession) -> BrandIndex:
+    return BrandIndex(await brand_crud.get_multi_with_synonyms(session))
 
 
 async def _find_autopart(
-    session: AsyncSession, article: Optional[str], name: Optional[str]
+    session: AsyncSession,
+    article: Optional[str],
+    name: Optional[str],
+    brands: BrandIndex,
 ) -> tuple[Optional[int], Optional[str]]:
-    """Номенклатура по артикулу УПД; при нескольких брендах — лучшая по названию.
+    """Номенклатура по артикулу и бренду (с учётом синонимов брендов).
 
-    Если даже лучший кандидат не похож по названию, привязку не делаем:
-    ошибочная связь хуже, чем строка «на сопоставление».
+    Название строки не сопоставляется: оно в 1С свободное. В УПД бренда нет
+    отдельным полем, поэтому ищем его упоминание в тексте строки. Если у
+    артикула один бренд (или все бренды — синонимы друг друга), берём его.
+    Если брендов несколько и по строке не определить, какой из них, привязку
+    не делаем: ошибочная связь хуже, чем строка «на сопоставление».
     """
     if not article:
         return None, None
@@ -111,24 +136,25 @@ async def _find_autopart(
     parts = (
         (
             await session.execute(
-                select(AutoPart)
-                .options(selectinload(AutoPart.brand))
-                .where(AutoPart.oem_number == normalized)
-                .order_by(AutoPart.id)
+                select(AutoPart).where(AutoPart.oem_number == normalized).order_by(AutoPart.id)
             )
         )
         .scalars()
         .all()
     )
-    best: Optional[AutoPart] = None
-    best_score = 0.0
-    for part in parts:
-        score = name_score(name, part.name, part.brand.name if part.brand else None)
-        if score > best_score:
-            best, best_score = part, score
-    if best is None or best_score < MATCH_THRESHOLD:
+    if not parts:
         return None, None
-    return int(best.id), "exact"
+    groups: dict[Optional[int], list[AutoPart]] = {}
+    for part in parts:
+        groups.setdefault(brands.canonical(part.brand_id), []).append(part)
+    if len(groups) > 1:
+        mentioned = brands.brands_in_text(name) & set(groups)
+        if len(mentioned) != 1:
+            return None, None
+        group = groups[next(iter(mentioned))]
+    else:
+        group = next(iter(groups.values()))
+    return int(group[0].id), "exact"
 
 
 def _document_datetime(upd: UpdXmlDocument, outgoing: DiadocOutgoingDocument) -> datetime:
@@ -247,10 +273,13 @@ async def import_shipment_from_outgoing_upd(
 
     matched = 0
     review: list[dict[str, Any]] = []
+    brand_index = await load_brand_index(session)
     for line in upd.items:
         if not line.quantity or line.quantity <= 0:
             continue
-        autopart_id, match = await _find_autopart(session, line.oem_number, line.name)
+        autopart_id, match = await _find_autopart(
+            session, line.oem_number, line.name, brand_index
+        )
         gross_unit = (
             _q2(Decimal(str(line.total_with_vat)) / line.quantity)
             if line.total_with_vat
@@ -309,7 +338,7 @@ async def import_shipment_from_outgoing_upd(
     notes = [f"Сумма УПД с НДС: {total}. Строк в УПД: {len(upd.items)}, сопоставлено: {matched}."]
     if review:
         notes.append(
-            f"На сопоставление: {len(review)} (артикул не найден или название не совпало)."
+            f"На сопоставление: {len(review)} (артикул не найден или бренд не определён)."
         )
     if customer is None:
         notes.append("Клиент не определён по ящику и ИНН покупателя.")
@@ -324,6 +353,68 @@ async def import_shipment_from_outgoing_upd(
         "matched": matched,
         "unmatched": len(review),
     }
+
+
+async def apply_import_gtd_to_lots(
+    session: AsyncSession, *, autopart_ids: Optional[list[int]] = None
+) -> dict[str, int]:
+    """Записывает ГТД из импортных УПД в остатки без ГТД.
+
+    ГТД из старой системы — единственный источник данных по партиям, которые
+    уже оприходованы. Для каждой позиции берётся ГТД самой свежей по дате
+    УПД (остаток обычно из последних партий), заполняются только пустые
+    поля активных партий; уже записанные ГТД не перезаписываются.
+    """
+    query = (
+        select(
+            ShipmentDocumentItem.autopart_id,
+            ShipmentDocumentItem.import_gtd_number,
+            ShipmentDocumentItem.import_country_code,
+            ShipmentDocumentItem.import_country_name,
+        )
+        .join(ShipmentDocument, ShipmentDocument.id == ShipmentDocumentItem.document_id)
+        .where(
+            ShipmentDocument.status == ShipmentDocumentStatus.IMPORTED,
+            ShipmentDocumentItem.autopart_id.is_not(None),
+            ShipmentDocumentItem.import_gtd_number.is_not(None),
+            ShipmentDocumentItem.import_gtd_number != "",
+        )
+        .order_by(ShipmentDocument.doc_date, ShipmentDocumentItem.id)
+    )
+    if autopart_ids is not None:
+        if not autopart_ids:
+            return {"positions": 0, "lots": 0}
+        query = query.where(ShipmentDocumentItem.autopart_id.in_(autopart_ids))
+    latest: dict[int, tuple[str, Optional[str], Optional[str]]] = {}
+    for autopart_id, gtd, country_code, country_name in (await session.execute(query)).all():
+        latest[int(autopart_id)] = (gtd.strip()[:64], country_code, country_name)
+    lots_updated = 0
+    positions = 0
+    for autopart_id, (gtd, country_code, country_name) in latest.items():
+        lots = (
+            (
+                await session.execute(
+                    select(StockLot).where(
+                        StockLot.autopart_id == autopart_id,
+                        StockLot.remaining_quantity > 0,
+                        or_(StockLot.gtd_number.is_(None), StockLot.gtd_number == ""),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not lots:
+            continue
+        positions += 1
+        for lot in lots:
+            lot.gtd_number = gtd
+            if not lot.country_code and country_code:
+                lot.country_code = country_code[:16]
+            if not lot.country_name and country_name:
+                lot.country_name = country_name[:120]
+            lots_updated += 1
+    return {"positions": positions, "lots": lots_updated}
 
 
 async def import_pending_upd_shipments(
@@ -370,6 +461,8 @@ async def import_pending_upd_shipments(
         else:
             reason = item["reason"]
             result["skipped"][reason] = result["skipped"].get(reason, 0) + 1
+    await session.flush()
+    result["gtd"] = await apply_import_gtd_to_lots(session)
     await session.commit()
     return result
 
@@ -412,6 +505,7 @@ async def resolve_review_line(
     shipment.import_review = lines or None
     session.add(shipment)
     await session.flush()
+    await apply_import_gtd_to_lots(session, autopart_ids=[autopart_id])
     return item
 
 

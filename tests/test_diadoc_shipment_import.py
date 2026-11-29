@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from dz_fastapi.core.time import MOSCOW_TZ
 from dz_fastapi.models.autopart import AutoPart, preprocess_oem_number
-from dz_fastapi.models.brand import Brand
+from dz_fastapi.models.brand import Brand, brand_synonyms
 from dz_fastapi.models.diadoc import DiadocOutgoingDocument
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
@@ -169,28 +169,103 @@ async def test_pending_batch_imports_once_and_skips_known(test_session, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_same_article_of_other_product_is_not_linked_and_can_be_matched_by_hand(
-    test_session, tmp_path
-):
-    from dz_fastapi.services.diadoc_shipment_import import name_score, resolve_review_line
+async def test_article_matches_by_brand_synonyms_and_ignores_name(test_session, tmp_path):
+    from dz_fastapi.services.diadoc_shipment_import import _find_autopart, load_brand_index
 
-    # Артикул совпал, но это другая деталь: связывать нельзя.
-    assert name_score("Прокладка клапанной крышки TOYOTA", "С/б заднего рычага W204", "FEBI") < 0.5
-    assert name_score("Фильтр", "Фильтр масляный", "X") >= 0.5
+    main = Brand(name="HYUNDAI-KIA")
+    alias = Brand(name="MOBIS")
+    febi = Brand(name="FEBI")
+    other = Brand(name="LEMFORDER")
+    test_session.add_all([main, alias, febi, other])
+    await test_session.flush()
+    await test_session.execute(
+        brand_synonyms.insert().values(brand_id=main.id, synonym_id=alias.id)
+    )
+    one = AutoPart(brand_id=alias.id, oem_number="214212B030", name="Сальник")
+    feb = AutoPart(brand_id=febi.id, oem_number="21968", name="Рычаг")
+    oth = AutoPart(brand_id=other.id, oem_number="21968", name="Рычаг другой")
+    test_session.add_all([one, feb, oth])
+    await test_session.commit()
+    brands = await load_brand_index(test_session)
+
+    # Единственный бренд: название строки не важно.
+    assert await _find_autopart(test_session, "214212B030", "Кольцо уплотнительное", brands) == (
+        one.id,
+        "exact",
+    )
+    # Несколько брендов и бренд не назван: не угадываем.
+    assert await _find_autopart(test_session, "21968", "Рычаг", brands) == (None, None)
+    # Бренд назван в строке (регистр и знаки не важны).
+    assert await _find_autopart(test_session, "21968", "Рычаг f.e.b.i.", brands) == (
+        feb.id,
+        "exact",
+    )
+    # Артикула нет в каталоге.
+    assert await _find_autopart(test_session, "NOPE-1", "Рычаг FEBI", brands) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_unmatched_line_can_be_matched_by_hand_and_gtd_goes_to_lots(test_session, tmp_path):
+    from dz_fastapi.models.inventory import StockLot
+    from dz_fastapi.services.diadoc_shipment_import import (
+        apply_import_gtd_to_lots,
+        resolve_review_line,
+    )
 
     customer, outgoing = await _setup(test_session, tmp_path)
     brand = (await test_session.execute(select(Brand))).scalars().one()
-    other = AutoPart(brand_id=brand.id, oem_number="UNKNOWN1", name="Совсем другая деталь")
+    other = AutoPart(brand_id=brand.id, oem_number="HAND1", name="Деталь вручную")
     test_session.add(other)
     await test_session.commit()
 
     await import_shipment_from_outgoing_upd(test_session, outgoing, our_inn="7701234567")
     await test_session.commit()
     shipment = (await test_session.execute(select(ShipmentDocument))).scalars().one()
-    assert len(shipment.import_review) == 1  # артикул есть, название не совпало
+    assert len(shipment.import_review) == 1  # артикула UNKNOWN1 нет в каталоге
 
     item = await resolve_review_line(test_session, shipment, index=0, autopart_id=other.id)
     await test_session.commit()
     assert item.import_match == "manual"
     assert item.quantity == 4
     assert shipment.import_review is None
+
+    # ГТД из УПД попадает в активные партии без ГТД и не перезаписывает свои.
+    matched_item = (
+        (
+            await test_session.execute(
+                select(ShipmentDocumentItem).where(
+                    ShipmentDocumentItem.import_gtd_number.is_not(None)
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    assert matched_item.import_gtd_number == "10702070/120626/0011223"
+    part_id = matched_item.autopart_id
+    test_session.add_all(
+        [
+            StockLot(autopart_id=part_id, initial_quantity=3, remaining_quantity=3),
+            StockLot(
+                autopart_id=part_id,
+                initial_quantity=2,
+                remaining_quantity=2,
+                gtd_number="OWN/1",
+            ),
+            StockLot(autopart_id=part_id, initial_quantity=5, remaining_quantity=0),
+        ]
+    )
+    await test_session.commit()
+    result = await apply_import_gtd_to_lots(test_session)
+    await test_session.commit()
+    assert result == {"positions": 1, "lots": 1}
+    lots = (
+        (await test_session.execute(select(StockLot).where(StockLot.autopart_id == part_id)))
+        .scalars()
+        .all()
+    )
+    assert sorted((lot.remaining_quantity, lot.gtd_number) for lot in lots) == [
+        (0, None),
+        (2, "OWN/1"),
+        (3, "10702070/120626/0011223"),
+    ]
