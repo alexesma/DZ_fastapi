@@ -17,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.autopart import StorageLocation
+from dz_fastapi.models.autopart import AutoPartPriceHistory, StorageLocation
 from dz_fastapi.models.inventory import (
     StockByLocation,
     StockDocument,
@@ -28,6 +28,7 @@ from dz_fastapi.models.inventory import (
     SyncStatus,
     Warehouse,
 )
+from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
 from dz_fastapi.services.one_c_outbox import enqueue_stock_document_event
 
 OPENING_REASON = "Начальные остатки (перенос из учётной системы)"
@@ -49,6 +50,52 @@ async def _main_warehouse(
     if warehouse is None:
         raise LookupError("Основной склад не найден")
     return warehouse
+
+
+async def _purchase_price_fallback(
+    session: AsyncSession, autopart_ids: list[int]
+) -> dict[int, Decimal]:
+    """Закупочная цена для позиций без себестоимости в партиях.
+
+    УНФ не проводит оприходование со строкой без цены и суммы. Берём цену
+    последнего проведённого поступления, а если его нет — последнюю
+    положительную цену из истории прайс-листов поставщиков.
+    """
+    prices: dict[int, Decimal] = {}
+    if not autopart_ids:
+        return prices
+    receipt_rows = (
+        await session.execute(
+            select(SupplierReceiptItem.autopart_id, SupplierReceiptItem.price)
+            .join(
+                SupplierReceipt,
+                SupplierReceipt.id == SupplierReceiptItem.receipt_id,
+            )
+            .where(
+                SupplierReceiptItem.autopart_id.in_(autopart_ids),
+                SupplierReceipt.posted_at.is_not(None),
+                SupplierReceiptItem.price > 0,
+            )
+            .order_by(SupplierReceipt.posted_at, SupplierReceiptItem.id)
+        )
+    ).all()
+    for autopart_id, price in receipt_rows:  # поздние перезаписывают ранние
+        prices[int(autopart_id)] = Decimal(price)
+    missing = [a for a in autopart_ids if a not in prices]
+    if missing:
+        history_rows = (
+            await session.execute(
+                select(AutoPartPriceHistory.autopart_id, AutoPartPriceHistory.price)
+                .where(
+                    AutoPartPriceHistory.autopart_id.in_(missing),
+                    AutoPartPriceHistory.price > 0,
+                )
+                .order_by(AutoPartPriceHistory.created_at, AutoPartPriceHistory.id)
+            )
+        ).all()
+        for autopart_id, price in history_rows:
+            prices[int(autopart_id)] = Decimal(price)
+    return prices
 
 
 async def build_opening_rows(
@@ -106,8 +153,16 @@ async def build_opening_rows(
     for autopart_id, cost, gtd, code, cname, qty in lot_rows:
         lots[int(autopart_id)].append([cost, gtd, code, cname, int(qty)])
 
+    no_cost_ids = [
+        a
+        for a in stock
+        if not any(p[0] is not None and p[4] > 0 for p in lots.get(a, []))
+    ]
+    fallback = await _purchase_price_fallback(session, no_cost_ids)
+
     rows: list[dict[str, Any]] = []
     without_cost = 0
+    with_purchase_price = 0
     lots_short = 0
     lots_over = 0
     for autopart_id, total in sorted(stock.items()):
@@ -135,6 +190,9 @@ async def build_opening_rows(
                 continue
             if cost is None:
                 cost = avg
+            if cost is None and autopart_id in fallback:
+                cost = fallback[autopart_id]
+                with_purchase_price += qty
             if cost is None:
                 without_cost += qty
                 cost = Decimal("0")
@@ -157,6 +215,7 @@ async def build_opening_rows(
         "amount": amount,
         "lines_with_gtd": sum(1 for r in rows if r["gtd_number"]),
         "quantity_without_cost": without_cost,
+        "quantity_purchase_price": with_purchase_price,
         "positions_lots_short": lots_short,
         "positions_lots_over": lots_over,
     }

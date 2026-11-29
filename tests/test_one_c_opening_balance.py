@@ -1,13 +1,21 @@
+from datetime import date
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import func, select
 
+from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart, StorageLocation
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.inventory import StockByLocation, StockDocument, Warehouse
+from dz_fastapi.models.partner import (
+    Provider,
+    SupplierReceipt,
+    SupplierReceiptItem,
+)
 from dz_fastapi.services.inventory_stock import reconcile_stock_absolute
 from dz_fastapi.services.one_c_opening_balance import (
+    build_opening_rows,
     create_opening_balance_event,
     preview_opening_balance,
 )
@@ -92,3 +100,45 @@ async def test_opening_balance_event_does_not_change_stock_and_is_single(test_se
         await create_opening_balance_event(
             test_session, document_date=datetime(2026, 11, 21, 9, 0)
         )
+
+
+@pytest.mark.asyncio
+async def test_opening_balance_uses_purchase_price_when_lot_has_no_cost(test_session):
+    main = Warehouse(name="Основной склад")
+    brand = Brand(name="TOYOTA")
+    provider = Provider(name="Поставщик цены")
+    test_session.add_all([main, brand, provider])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=main.id)
+    part = AutoPart(brand_id=brand.id, oem_number="NC1", name="Без цены")
+    bare = AutoPart(brand_id=brand.id, oem_number="NC2", name="Совсем без цены")
+    test_session.add_all([cell, part, bare])
+    await test_session.flush()
+    for item in (part, bare):
+        await reconcile_stock_absolute(
+            test_session,
+            autopart_id=item.id,
+            storage_location_id=cell.id,
+            target_quantity=3,
+            unit_cost=None,
+        )
+    receipt = SupplierReceipt(
+        provider_id=provider.id,
+        document_number="OLD-1",
+        document_date=date(2026, 1, 1),
+        posted_at=now_moscow(),
+        items=[
+            SupplierReceiptItem(
+                autopart_id=part.id, received_quantity=1, price=Decimal("250.00")
+            )
+        ],
+    )
+    test_session.add(receipt)
+    await test_session.commit()
+
+    built = await build_opening_rows(test_session, main)
+    by_part = {r["autopart_id"]: r for r in built["rows"]}
+    assert by_part[part.id]["cost_price"] == Decimal("250.0000")
+    assert by_part[bare.id]["cost_price"] == Decimal("0.0000")
+    assert built["quantity_purchase_price"] == 3
+    assert built["quantity_without_cost"] == 3
