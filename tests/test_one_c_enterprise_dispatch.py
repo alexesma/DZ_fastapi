@@ -539,3 +539,56 @@ async def test_history_audit_lists_placeholder_contracts(test_session):
 
     assert [item["name"] for item in audit["providers_placeholder_contract"]] == ["NEWSUP"]
     assert audit["providers_missing_contract"] == []
+
+
+@pytest.mark.asyncio
+async def test_resend_unread_event_rebuilds_file_instead_of_rebinding_old_one(
+    test_session,
+    monkeypatch,
+):
+    event = _event(2)
+    event.ed_message_no = 9
+    event.ed_sent_at = now_moscow()
+    test_session.add(event)
+    await test_session.flush()
+    await dispatch.set_config(
+        test_session,
+        enabled=True,
+        send_receipts=True,
+        send_shipments=False,
+        include_history=True,
+    )
+    await test_session.commit()
+
+    transport = {
+        "incoming_files": [],
+        "peer_confirmed_our_no": 8,
+        "pending_body": {
+            "message_no": 9,
+            "description": f"supplier_receipt:2 event:{event.id}",
+            "sent_at": "2026-10-28T12:00:00+03:00",
+        },
+        "last_confirmed_body": None,
+    }
+    sent = []
+
+    async def payload(_session, _event):
+        return {"document_id": 2}
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    def send(objects, *, description, replace_unread=False):
+        sent.append(replace_unread)
+        return {"message_no": 9}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", send)
+
+    result = await dispatch.resend_unread_event(test_session, event.id)
+
+    assert result["sent_event_id"] == event.id
+    assert sent == [True]

@@ -676,7 +676,10 @@ async def dispatch_next(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": _DISPATCH_LOCK_KEY}
         )
     transport = await asyncio.to_thread(get_exchange_status)
-    reconciled = await reconcile_transport(session, transport)
+    # При замене непрочитанного сообщения его старый файл не сверяем с очередью:
+    # иначе события заново привяжутся к устаревшему файлу и пересборки не будет.
+    reconcile_view = dict(transport, pending_body=None) if replace_unread else transport
+    reconciled = await reconcile_transport(session, reconcile_view)
     config = await session.get(OneCEnterpriseConfig, 1)
     result: dict[str, Any] = {
         "reconciled": reconciled,
