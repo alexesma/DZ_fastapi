@@ -138,3 +138,56 @@ async def test_opening_balance_uses_purchase_price_when_lot_has_no_cost(test_ses
     assert by_part[bare.id]["cost_price"] == Decimal("0.0000")
     assert built["quantity_purchase_price"] == 3
     assert built["quantity_without_cost"] == 3
+
+
+@pytest.mark.asyncio
+async def test_refill_opening_balance_prices_updates_document_and_event(test_session):
+    from datetime import datetime
+
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.services.one_c_opening_balance import refill_opening_balance_prices
+
+    main = Warehouse(name="Основной склад")
+    brand = Brand(name="TOYOTA")
+    provider = Provider(name="Поставщик цены 2")
+    test_session.add_all([main, brand, provider])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=main.id)
+    part = AutoPart(brand_id=brand.id, oem_number="RF1", name="Дозаполнить")
+    test_session.add_all([cell, part])
+    await test_session.flush()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=part.id,
+        storage_location_id=cell.id,
+        target_quantity=2,
+        unit_cost=None,
+    )
+    created = await create_opening_balance_event(
+        test_session, document_date=datetime(2026, 11, 21, 9, 0)
+    )
+    await test_session.commit()
+    event = await test_session.get(OneCExchangeEvent, created["event_id"])
+    assert event.payload["items"][0]["cost_price"] in (0, "0", "0.0000", 0.0)
+
+    test_session.add(
+        SupplierReceipt(
+            provider_id=provider.id,
+            document_number="OLD-2",
+            document_date=date(2026, 1, 1),
+            posted_at=now_moscow(),
+            items=[
+                SupplierReceiptItem(
+                    autopart_id=part.id, received_quantity=1, price=Decimal("77.00")
+                )
+            ],
+        )
+    )
+    await test_session.commit()
+
+    result = await refill_opening_balance_prices(test_session)
+    await test_session.commit()
+    assert result["lines_updated"] == 1
+    assert result["lines_still_without_price"] == 0
+    await test_session.refresh(event)
+    assert Decimal(str(event.payload["items"][0]["cost_price"])) == Decimal("77")

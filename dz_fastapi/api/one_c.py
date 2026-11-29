@@ -441,6 +441,24 @@ async def enterprise_data_opening_balance_create(
 
 
 @router.post(
+    "/enterprise-data/opening-balance/refill-prices",
+    summary="Дозаполнить нулевые цены в документе начальных остатков",
+)
+async def enterprise_data_opening_balance_refill_prices(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_opening_balance import refill_opening_balance_prices
+
+    try:
+        result = await refill_opening_balance_prices(session)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.post(
     "/enterprise-data/history/backfill",
     summary="Подготовить исторические документы для EnterpriseData",
 )

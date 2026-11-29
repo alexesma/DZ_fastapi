@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPartPriceHistory, StorageLocation
@@ -28,8 +29,13 @@ from dz_fastapi.models.inventory import (
     SyncStatus,
     Warehouse,
 )
+from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
-from dz_fastapi.services.one_c_outbox import enqueue_stock_document_event
+from dz_fastapi.services.one_c_outbox import (
+    ENTITY_STOCK_DOCUMENT,
+    build_stock_document_snapshot,
+    enqueue_stock_document_event,
+)
 
 OPENING_REASON = "Начальные остатки (перенос из учётной системы)"
 MAIN_WAREHOUSE_NAME = "Основной склад"
@@ -316,4 +322,61 @@ async def create_opening_balance_event(
         "lines": built["lines"],
         "quantity": built["quantity"],
         "amount": str(built["amount"].quantize(Decimal("0.01"))),
+    }
+
+
+async def refill_opening_balance_prices(
+    session: AsyncSession, *, warehouse_id: Optional[int] = None
+) -> dict[str, Any]:
+    """Дозаполняет нулевые цены уже созданного документа начальных остатков.
+
+    Обновляет строки документа и сохранённый снимок события обмена, чтобы
+    повторная отправка выгрузила цены. Остатки и партии не меняются.
+    """
+    warehouse = await _main_warehouse(session, warehouse_id)
+    document = await _existing_opening(session, warehouse)
+    if document is None:
+        raise LookupError("Документ начальных остатков не создан")
+    items = (
+        (
+            await session.execute(
+                select(StockDocumentItem).where(
+                    StockDocumentItem.document_id == document.id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    zero = [i for i in items if not i.cost_price or i.cost_price <= 0]
+    fallback = await _purchase_price_fallback(
+        session, sorted({int(i.autopart_id) for i in zero})
+    )
+    updated = 0
+    for item in zero:
+        price = fallback.get(int(item.autopart_id))
+        if price is not None:
+            item.cost_price = price.quantize(Decimal("0.0001"))
+            updated += 1
+    await session.flush()
+    event = (
+        await session.execute(
+            select(OneCExchangeEvent)
+            .where(
+                OneCExchangeEvent.entity_type == ENTITY_STOCK_DOCUMENT,
+                OneCExchangeEvent.entity_id == document.id,
+            )
+            .order_by(OneCExchangeEvent.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if event is not None and updated:
+        event.payload = await build_stock_document_snapshot(session, document.id)
+        flag_modified(event, "payload")
+    return {
+        "document_id": document.id,
+        "event_id": event.id if event else None,
+        "lines_without_price": len(zero),
+        "lines_updated": updated,
+        "lines_still_without_price": len(zero) - updated,
     }
