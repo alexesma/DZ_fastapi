@@ -8,11 +8,7 @@ from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart, StorageLocation
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.inventory import StockByLocation, StockDocument, Warehouse
-from dz_fastapi.models.partner import (
-    Provider,
-    SupplierReceipt,
-    SupplierReceiptItem,
-)
+from dz_fastapi.models.partner import Provider, SupplierReceipt, SupplierReceiptItem
 from dz_fastapi.services.inventory_stock import reconcile_stock_absolute
 from dz_fastapi.services.one_c_opening_balance import (
     build_opening_rows,
