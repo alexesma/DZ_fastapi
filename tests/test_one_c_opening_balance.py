@@ -191,3 +191,39 @@ async def test_refill_opening_balance_prices_updates_document_and_event(test_ses
     assert result["lines_still_without_price"] == 0
     await test_session.refresh(event)
     assert Decimal(str(event.payload["items"][0]["cost_price"])) == Decimal("77")
+
+
+@pytest.mark.asyncio
+async def test_refill_uses_explicit_fallback_price_for_the_rest(test_session):
+    from datetime import datetime
+
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.services.one_c_opening_balance import refill_opening_balance_prices
+
+    main = Warehouse(name="Основной склад")
+    brand = Brand(name="TOYOTA")
+    test_session.add_all([main, brand])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=main.id)
+    part = AutoPart(brand_id=brand.id, oem_number="FB1", name="Нет цены нигде")
+    test_session.add_all([cell, part])
+    await test_session.flush()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=part.id,
+        storage_location_id=cell.id,
+        target_quantity=1,
+        unit_cost=None,
+    )
+    created = await create_opening_balance_event(
+        test_session, document_date=datetime(2026, 11, 21, 9, 0)
+    )
+    await test_session.commit()
+
+    result = await refill_opening_balance_prices(test_session)
+    assert result["lines_still_without_price"] == 1
+    result = await refill_opening_balance_prices(test_session, fallback_price=Decimal("1"))
+    await test_session.commit()
+    assert result["lines_still_without_price"] == 0
+    event = await test_session.get(OneCExchangeEvent, created["event_id"])
+    assert Decimal(str(event.payload["items"][0]["cost_price"])) == Decimal("1")

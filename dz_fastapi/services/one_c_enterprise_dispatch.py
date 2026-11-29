@@ -1382,11 +1382,15 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
     return {"created_event_ids": created, "count": len(created)}
 
 
-async def resend_unread_event(session: AsyncSession, event_id: int) -> dict[str, Any]:
+async def resend_unread_event(
+    session: AsyncSession, event_id: int, *, as_new_message: bool = False
+) -> dict[str, Any]:
     """Повторно собрать и отправить сообщение, которое УНФ не смогла прочитать.
 
     Нужно после исправления формата документа: номер сообщения сохраняется,
-    файл обмена заменяется свежим.
+    файл обмена заменяется свежим. С ``as_new_message`` уже подтверждённый
+    документ уходит новым сообщением с очередным номером: УНФ обновит его
+    по тому же идентификатору (например, после исправления цен).
     """
     event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
     if event is None:
@@ -1394,10 +1398,13 @@ async def resend_unread_event(session: AsyncSession, event_id: int) -> dict[str,
     if event.ed_message_no is None:
         raise ValueError("Событие ещё не отправлялось")
     transport = await asyncio.to_thread(get_exchange_status)
-    if int(event.ed_message_no) <= int(transport.get("peer_confirmed_our_no") or 0):
+    confirmed = int(event.ed_message_no) <= int(transport.get("peer_confirmed_our_no") or 0)
+    if confirmed and not as_new_message:
         raise ValueError("УНФ уже подтвердила чтение этого сообщения")
     event.ed_message_no = None
     event.ed_sent_at = None
     event.ed_last_error = None
+    if confirmed:
+        event.ed_transport_confirmed_at = None
     await session.flush()
-    return await dispatch_next(session, replace_unread=True)
+    return await dispatch_next(session, replace_unread=not confirmed)

@@ -17,6 +17,7 @@ import logging
 import os
 import time
 from datetime import date
+from decimal import Decimal
 from typing import Literal, Optional
 from urllib.parse import quote
 
@@ -445,13 +446,18 @@ async def enterprise_data_opening_balance_create(
     summary="Дозаполнить нулевые цены в документе начальных остатков",
 )
 async def enterprise_data_opening_balance_refill_prices(
+    fallback_price: Optional[Decimal] = Query(
+        default=None,
+        gt=0,
+        description="Цена для строк, у которых закупочную цену найти нельзя",
+    ),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
     from dz_fastapi.services.one_c_opening_balance import refill_opening_balance_prices
 
     try:
-        result = await refill_opening_balance_prices(session)
+        result = await refill_opening_balance_prices(session, fallback_price=fallback_price)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     await session.commit()
@@ -637,13 +643,17 @@ async def enterprise_data_dispatch_next(
 )
 async def enterprise_data_resend(
     event_id: int,
+    new_message: bool = Query(
+        default=False,
+        description="Отправить уже подтверждённый документ новым сообщением",
+    ),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
     from dz_fastapi.services.one_c_enterprise_dispatch import resend_unread_event
 
     try:
-        result = await resend_unread_event(session, event_id)
+        result = await resend_unread_event(session, event_id, as_new_message=new_message)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

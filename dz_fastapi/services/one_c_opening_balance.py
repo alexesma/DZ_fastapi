@@ -326,7 +326,10 @@ async def create_opening_balance_event(
 
 
 async def refill_opening_balance_prices(
-    session: AsyncSession, *, warehouse_id: Optional[int] = None
+    session: AsyncSession,
+    *,
+    warehouse_id: Optional[int] = None,
+    fallback_price: Optional[Decimal] = None,
 ) -> dict[str, Any]:
     """Дозаполняет нулевые цены уже созданного документа начальных остатков.
 
@@ -354,7 +357,7 @@ async def refill_opening_balance_prices(
     )
     updated = 0
     for item in zero:
-        price = fallback.get(int(item.autopart_id))
+        price = fallback.get(int(item.autopart_id), fallback_price)
         if price is not None:
             item.cost_price = price.quantize(Decimal("0.0001"))
             updated += 1
@@ -370,7 +373,7 @@ async def refill_opening_balance_prices(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if event is not None and updated:
+    if event is not None:
         event.payload = await build_stock_document_snapshot(session, document.id)
         flag_modified(event, "payload")
     return {

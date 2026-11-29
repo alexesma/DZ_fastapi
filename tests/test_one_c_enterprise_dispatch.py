@@ -592,3 +592,56 @@ async def test_resend_unread_event_rebuilds_file_instead_of_rebinding_old_one(
 
     assert result["sent_event_id"] == event.id
     assert sent == [True]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_event_can_be_sent_again_only_as_new_message(
+    test_session,
+    monkeypatch,
+):
+    event = _event(3)
+    event.ed_message_no = 5
+    event.ed_sent_at = now_moscow()
+    test_session.add(event)
+    await test_session.flush()
+    await dispatch.set_config(
+        test_session,
+        enabled=True,
+        send_receipts=True,
+        send_shipments=False,
+        include_history=True,
+    )
+    await test_session.commit()
+
+    transport = {
+        "incoming_files": [],
+        "peer_confirmed_our_no": 5,
+        "pending_body": None,
+        "last_confirmed_body": None,
+    }
+    sent = []
+
+    async def payload(_session, _event):
+        return {"document_id": 3}
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    def send(objects, *, description, replace_unread=False):
+        sent.append(replace_unread)
+        return {"message_no": 6}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", send)
+
+    with pytest.raises(ValueError):
+        await dispatch.resend_unread_event(test_session, event.id)
+    assert sent == []
+
+    result = await dispatch.resend_unread_event(test_session, event.id, as_new_message=True)
+
+    assert result["sent_event_id"] == event.id
+    assert sent == [False]
