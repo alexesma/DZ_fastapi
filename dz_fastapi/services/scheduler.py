@@ -3572,6 +3572,29 @@ async def check_provider_pricelist_staleness_task(app: FastAPI):
             await session.rollback()
 
 
+async def _pricelist_refreshed_after_alert(
+    session: AsyncSession, config: ProviderPriceListConfig, alert, now: datetime
+) -> bool:
+    """Прайс уже обновили после утренней тревоги: повторно напоминать не нужно.
+
+    Тревога создаётся раз в сутки, а рассылка по ней идёт каждый час до
+    полуночи. Без этой проверки уведомление «устарел» продолжало всплывать
+    после того, как прайс загрузили.
+    """
+    threshold = 3 if config.max_days_without_update is None else int(config.max_days_without_update)
+    last_date = (
+        await session.execute(
+            select(PriceList.date)
+            .where(PriceList.provider_config_id == config.id)
+            .order_by(PriceList.date.desc())
+            .limit(1)
+        )
+    ).scalar()
+    if last_date is None:
+        return False
+    return last_date > alert.last_price_date or (now.date() - last_date).days <= threshold
+
+
 async def notify_pricelist_stale_task(app: FastAPI):
     async_session_factory = app.state.session_factory
     async with async_session_factory() as session:
@@ -3619,6 +3642,8 @@ async def notify_pricelist_stale_task(app: FastAPI):
 
             for alert, config, provider in unique_rows:
                 if config.stale_override_until is not None and config.stale_override_until > now:
+                    continue
+                if await _pricelist_refreshed_after_alert(session, config, alert, now):
                     continue
                 config_label = config.name_price or f"#{config.id}"
                 await create_admin_notifications(
