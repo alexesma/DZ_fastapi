@@ -668,7 +668,7 @@ async def _ensure_configured_events(
 
 
 async def dispatch_next(
-    session: AsyncSession, *, replace_unread: bool = False
+    session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
 ) -> dict[str, Any]:
     """Send one bounded message, after reconciling any prior FTP confirmation."""
     if session.get_bind().dialect.name == "postgresql":
@@ -679,6 +679,9 @@ async def dispatch_next(
     # При замене непрочитанного сообщения его старый файл не сверяем с очередью:
     # иначе события заново привяжутся к устаревшему файлу и пересборки не будет.
     reconcile_view = dict(transport, pending_body=None) if replace_unread else transport
+    if skip_confirmed:
+        # Уже подтверждённый документ уходит заново: не привязываем его к старому файлу.
+        reconcile_view = dict(reconcile_view, last_confirmed_body=None)
     reconciled = await reconcile_transport(session, reconcile_view)
     config = await session.get(OneCEnterpriseConfig, 1)
     result: dict[str, Any] = {
@@ -1407,4 +1410,6 @@ async def resend_unread_event(
     if confirmed:
         event.ed_transport_confirmed_at = None
     await session.flush()
-    return await dispatch_next(session, replace_unread=not confirmed)
+    return await dispatch_next(
+        session, replace_unread=not confirmed, skip_confirmed=confirmed
+    )

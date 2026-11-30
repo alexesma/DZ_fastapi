@@ -617,7 +617,11 @@ async def test_confirmed_event_can_be_sent_again_only_as_new_message(
         "incoming_files": [],
         "peer_confirmed_our_no": 5,
         "pending_body": None,
-        "last_confirmed_body": None,
+        "last_confirmed_body": {
+            "message_no": 5,
+            "description": f"supplier_receipt:3 event:{event.id}",
+            "sent_at": "2026-10-28T12:00:00+03:00",
+        },
     }
     sent = []
 
