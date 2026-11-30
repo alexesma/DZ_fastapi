@@ -19,7 +19,7 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
@@ -114,6 +114,54 @@ async def load_brand_index(session: AsyncSession) -> BrandIndex:
     return BrandIndex(await brand_crud.get_multi_with_synonyms(session))
 
 
+def _name_tokens(value: Optional[str]) -> set[str]:
+    return {w.lower().replace("ё", "е") for w in _WORD_RE.findall(value or "")}
+
+
+async def _pick_group_by_stock_or_name(
+    session: AsyncSession,
+    groups: dict[Optional[int], list[AutoPart]],
+    name: Optional[str],
+) -> Optional[list[AutoPart]]:
+    """Выбор среди нескольких брендов одного артикула, когда бренд в строке не назван.
+
+    Сначала берём тот, у которого были партии на складе (продавали со склада),
+    затем, если таких несколько, — тот, чьё название ближе к строке УПД.
+    Если и это не различает, привязку не делаем.
+    """
+    part_ids = [p.id for group in groups.values() for p in group]
+    lots = dict(
+        (
+            await session.execute(
+                select(StockLot.autopart_id, func.count(StockLot.id))
+                .where(StockLot.autopart_id.in_(part_ids))
+                .group_by(StockLot.autopart_id)
+            )
+        ).all()
+    )
+    scored = {key: sum(lots.get(p.id, 0) for p in group) for key, group in groups.items()}
+    best = max(scored.values())
+    if best > 0:
+        leaders = [key for key, value in scored.items() if value == best]
+        if len(leaders) == 1:
+            return groups[leaders[0]]
+    else:
+        leaders = list(groups)
+    wanted = _name_tokens(name)
+    similarity = {
+        key: max(
+            (len(wanted & _name_tokens(p.name)) for p in groups[key]),
+            default=0,
+        )
+        for key in leaders
+    }
+    top = max(similarity.values())
+    winners = [key for key, value in similarity.items() if value == top]
+    if top > 0 and len(winners) == 1:
+        return groups[winners[0]]
+    return None
+
+
 async def _find_autopart(
     session: AsyncSession,
     article: Optional[str],
@@ -125,8 +173,9 @@ async def _find_autopart(
     Название строки не сопоставляется: оно в 1С свободное. В УПД бренда нет
     отдельным полем, поэтому ищем его упоминание в тексте строки. Если у
     артикула один бренд (или все бренды — синонимы друг друга), берём его.
-    Если брендов несколько и по строке не определить, какой из них, привязку
-    не делаем: ошибочная связь хуже, чем строка «на сопоставление».
+    Если брендов несколько и в строке бренд не назван, выбираем тот, у которого
+    были партии на складе, затем ближайший по названию; если и это не помогло,
+    привязку не делаем: ошибочная связь хуже, чем строка «на сопоставление».
     """
     if not article:
         return None, None
@@ -149,9 +198,12 @@ async def _find_autopart(
         groups.setdefault(brands.canonical(part.brand_id), []).append(part)
     if len(groups) > 1:
         mentioned = brands.brands_in_text(name) & set(groups)
-        if len(mentioned) != 1:
-            return None, None
-        group = groups[next(iter(mentioned))]
+        if len(mentioned) == 1:
+            group = groups[next(iter(mentioned))]
+        else:
+            group = await _pick_group_by_stock_or_name(session, groups, name)
+            if group is None:
+                return None, None
     else:
         group = next(iter(groups.values()))
     return int(group[0].id), "exact"

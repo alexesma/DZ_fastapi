@@ -12,6 +12,7 @@ from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentItem,
     ShipmentDocumentStatus,
+    StockLot,
     SyncStatus,
 )
 from dz_fastapi.models.partner import Customer
@@ -193,8 +194,17 @@ async def test_article_matches_by_brand_synonyms_and_ignores_name(test_session, 
         one.id,
         "exact",
     )
-    # Несколько брендов и бренд не назван: не угадываем.
-    assert await _find_autopart(test_session, "21968", "Рычаг", brands) == (None, None)
+    # Несколько брендов, бренд не назван, партий нигде нет и название не отличает: не угадываем.
+    assert await _find_autopart(test_session, "21968", "Деталь", brands) == (None, None)
+    # Ближе по названию — берём его.
+    assert await _find_autopart(test_session, "21968", "Рычаг другой", brands) == (
+        oth.id,
+        "exact",
+    )
+    # Если одним из брендов торговали со склада (были партии) — берём его.
+    test_session.add(StockLot(autopart_id=feb.id, initial_quantity=1, remaining_quantity=0))
+    await test_session.commit()
+    assert await _find_autopart(test_session, "21968", "Деталь", brands) == (feb.id, "exact")
     # Бренд назван в строке (регистр и знаки не важны).
     assert await _find_autopart(test_session, "21968", "Рычаг f.e.b.i.", brands) == (
         feb.id,
@@ -206,7 +216,6 @@ async def test_article_matches_by_brand_synonyms_and_ignores_name(test_session, 
 
 @pytest.mark.asyncio
 async def test_unmatched_line_can_be_matched_by_hand_and_gtd_goes_to_lots(test_session, tmp_path):
-    from dz_fastapi.models.inventory import StockLot
     from dz_fastapi.services.diadoc_shipment_import import (
         apply_import_gtd_to_lots,
         resolve_review_line,
