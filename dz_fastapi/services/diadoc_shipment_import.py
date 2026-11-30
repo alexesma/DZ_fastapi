@@ -118,15 +118,22 @@ def _name_tokens(value: Optional[str]) -> set[str]:
     return {w.lower().replace("ё", "е") for w in _WORD_RE.findall(value or "")}
 
 
+OWN_BRAND_KEY = "dragonzap"
+OWN_ARTICLE_PREFIX = "DZ"
+
+
 async def _pick_group_by_stock_or_name(
     session: AsyncSession,
     groups: dict[Optional[int], list[AutoPart]],
     name: Optional[str],
+    article: Optional[str] = None,
+    brands: Optional["BrandIndex"] = None,
 ) -> Optional[list[AutoPart]]:
     """Выбор среди нескольких брендов одного артикула, когда бренд в строке не назван.
 
-    Сначала берём тот, у которого были партии на складе (продавали со склада),
-    затем, если таких несколько, — тот, чьё название ближе к строке УПД.
+    Сначала берём тот, у которого были партии на складе (продавали со склада).
+    Если партий нет нигде, артикул с префиксом DZ — собственный бренд DRAGONZAP.
+    Затем, если вариантов несколько, — тот, чьё название ближе к строке УПД.
     Если и это не различает, привязку не делаем.
     """
     part_ids = [p.id for group in groups.values() for p in group]
@@ -147,6 +154,12 @@ async def _pick_group_by_stock_or_name(
             return groups[leaders[0]]
     else:
         leaders = list(groups)
+        own_id = brands.id_by_key.get(OWN_BRAND_KEY) if brands is not None else None
+        if (
+            own_id in leaders
+            and (article or "").strip().upper().startswith(OWN_ARTICLE_PREFIX)
+        ):
+            return groups[own_id]
     wanted = _name_tokens(name)
     similarity = {
         key: max(
@@ -201,7 +214,9 @@ async def _find_autopart(
         if len(mentioned) == 1:
             group = groups[next(iter(mentioned))]
         else:
-            group = await _pick_group_by_stock_or_name(session, groups, name)
+            group = await _pick_group_by_stock_or_name(
+                session, groups, name, article=article, brands=brands
+            )
             if group is None:
                 return None, None
     else:

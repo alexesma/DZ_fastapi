@@ -210,6 +210,19 @@ async def test_article_matches_by_brand_synonyms_and_ignores_name(test_session, 
         feb.id,
         "exact",
     )
+    # Партий нет нигде, но артикул с префиксом DZ: берём собственный бренд DRAGONZAP.
+    own = Brand(name="DRAGONZAP")
+    test_session.add(own)
+    await test_session.flush()
+    mine = AutoPart(brand_id=own.id, oem_number="DZ5173", name="Брызговик")
+    theirs = AutoPart(brand_id=other.id, oem_number="DZ5173", name="Брызговик")
+    test_session.add_all([mine, theirs])
+    await test_session.commit()
+    brands = await load_brand_index(test_session)
+    assert await _find_autopart(test_session, "DZ5173", "Брызговик", brands) == (
+        mine.id,
+        "exact",
+    )
     # Артикула нет в каталоге.
     assert await _find_autopart(test_session, "NOPE-1", "Рычаг FEBI", brands) == (None, None)
 
