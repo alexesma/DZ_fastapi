@@ -22,6 +22,8 @@ import httpx
 import pandas as pd
 from fastapi import HTTPException
 
+import dz_fastapi.core.imap_patch  # noqa: F401  (чтение больших писем по IMAP)
+
 try:
     from imap_tools import AND, MailBox, MailBoxSsl
 except ImportError:  # pragma: no cover - fallback for older imap_tools

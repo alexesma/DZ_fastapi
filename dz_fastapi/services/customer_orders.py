@@ -20,6 +20,8 @@ import aiofiles
 import httpx
 import pandas as pd
 
+import dz_fastapi.core.imap_patch  # noqa: F401  (чтение больших писем по IMAP)
+
 try:
     from imap_tools import AND, MailBox, MailBoxSsl
     from imap_tools.errors import MailboxFolderSelectError
