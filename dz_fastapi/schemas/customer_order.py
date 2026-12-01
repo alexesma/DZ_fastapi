@@ -923,6 +923,8 @@ class SupplierReceiptResponse(BaseModel):
     created_at: datetime
     posted_at: Optional[datetime] = None
     comment: Optional[str] = None
+    is_technical: bool = False
+    replaced_at: Optional[datetime] = None
     has_price_alert: bool = False
     marking_status: str = "none"
     marking_error_count: int = 0

@@ -216,8 +216,89 @@ async def _refresh_notes(session: AsyncSession, doc: ShipmentDocument) -> None:
     doc.notes = "\n".join(lines) or None
 
 
-async def apply_imported_shipment_stock(session: AsyncSession, shipment_id: int) -> dict[str, Any]:
-    """Списывает остатки по импортной реализации и ставит её в очередь обмена с УНФ."""
+async def _consume_more(
+    session: AsyncSession,
+    doc: ShipmentDocument,
+    item: ShipmentDocumentItem,
+    take: int,
+    *,
+    already: int,
+    auto_fifo_codes: bool,
+    lot_id: Optional[int] = None,
+) -> bool:
+    """Списывает ещё ``take`` по строке, суммируя себестоимость с уже списанным."""
+    from dz_fastapi.services.inventory_stock import _consume_shipment_item
+
+    previous_total = Decimal(str(item.cost_total or 0))
+    previous_preferred = item.preferred_lot_id
+    if lot_id is not None:
+        item.preferred_lot_id = lot_id
+    try:
+        async with session.begin_nested():
+            await _consume_shipment_item(
+                session, doc, item, auto_fifo_codes=auto_fifo_codes, consume_quantity=take
+            )
+    except ValueError as exc:
+        logger.warning(
+            "Imported shipment %s item %s extra consume failed: %s", doc.id, item.id, exc
+        )
+        item.preferred_lot_id = previous_preferred
+        return False
+    item.preferred_lot_id = previous_preferred
+    costed = already + take
+    item.cost_total = previous_total + Decimal(str(item.cost_total or 0))
+    item.cost_price = (
+        (item.cost_total / Decimal(costed)).quantize(Decimal("0.0001"))
+        if costed == int(item.quantity or 0) and costed > 0
+        else None
+    )
+    return True
+
+
+async def _cover_with_technical_receipt(
+    session: AsyncSession,
+    doc: ShipmentDocument,
+    item: ShipmentDocumentItem,
+    shortage: int,
+    *,
+    already: int,
+    auto_fifo_codes: bool,
+) -> int:
+    """Недостающее оприходуется техническим приходом дня и списывается из него."""
+    from dz_fastapi.services.technical_receipts import add_technical_receipt_line
+
+    if shortage <= 0 or not item.autopart_id or doc.doc_date is None:
+        return 0
+    try:
+        async with session.begin_nested():
+            _, lot_id = await add_technical_receipt_line(
+                session, item, shortage, doc.doc_date.date()
+            )
+            ok = await _consume_more(
+                session,
+                doc,
+                item,
+                shortage,
+                already=already,
+                auto_fifo_codes=auto_fifo_codes,
+                lot_id=lot_id,
+            )
+            if not ok:
+                raise ValueError("не удалось списать из технического прихода")
+    except Exception:  # noqa: BLE001 - остаётся запись о недостаче
+        logger.exception("Technical receipt failed for shipment %s item %s", doc.id, item.id)
+        return 0
+    return shortage
+
+
+async def apply_imported_shipment_stock(
+    session: AsyncSession, shipment_id: int, *, enqueue: bool = True
+) -> dict[str, Any]:
+    """Списывает остатки по импортной реализации и ставит её в очередь обмена с УНФ.
+
+    Чего на складе не хватило, оприходуется техническим приходом дня и тоже
+    списывается; недостача остаётся только если технический приход создать не вышло.
+    """
     from dz_fastapi.services.one_c_outbox import enqueue_shipment_event
     from dz_fastapi.services.shipment_marking_scan import shipment_codes_auto_fifo
 
@@ -231,21 +312,55 @@ async def apply_imported_shipment_stock(session: AsyncSession, shipment_id: int)
 
     auto_fifo_codes = await shipment_codes_auto_fifo(session)
     written = 0
+    covered = 0
     shortage = 0
     for item in doc.items:
         wanted = int(item.quantity or 0)
         done = await _consume_item(
             session, doc, item, wanted=wanted, auto_fifo_codes=auto_fifo_codes
         )
-        item.shortage_quantity = wanted - done
+        missing = wanted - done
+        extra = 0
+        if missing > 0:
+            extra = await _cover_with_technical_receipt(
+                session, doc, item, missing, already=done, auto_fifo_codes=auto_fifo_codes
+            )
+        item.shortage_quantity = missing - extra
         written += done
-        shortage += wanted - done
+        covered += extra
+        shortage += missing - extra
     doc.stock_applied_at = now_moscow()
     doc.sync_status = SyncStatus.PENDING
     await _refresh_notes(session, doc)
     await session.flush()
-    await enqueue_shipment_event(session, doc.id)
-    return {"applied": True, "written": written, "shortage": shortage}
+    if enqueue:
+        await enqueue_shipment_event(session, doc.id)
+    return {"applied": True, "written": written, "covered": covered, "shortage": shortage}
+
+
+async def unapply_imported_shipment_stock(
+    session: AsyncSession, shipment: ShipmentDocument
+) -> None:
+    """Возвращает на склад списанное по импортной реализации (для перепроведения)."""
+    from dz_fastapi.services.inventory_stock import _restore_shipment_item_stock
+
+    for item in shipment.items:
+        consumed = int(item.quantity or 0) - int(item.shortage_quantity or 0)
+        await _restore_shipment_item_stock(
+            session,
+            shipment,
+            item,
+            reference_type="shipment_document_reapply",
+            note=f"Перепроведение реализации #{shipment.id}",
+            consumed_quantity=consumed,
+        )
+        item.lot_id = None
+        item.preferred_lot_id = None
+        item.cost_price = None
+        item.cost_total = None
+        item.shortage_quantity = 0
+    shipment.stock_applied_at = None
+    await session.flush()
 
 
 async def apply_item_stock(
@@ -274,7 +389,6 @@ async def retry_shortages(
     session: AsyncSession, *, shipment_id: Optional[int] = None, limit: int = 500
 ) -> dict[str, int]:
     """Дописывает списание по строкам с недостачей, если товар уже пришёл."""
-    from dz_fastapi.services.inventory_stock import _consume_shipment_item
     from dz_fastapi.services.shipment_marking_scan import shipment_codes_auto_fifo
 
     query = (
@@ -306,22 +420,11 @@ async def retry_shortages(
         take = min(int(item.shortage_quantity), await free_quantity(session, item.autopart_id))
         if take <= 0:
             continue
-        previous_total = Decimal(str(item.cost_total or 0))
-        previous_qty = int(item.quantity or 0) - int(item.shortage_quantity or 0)
-        try:
-            async with session.begin_nested():
-                await _consume_shipment_item(
-                    session, doc, item, auto_fifo_codes=auto_fifo_codes, consume_quantity=take
-                )
-        except ValueError:
+        already = int(item.quantity or 0) - int(item.shortage_quantity or 0)
+        if not await _consume_more(
+            session, doc, item, take, already=already, auto_fifo_codes=auto_fifo_codes
+        ):
             continue
-        costed = previous_qty + take
-        item.cost_total = previous_total + Decimal(str(item.cost_total or 0))
-        item.cost_price = (
-            (item.cost_total / Decimal(costed)).quantize(Decimal("0.0001"))
-            if costed == int(item.quantity or 0) and costed > 0
-            else None
-        )
         item.shortage_quantity = int(item.shortage_quantity) - take
         await _refresh_notes(session, doc)
         items_done += 1

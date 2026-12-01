@@ -102,7 +102,7 @@ async def test_apply_writes_stock_off_and_queues_one_c_but_stays_imported(test_s
     result = await apply_imported_shipment_stock(test_session, shipment.id)
     await test_session.commit()
 
-    assert result == {"applied": True, "written": 3, "shortage": 0}
+    assert result == {"applied": True, "written": 3, "covered": 0, "shortage": 0}
     assert await _stock(test_session, part) == 2
     await test_session.refresh(shipment)
     await test_session.refresh(item)
@@ -136,12 +136,18 @@ async def test_apply_writes_stock_off_and_queues_one_c_but_stays_imported(test_s
 
 
 @pytest.mark.asyncio
-async def test_shortage_is_recorded_and_written_off_later(test_session):
+async def test_shortage_is_recorded_and_written_off_later(test_session, monkeypatch):
+    from dz_fastapi.services import technical_receipts
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("нет цены")
+
+    monkeypatch.setattr(technical_receipts, "add_technical_receipt_line", failing)
     part, shipment, item = await _world(test_session, stock=1, wanted=4)
 
     result = await apply_imported_shipment_stock(test_session, shipment.id)
     await test_session.commit()
-    assert result == {"applied": True, "written": 1, "shortage": 3}
+    assert result == {"applied": True, "written": 1, "covered": 0, "shortage": 3}
     assert await _stock(test_session, part) == 0  # в минус не уходим
     await test_session.refresh(item)
     await test_session.refresh(shipment)
@@ -170,6 +176,146 @@ async def test_shortage_is_recorded_and_written_off_later(test_session):
     assert item.cost_total == Decimal("70.00")  # 1×10 + 3×20
     assert item.cost_price == Decimal("17.5000")
     assert "Недостача" not in (shipment.notes or "")
+
+
+async def _technical_receipts(test_session):
+    from dz_fastapi.models.partner import SupplierReceipt
+
+    return (
+        (
+            await test_session.execute(
+                select(SupplierReceipt).where(SupplierReceipt.is_technical.is_(True))
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_goods_are_covered_by_a_same_day_technical_receipt(test_session):
+    from sqlalchemy.orm import selectinload
+
+    from dz_fastapi.models.partner import SupplierReceipt
+
+    part, shipment, item = await _world(test_session, stock=1, wanted=4)
+
+    result = await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+
+    assert result == {"applied": True, "written": 1, "covered": 3, "shortage": 0}
+    assert await _stock(test_session, part) == 0
+    await test_session.refresh(item)
+    assert item.shortage_quantity == 0
+    assert item.cost_total == Decimal("13.00")  # 1×10 + 3×1 (цена не найдена)
+    receipts = await _technical_receipts(test_session)
+    assert len(receipts) == 1
+    receipt = (
+        await test_session.execute(
+            select(SupplierReceipt)
+            .where(SupplierReceipt.id == receipts[0].id)
+            .options(selectinload(SupplierReceipt.items), selectinload(SupplierReceipt.provider))
+        )
+    ).scalar_one()
+    assert receipt.posted_at is None  # ни в УНФ, ни в проведённые не попадает
+    assert receipt.document_date == date(2026, 12, 2)
+    assert receipt.provider.name.startswith("Неопределённый")
+    assert [(i.autopart_id, i.received_quantity) for i in receipt.items] == [(part.id, 3)]
+
+
+@pytest.mark.asyncio
+async def test_real_receipt_replaces_technical_one_fully_and_reprices_the_shipment(test_session):
+    from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
+    from dz_fastapi.services.inventory_stock import receive_stock
+    from dz_fastapi.services.technical_receipts import reconcile_technical_receipts
+
+    part, shipment, item = await _world(test_session, stock=1, wanted=4)
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+    technical = (await _technical_receipts(test_session))[0]
+
+    real = SupplierReceipt(
+        provider_id=technical.provider_id,
+        document_number="ПОСТ-1",
+        document_date=date(2026, 12, 2),
+        posted_at=datetime(2026, 12, 2, 18, 0, tzinfo=MOSCOW_TZ),
+    )
+    test_session.add(real)
+    await test_session.flush()
+    test_session.add(
+        SupplierReceiptItem(
+            receipt_id=real.id,
+            autopart_id=part.id,
+            received_quantity=5,
+            ordered_quantity=5,
+            price=Decimal("30"),
+        )
+    )
+    await test_session.flush()
+    await test_session.refresh(real, attribute_names=["items"])
+    await receive_stock(test_session, receipt=real)
+    await test_session.commit()
+    assert await _stock(test_session, part) == 5  # технический приход списан целиком
+
+    result = await reconcile_technical_receipts(test_session, real)
+    await test_session.commit()
+
+    assert result == {"matched": 3, "receipts": 1, "replaced": 1, "skipped": 0}
+    await test_session.refresh(technical)
+    assert technical.replaced_at is not None
+    # 1 шт. со склада + 5 шт. настоящего прихода − 4 в реализации.
+    assert await _stock(test_session, part) == 2
+    await test_session.refresh(item)
+    assert item.shortage_quantity == 0
+    # Себестоимость пересчитана: 1×10 (склад) + 3×30 (настоящий приход).
+    assert item.cost_total == Decimal("100.00")
+
+
+@pytest.mark.asyncio
+async def test_real_receipt_replaces_technical_one_partly(test_session):
+    from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
+    from dz_fastapi.services.inventory_stock import receive_stock
+    from dz_fastapi.services.technical_receipts import reconcile_technical_receipts
+
+    part, shipment, item = await _world(test_session, stock=1, wanted=4)
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+    technical = (await _technical_receipts(test_session))[0]
+
+    real = SupplierReceipt(
+        provider_id=technical.provider_id,
+        document_number="ПОСТ-2",
+        document_date=date(2026, 12, 3),
+        posted_at=datetime(2026, 12, 3, 12, 0, tzinfo=MOSCOW_TZ),
+    )
+    test_session.add(real)
+    await test_session.flush()
+    test_session.add(
+        SupplierReceiptItem(
+            receipt_id=real.id,
+            autopart_id=part.id,
+            received_quantity=2,
+            ordered_quantity=2,
+            price=Decimal("30"),
+        )
+    )
+    await test_session.flush()
+    await test_session.refresh(real, attribute_names=["items"])
+    await receive_stock(test_session, receipt=real)
+    await test_session.commit()
+
+    result = await reconcile_technical_receipts(test_session, real)
+    await test_session.commit()
+
+    assert result == {"matched": 2, "receipts": 1, "replaced": 0, "skipped": 0}
+    await test_session.refresh(technical)
+    assert technical.replaced_at is None  # одна позиция осталась без настоящего прихода
+    left = (await _technical_receipts(test_session))[0]
+    await test_session.refresh(left, attribute_names=["items"])
+    assert [i.received_quantity for i in left.items] == [1]
+    assert await _stock(test_session, part) == 0  # 1 склад + 2 настоящих + 1 технический − 4
+    await test_session.refresh(item)
+    assert item.shortage_quantity == 0
 
 
 @pytest.mark.asyncio

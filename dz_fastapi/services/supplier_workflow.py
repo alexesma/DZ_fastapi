@@ -979,6 +979,17 @@ async def create_supplier_receipt(
     return (await session.execute(stmt)).scalar_one()
 
 
+async def _reconcile_technical_receipts(session: AsyncSession, receipt: SupplierReceipt) -> None:
+    """Настоящее поступление замещает технические приходы под реализации из УПД."""
+    from dz_fastapi.services.technical_receipts import reconcile_technical_receipts
+
+    try:
+        async with session.begin_nested():
+            await reconcile_technical_receipts(session, receipt)
+    except Exception:  # noqa: BLE001 - проведение поступления не должно падать из-за замены
+        logger.exception("Technical receipts reconcile failed for receipt %s", receipt.id)
+
+
 async def post_supplier_receipt(
     session: AsyncSession,
     *,
@@ -1000,6 +1011,8 @@ async def post_supplier_receipt(
     receipt = (await session.execute(stmt)).scalar_one_or_none()
     if receipt is None:
         raise LookupError("Документ поступления не найден")
+    if receipt.is_technical:
+        raise ValueError("Технический приход проводится автоматически и заменяется настоящим")
 
     if receipt.posted_at is None:
         current_dt = now_moscow()
@@ -1082,6 +1095,7 @@ async def post_supplier_receipt(
         from dz_fastapi.services.one_c_outbox import enqueue_receipt_event
 
         await enqueue_receipt_event(session, receipt.id)
+        await _reconcile_technical_receipts(session, receipt)
         await session.commit()
 
     refresh_stmt = (
@@ -1275,6 +1289,8 @@ async def delete_supplier_receipt(
         raise LookupError("Документ поступления не найден")
     if receipt.posted_at is not None:
         raise ValueError("Нельзя удалить проведённый документ. Сначала распроведите его.")
+    if receipt.is_technical:
+        raise ValueError("Технический приход удалить нельзя: он заменится настоящим поступлением.")
 
     affected_order_item_ids = {
         int(item.supplier_order_item_id)
@@ -1372,6 +1388,8 @@ def serialize_supplier_receipt(receipt: SupplierReceipt) -> dict:
         "created_at": receipt.created_at,
         "posted_at": receipt.posted_at,
         "comment": receipt.comment,
+        "is_technical": bool(receipt.is_technical),
+        "replaced_at": receipt.replaced_at,
         "has_price_alert": any(item.price_exceeds_order for item in receipt.items),
         **summarize_receipt_marking(receipt),
         "items": [_serialize_receipt_item(item) for item in receipt.items],

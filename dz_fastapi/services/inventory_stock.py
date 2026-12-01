@@ -2718,6 +2718,88 @@ async def post_shipment_document(
     }
 
 
+async def _restore_shipment_item_stock(
+    session: AsyncSession,
+    doc: ShipmentDocument,
+    item: ShipmentDocumentItem,
+    *,
+    reference_type: str = "shipment_document_unpost",
+    note: Optional[str] = None,
+    consumed_quantity: Optional[int] = None,
+) -> int:
+    """Возвращает на склад всё, что строка реализации списала (партии и остатки).
+
+    ``consumed_quantity`` — сколько строка реально списала (меньше количества в
+    строке, если у импортной реализации была недостача).
+    """
+    doc_id = doc.id
+    movements_created = 0
+    allocations = list(item.allocations or [])
+    restored_quantity = 0
+
+    if allocations:
+        for allocation in allocations:
+            lot = allocation.stock_lot
+            if lot is not None and allocation.stock_lot_id is not None:
+                lot.remaining_quantity = min(
+                    lot.remaining_quantity + allocation.quantity,
+                    lot.initial_quantity,
+                )
+
+            mv = await _apply_stock_delta(
+                session,
+                autopart_id=item.autopart_id,
+                storage_location_id=(
+                    lot.storage_location_id if lot is not None else item.storage_location_id
+                ),
+                quantity_delta=allocation.quantity,
+                movement_type=MovementType.RECEIPT,
+                reference_id=doc.id,
+                reference_type=reference_type,
+                notes=note or f"Отмена накладной #{doc_id}",
+                stock_lot_id=allocation.stock_lot_id,
+            )
+            if mv is not None:
+                movements_created += 1
+            restored_quantity += int(allocation.quantity or 0)
+            await release_marking_codes_for_shipment_allocation(
+                session,
+                allocation=allocation,
+            )
+            await session.delete(allocation)
+
+    consumed = int(item.quantity or 0) if consumed_quantity is None else int(consumed_quantity)
+    remaining_to_restore = consumed - restored_quantity
+    if remaining_to_restore > 0:
+        restore_lot = None
+        if item.lot_id:
+            restore_lot = await session.get(StockLot, item.lot_id)
+            if restore_lot is not None:
+                restore_lot.remaining_quantity = min(
+                    restore_lot.remaining_quantity + remaining_to_restore,
+                    restore_lot.initial_quantity,
+                )
+
+        mv = await _apply_stock_delta(
+            session,
+            autopart_id=item.autopart_id,
+            storage_location_id=(
+                restore_lot.storage_location_id
+                if restore_lot is not None
+                else item.storage_location_id
+            ),
+            quantity_delta=remaining_to_restore,
+            movement_type=MovementType.RECEIPT,
+            reference_id=doc.id,
+            reference_type="shipment_document_unpost",
+            notes=f"Отмена накладной #{doc_id}",
+            stock_lot_id=item.lot_id,
+        )
+        if mv is not None:
+            movements_created += 1
+    return movements_created
+
+
 async def unpost_shipment_document(
     session: AsyncSession,
     doc_id: int,
@@ -2762,69 +2844,7 @@ async def unpost_shipment_document(
     movements_created = 0
 
     for item in doc.items:
-        allocations = list(item.allocations or [])
-        restored_quantity = 0
-
-        if allocations:
-            for allocation in allocations:
-                lot = allocation.stock_lot
-                if lot is not None and allocation.stock_lot_id is not None:
-                    lot.remaining_quantity = min(
-                        lot.remaining_quantity + allocation.quantity,
-                        lot.initial_quantity,
-                    )
-
-                mv = await _apply_stock_delta(
-                    session,
-                    autopart_id=item.autopart_id,
-                    storage_location_id=(
-                        lot.storage_location_id if lot is not None else item.storage_location_id
-                    ),
-                    quantity_delta=allocation.quantity,
-                    movement_type=MovementType.RECEIPT,
-                    reference_id=doc.id,
-                    reference_type="shipment_document_unpost",
-                    notes=f"Отмена накладной #{doc_id}",
-                    stock_lot_id=allocation.stock_lot_id,
-                )
-                if mv is not None:
-                    movements_created += 1
-                restored_quantity += int(allocation.quantity or 0)
-                await release_marking_codes_for_shipment_allocation(
-                    session,
-                    allocation=allocation,
-                )
-                await session.delete(allocation)
-
-        remaining_to_restore = int(item.quantity or 0) - restored_quantity
-        if remaining_to_restore > 0:
-            restore_lot = None
-            if item.lot_id:
-                restore_lot = await session.get(StockLot, item.lot_id)
-                if restore_lot is not None:
-                    restore_lot.remaining_quantity = min(
-                        restore_lot.remaining_quantity + remaining_to_restore,
-                        restore_lot.initial_quantity,
-                    )
-
-            mv = await _apply_stock_delta(
-                session,
-                autopart_id=item.autopart_id,
-                storage_location_id=(
-                    restore_lot.storage_location_id
-                    if restore_lot is not None
-                    else item.storage_location_id
-                ),
-                quantity_delta=remaining_to_restore,
-                movement_type=MovementType.RECEIPT,
-                reference_id=doc.id,
-                reference_type="shipment_document_unpost",
-                notes=f"Отмена накладной #{doc_id}",
-                stock_lot_id=item.lot_id,
-            )
-            if mv is not None:
-                movements_created += 1
-
+        movements_created += await _restore_shipment_item_stock(session, doc, item)
         item.lot_id = None
         item.cost_price = None
         item.cost_total = None

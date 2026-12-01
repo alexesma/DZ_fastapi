@@ -1573,6 +1573,12 @@ class SupplierReceipt(Base):
     created_at = Column(DateTime(timezone=True), default=now_moscow)
     posted_at = Column(DateTime(timezone=True), nullable=True)
     comment = Column(Text, nullable=True)
+    # Технический приход под реализацию из УПД, когда настоящего поступления
+    # ещё нет. Остатки он двигает, но не проводится как документ (posted_at
+    # пуст), поэтому в УНФ и в списки проведённых поступлений не попадает.
+    is_technical = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Когда технический приход полностью заменён настоящим поступлением.
+    replaced_at = Column(DateTime(timezone=True), nullable=True)
 
     provider = relationship("Provider")
     warehouse = relationship("Warehouse", back_populates="receipts")
