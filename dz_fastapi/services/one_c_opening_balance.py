@@ -386,9 +386,17 @@ async def refill_opening_balance_prices(
     }
 
 
+_ONE_C_REPORT_NAME_LIMIT = 100  # отчёты УНФ обрезают наименование до 100 символов
+
+
 def _one_c_item_name(brand: Optional[str], oem: Optional[str], name: Optional[str]) -> str:
-    """Название номенклатуры так, как оно уходит в 1С (бренд, артикул, название)."""
-    return " ".join(str(v).strip() for v in (brand, oem, name) if v)
+    """Название номенклатуры так, как оно уходит в 1С (бренд, артикул, название).
+
+    Обрезается до длины, в которой его показывает отчёт УНФ, чтобы строки
+    отчёта и наши позиции сопоставлялись и для длинных названий.
+    """
+    full = " ".join(str(v).strip() for v in (brand, oem, name) if v)
+    return full[:_ONE_C_REPORT_NAME_LIMIT].rstrip()
 
 
 async def rebase_opening_balance_on_unf(
@@ -408,6 +416,11 @@ async def rebase_opening_balance_on_unf(
     Без ``apply`` ничего не меняется (только расчёт).
     """
     from dz_fastapi.models.autopart import AutoPart
+
+    merged: dict[str, int] = defaultdict(int)
+    for raw_name, qty in unf_stock.items():
+        merged[raw_name[:_ONE_C_REPORT_NAME_LIMIT].rstrip()] += int(qty)
+    unf_stock = dict(merged)
 
     warehouse = await _main_warehouse(session, warehouse_id)
     document = await _existing_opening(session, warehouse)
