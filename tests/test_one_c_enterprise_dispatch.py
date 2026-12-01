@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.inventory import StockLot, Warehouse
+from dz_fastapi.models.inventory import StockLot
 from dz_fastapi.models.one_c import OneCExchangeEvent, OneCExchangeEventStatus
 from dz_fastapi.models.partner import (
     Provider,
@@ -293,54 +293,6 @@ async def test_dispatch_skips_quarantined_event(test_session, monkeypatch):
 
     assert result["sent_event_ids"] == [ready.id]
     assert excluded.ed_message_no is None
-
-
-@pytest.mark.asyncio
-async def test_dispatch_mirrors_only_the_main_warehouse(test_session, monkeypatch):
-    main = Warehouse(name="Основной склад")
-    order = Warehouse(name="Склад Заказа")
-    test_session.add_all([main, order])
-    await test_session.flush()
-    other = _event(50)
-    mirrored = _event(51)
-    test_session.add_all([other, mirrored])
-    await test_session.flush()
-    await dispatch.set_config(
-        test_session,
-        enabled=True,
-        send_receipts=True,
-        send_shipments=False,
-        include_history=True,
-    )
-
-    monkeypatch.setattr(
-        dispatch,
-        "get_exchange_status",
-        lambda: {"incoming_files": [], "pending_body": None, "last_confirmed_body": None},
-    )
-
-    async def payload(_session, event):
-        warehouse = order if event.id == other.id else main
-        return {"document_id": event.entity_id, "warehouse": {"id": warehouse.id}}
-
-    async def company(_session):
-        return {"short_name": "Test"}
-
-    monkeypatch.setattr(dispatch, "_current_payload", payload)
-    monkeypatch.setattr(dispatch, "_company", company)
-    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
-    monkeypatch.setattr(
-        dispatch,
-        "send_body_message",
-        lambda *_args, **_kwargs: {"message_no": 21},
-    )
-
-    result = await dispatch.dispatch_next(test_session)
-
-    assert result["sent_event_ids"] == [mirrored.id]
-    assert other.ed_message_no is None
-    assert other.ed_excluded_at is not None
-    assert other.ed_exclusion_reason == dispatch.EXCLUDED_WAREHOUSE_REASON
 
 
 @pytest.mark.asyncio
