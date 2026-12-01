@@ -133,8 +133,8 @@ async def _pick_group_by_stock_or_name(
 
     Сначала берём тот, у которого были партии на складе (продавали со склада).
     Если партий нет нигде, артикул с префиксом DZ — собственный бренд DRAGONZAP.
-    Затем, если вариантов несколько, — тот, чьё название ближе к строке УПД.
-    Если и это не различает, привязку не делаем.
+    Затем, если вариантов несколько, — тот, чьё название ближе к строке УПД; при
+    равенстве названий — собственный бренд DRAGONZAP. Иначе привязку не делаем.
     """
     part_ids = [p.id for group in groups.values() for p in group]
     lots = dict(
@@ -172,6 +172,11 @@ async def _pick_group_by_stock_or_name(
     winners = [key for key, value in similarity.items() if value == top]
     if top > 0 and len(winners) == 1:
         return groups[winners[0]]
+    # Название не различило бренды (у каталожных копий одно и то же имя): среди
+    # равных предпочитаем собственный бренд, под которым мы и торгуем.
+    own_id = brands.id_by_key.get(OWN_BRAND_KEY) if brands is not None else None
+    if top > 0 and own_id is not None and own_id in winners:
+        return groups[own_id]
     return None
 
 

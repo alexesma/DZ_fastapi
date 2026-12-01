@@ -291,3 +291,31 @@ async def test_unmatched_line_can_be_matched_by_hand_and_gtd_goes_to_lots(test_s
         (2, "OWN/1"),
         (3, "10702070/120626/0011223"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_equal_names_prefer_own_brand_but_other_ties_stay_unmatched(test_session):
+    from dz_fastapi.services.diadoc_shipment_import import _find_autopart, load_brand_index
+
+    own = Brand(name="DRAGONZAP")
+    hot = Brand(name="HOT-PARTS")
+    lifan = Brand(name="LIFAN")
+    other = Brand(name="OTHERBRAND")
+    test_session.add_all([own, hot, lifan, other])
+    await test_session.flush()
+    mine = AutoPart(brand_id=own.id, oem_number="F3502460", name="Цилиндр Тормозной Задний")
+    copy = AutoPart(brand_id=hot.id, oem_number="F3502460", name="Цилиндр Тормозной Задний")
+    lf = AutoPart(brand_id=lifan.id, oem_number="F3502460", name="Цилиндр Тормозной Зад Лев")
+    a = AutoPart(brand_id=hot.id, oem_number="K9", name="Прокладка Впускная")
+    b = AutoPart(brand_id=other.id, oem_number="K9", name="Прокладка Впускная")
+    test_session.add_all([mine, copy, lf, a, b])
+    await test_session.commit()
+    brands = await load_brand_index(test_session)
+
+    # Названия DRAGONZAP и копии равны: берём собственный бренд.
+    assert await _find_autopart(test_session, "F3502460", "Цилиндр тормозной задний", brands) == (
+        mine.id,
+        "exact",
+    )
+    # Без собственного бренда ничью не разрешаем.
+    assert await _find_autopart(test_session, "K9", "Прокладка впускная", brands) == (None, None)
