@@ -847,6 +847,7 @@ class ShipmentDocumentItemOut(BaseModel):
     customer_order_item_id: Optional[int] = None
     source_customer_order_id: Optional[int] = None
     orders: List[ShipmentOrderRef] = Field(default_factory=list)
+    shortage_quantity: int = 0
     assembly_pick_label_id: Optional[int] = None
     cross_docking_label_id: Optional[int] = None
     customer_oem: Optional[str] = None
@@ -917,6 +918,7 @@ class ShipmentDocumentUpdate(BaseModel):
 
 class ShipmentDocumentOut(BaseModel):
     id: int
+    stock_applied_at: Optional[datetime] = None
     doc_number: Optional[str] = None
     doc_date: datetime
     status: ShipmentDocumentStatus

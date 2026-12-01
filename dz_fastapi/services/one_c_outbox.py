@@ -25,7 +25,6 @@ from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentItem,
     ShipmentDocumentItemLotAllocation,
-    ShipmentDocumentStatus,
     StockDocument,
     StockDocumentItem,
     SyncStatus,
@@ -46,6 +45,7 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.models.shipment_correction import ShipmentCorrection
+from dz_fastapi.services.diadoc_shipment_posting import exchangeable_shipment
 
 ENTITY_SHIPMENT = "shipment"
 ENTITY_SHIPMENT_CORRECTION = "shipment_correction"
@@ -765,7 +765,7 @@ async def backfill_pending_shipment_events(session: AsyncSession) -> int:
         (
             await session.execute(
                 select(ShipmentDocument.id).where(
-                    ShipmentDocument.status == ShipmentDocumentStatus.POSTED,
+                    exchangeable_shipment(),
                     ShipmentDocument.sync_status == SyncStatus.PENDING,
                 )
             )

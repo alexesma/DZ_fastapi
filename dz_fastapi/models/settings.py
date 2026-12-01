@@ -122,6 +122,8 @@ class DiadocIntegrationSettings(Base):
     inbound_process_enabled = Column(Boolean, default=True, nullable=False)
     # Документы старше этой даты только синхронизируются, без обработки.
     inbound_process_from = Column(Date, nullable=True)
+    # Импортные реализации из исходящих УПД с этой даты списывают остатки.
+    shipment_stock_from = Column(Date, nullable=True)
     # Конвейер исходящих УПД: после проведения реализации черновик УПД
     # создаётся сам. Реализации, проведённые до включения, не трогаются.
     outbound_auto_draft_enabled = Column(

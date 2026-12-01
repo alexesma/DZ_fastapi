@@ -2024,6 +2024,8 @@ class ShipmentDocument(Base):
         nullable=True,
         unique=True,
     )
+    # Когда по импортной реализации списаны остатки (проведение из Диадока).
+    stock_applied_at = Column(DateTime(timezone=True), nullable=True)
     # Когда документу присвоен порядковый номер собственной серии. После
     # этого номер не меняется ни при повторном проведении, ни ответом УНФ.
     number_assigned_at = Column(DateTime(timezone=True), nullable=True)
@@ -2145,6 +2147,9 @@ class ShipmentDocumentItem(Base):
     import_country_name = Column(String(120), nullable=True)
     import_marking_codes = Column(JSON, nullable=True)
     import_vat_amount = Column(DECIMAL(14, 2), nullable=True)
+    # Сколько из строки не удалось списать со склада (недостача при проведении
+    # импортной реализации). Остаток по строке дописывается, когда товар придёт.
+    shortage_quantity = Column(Integer, nullable=False, default=0, server_default="0")
 
     document = relationship("ShipmentDocument", back_populates="items", lazy="noload")
     autopart = relationship("AutoPart", lazy="joined")

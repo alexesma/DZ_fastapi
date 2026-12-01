@@ -1,0 +1,332 @@
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import func, select
+
+from dz_fastapi.core.time import MOSCOW_TZ
+from dz_fastapi.models.autopart import AutoPart, StorageLocation
+from dz_fastapi.models.brand import Brand
+from dz_fastapi.models.diadoc import DiadocOutgoingDocument
+from dz_fastapi.models.inventory import (
+    ShipmentDocument,
+    ShipmentDocumentItem,
+    ShipmentDocumentStatus,
+    StockByLocation,
+    SyncStatus,
+    Warehouse,
+)
+from dz_fastapi.models.one_c import OneCExchangeEvent
+from dz_fastapi.models.partner import Customer
+from dz_fastapi.models.settings import DiadocIntegrationSettings
+from dz_fastapi.services.diadoc_shipment_posting import (
+    apply_imported_shipment_stock,
+    exchangeable_shipment,
+    retry_shortages,
+)
+from dz_fastapi.services.inventory_stock import reconcile_stock_absolute
+
+
+async def _world(test_session, *, stock: int, wanted: int):
+    brand = Brand(name="TOYOTA")
+    warehouse = Warehouse(name="Основной склад")
+    customer = Customer(name="Клиент", inn="7700000009")
+    test_session.add_all([brand, warehouse, customer])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=warehouse.id)
+    part = AutoPart(brand_id=brand.id, oem_number="P1", name="Деталь")
+    test_session.add_all([cell, part])
+    await test_session.flush()
+    if stock:
+        await reconcile_stock_absolute(
+            test_session,
+            autopart_id=part.id,
+            storage_location_id=cell.id,
+            target_quantity=stock,
+            unit_cost=Decimal("10"),
+        )
+    outgoing = DiadocOutgoingDocument(
+        environment="staging",
+        from_box_id_guid="box-1",
+        to_box_id_guid="box-c",
+        customer_id=customer.id,
+        source_type="diadoc_external",
+        type_named_id="UniversalTransferDocument",
+        file_name="upd.xml",
+        local_file_path="/nonexistent/upd.xml",
+        document_number="1",
+        entity_id="entity-1",
+        message_id="message-1",
+        status="sent",
+        is_draft=False,
+    )
+    test_session.add(outgoing)
+    await test_session.flush()
+    shipment = ShipmentDocument(
+        doc_number="5969",
+        doc_date=datetime(2026, 12, 2, 12, 0, tzinfo=MOSCOW_TZ),
+        status=ShipmentDocumentStatus.IMPORTED,
+        customer_id=customer.id,
+        sync_status=SyncStatus.SYNCED,
+        source_diadoc_document_id=outgoing.id,
+    )
+    test_session.add(shipment)
+    await test_session.flush()
+    item = ShipmentDocumentItem(
+        document_id=shipment.id,
+        autopart_id=part.id,
+        quantity=wanted,
+        price=Decimal("50"),
+    )
+    test_session.add(item)
+    await test_session.commit()
+    return part, shipment, item
+
+
+async def _stock(test_session, part) -> int:
+    return int(
+        (
+            await test_session.execute(
+                select(func.coalesce(func.sum(StockByLocation.quantity), 0)).where(
+                    StockByLocation.autopart_id == part.id
+                )
+            )
+        ).scalar_one()
+    )
+
+
+@pytest.mark.asyncio
+async def test_apply_writes_stock_off_and_queues_one_c_but_stays_imported(test_session):
+    part, shipment, item = await _world(test_session, stock=5, wanted=3)
+
+    result = await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+
+    assert result == {"applied": True, "written": 3, "shortage": 0}
+    assert await _stock(test_session, part) == 2
+    await test_session.refresh(shipment)
+    await test_session.refresh(item)
+    assert shipment.status == ShipmentDocumentStatus.IMPORTED  # в ЭДО не попадёт
+    assert shipment.stock_applied_at is not None
+    assert item.shortage_quantity == 0
+    assert item.cost_price == Decimal("10.0000")
+    events = (
+        (
+            await test_session.execute(
+                select(OneCExchangeEvent).where(
+                    OneCExchangeEvent.entity_type == "shipment",
+                    OneCExchangeEvent.entity_id == shipment.id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(events) == 1
+    ids = (
+        (await test_session.execute(select(ShipmentDocument.id).where(exchangeable_shipment())))
+        .scalars()
+        .all()
+    )
+    assert ids == [shipment.id]
+    # Повторно не списывается.
+    again = await apply_imported_shipment_stock(test_session, shipment.id)
+    assert again == {"applied": False, "reason": "already_applied"}
+    assert await _stock(test_session, part) == 2
+
+
+@pytest.mark.asyncio
+async def test_shortage_is_recorded_and_written_off_later(test_session):
+    part, shipment, item = await _world(test_session, stock=1, wanted=4)
+
+    result = await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+    assert result == {"applied": True, "written": 1, "shortage": 3}
+    assert await _stock(test_session, part) == 0  # в минус не уходим
+    await test_session.refresh(item)
+    await test_session.refresh(shipment)
+    assert item.shortage_quantity == 3
+    assert item.cost_price is None  # себестоимость не по всем 4 шт.
+    assert "Недостача при списании: 1 поз., 3 шт." in shipment.notes
+
+    # Пока товара нет, дописывать нечего.
+    assert await retry_shortages(test_session) == {"items": 0, "written": 0}
+
+    cell = (await test_session.execute(select(StorageLocation))).scalars().first()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=part.id,
+        storage_location_id=cell.id,
+        target_quantity=5,
+        unit_cost=Decimal("20"),
+    )
+    await test_session.commit()
+    assert await retry_shortages(test_session) == {"items": 1, "written": 3}
+    await test_session.commit()
+    assert await _stock(test_session, part) == 2
+    await test_session.refresh(item)
+    await test_session.refresh(shipment)
+    assert item.shortage_quantity == 0
+    assert item.cost_total == Decimal("70.00")  # 1×10 + 3×20
+    assert item.cost_price == Decimal("17.5000")
+    assert "Недостача" not in (shipment.notes or "")
+
+
+@pytest.mark.asyncio
+async def test_import_applies_stock_only_from_the_start_date(test_session, tmp_path):
+    from dz_fastapi.services.diadoc_shipment_import import import_shipment_from_outgoing_upd
+    from tests.test_diadoc_shipment_import import UPD
+
+    brand = Brand(name="TESTBRAND")
+    warehouse = Warehouse(name="Основной склад")
+    customer = Customer(name="Клиент", inn="7700000009")
+    test_session.add_all([brand, warehouse, customer])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=warehouse.id)
+    part = AutoPart(brand_id=brand.id, oem_number="A111012010", name="Фильтр")
+    test_session.add_all([cell, part])
+    await test_session.flush()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=part.id,
+        storage_location_id=cell.id,
+        target_quantity=12,
+        unit_cost=Decimal("100"),
+    )
+    path = tmp_path / "upd.xml"
+    path.write_text(UPD, encoding="utf-8")
+
+    def outgoing(number):
+        return DiadocOutgoingDocument(
+            environment="staging",
+            from_box_id_guid="box-1",
+            to_box_id_guid="box-c",
+            customer_id=customer.id,
+            source_type="diadoc_external",
+            type_named_id="UniversalTransferDocument",
+            file_name="upd.xml",
+            local_file_path=str(path),
+            document_number=number,
+            entity_id=f"entity-{number}",
+            message_id=f"message-{number}",
+            status="sent",
+            is_draft=False,
+        )
+
+    first, second = outgoing("1"), outgoing("2")
+    test_session.add_all([first, second, DiadocIntegrationSettings(environment="staging")])
+    await test_session.commit()
+
+    # Функция выключена: УПД импортируется, остатки не трогаются.
+    result = await import_shipment_from_outgoing_upd(test_session, first, our_inn=None)
+    assert result["created"] is True
+    assert await _stock(test_session, part) == 12
+    shipment = await test_session.get(ShipmentDocument, result["shipment_id"])
+    assert shipment.stock_applied_at is None
+
+    # Включили со старта после даты УПД (08.10.2026): документ тоже не списывается.
+    settings = (await test_session.execute(select(DiadocIntegrationSettings))).scalar_one()
+    settings.shipment_stock_from = date(2026, 12, 1)
+    await test_session.commit()
+    second_result = await import_shipment_from_outgoing_upd(test_session, second, our_inn=None)
+    assert second_result["created"] is True
+    assert await _stock(test_session, part) == 12
+
+    # Старт раньше даты УПД: списывается 10 шт. из 12.
+    settings.shipment_stock_from = date(2026, 10, 1)
+    third = outgoing("3")
+    test_session.add(third)
+    await test_session.commit()
+    third_result = await import_shipment_from_outgoing_upd(test_session, third, our_inn=None)
+    await test_session.commit()
+    assert await _stock(test_session, part) == 2
+    applied = await test_session.get(ShipmentDocument, third_result["shipment_id"])
+    assert applied.stock_applied_at is not None
+    assert applied.status == ShipmentDocumentStatus.IMPORTED
+
+
+@pytest.mark.asyncio
+async def test_import_links_order_item_and_releases_its_reserve(test_session, tmp_path):
+    from dz_fastapi.models.inventory import ReserveStatus, StockReserve
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+    from dz_fastapi.services.diadoc_shipment_import import import_shipment_from_outgoing_upd
+    from tests.test_diadoc_shipment_import import UPD
+
+    brand = Brand(name="TESTBRAND")
+    warehouse = Warehouse(name="Основной склад")
+    customer = Customer(name="Клиент", inn="7700000009")
+    test_session.add_all([brand, warehouse, customer])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=warehouse.id)
+    part = AutoPart(brand_id=brand.id, oem_number="A111012010", name="Фильтр")
+    test_session.add_all([cell, part])
+    await test_session.flush()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=part.id,
+        storage_location_id=cell.id,
+        target_quantity=12,
+        unit_cost=Decimal("100"),
+    )
+    order = CustomerOrder(
+        customer_id=customer.id, received_at=datetime(2026, 10, 7, 10, 0, tzinfo=MOSCOW_TZ)
+    )
+    test_session.add(order)
+    await test_session.flush()
+    order_item = CustomerOrderItem(
+        order_id=order.id,
+        oem="A11-1012010",
+        brand="TESTBRAND",
+        requested_qty=10,
+        ship_qty=10,
+        autopart_id=part.id,
+    )
+    test_session.add(order_item)
+    await test_session.flush()
+    reserve = StockReserve(
+        autopart_id=part.id,
+        storage_location_id=cell.id,
+        quantity=10,
+        status=ReserveStatus.ACTIVE,
+        customer_order_item_id=order_item.id,
+    )
+    path = tmp_path / "upd.xml"
+    path.write_text(UPD, encoding="utf-8")
+    outgoing = DiadocOutgoingDocument(
+        environment="staging",
+        from_box_id_guid="box-1",
+        to_box_id_guid="box-c",
+        customer_id=customer.id,
+        source_type="diadoc_external",
+        type_named_id="UniversalTransferDocument",
+        file_name="upd.xml",
+        local_file_path=str(path),
+        document_number="4890",
+        entity_id="entity-1",
+        message_id="message-1",
+        status="sent",
+        is_draft=False,
+    )
+    test_session.add_all(
+        [
+            reserve,
+            outgoing,
+            DiadocIntegrationSettings(environment="staging", shipment_stock_from=date(2026, 10, 1)),
+        ]
+    )
+    await test_session.commit()
+
+    result = await import_shipment_from_outgoing_upd(test_session, outgoing, our_inn=None)
+    await test_session.commit()
+
+    item = (
+        await test_session.execute(
+            select(ShipmentDocumentItem).where(
+                ShipmentDocumentItem.document_id == result["shipment_id"]
+            )
+        )
+    ).scalar_one()
+    assert item.customer_order_item_id == order_item.id
+    await test_session.refresh(reserve)
+    assert reserve.status == ReserveStatus.RELEASED
+    assert await _stock(test_session, part) == 2

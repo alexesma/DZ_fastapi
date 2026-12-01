@@ -24,7 +24,6 @@ from dz_fastapi.models.inventory import (
     ReturnFromCustomer,
     ReturnToSupplier,
     ShipmentDocument,
-    ShipmentDocumentStatus,
     StockDocument,
     StockDocumentItem,
     StockLot,
@@ -43,6 +42,10 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.models.settings import CompanyProfile
+from dz_fastapi.services.diadoc_shipment_posting import (
+    exchangeable_shipment,
+    is_exchangeable_shipment,
+)
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status, send_body_message
 from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, event_body_objects
 from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
@@ -385,7 +388,7 @@ async def _current_payload(
         shipment = await session.get(ShipmentDocument, event.entity_id)
         if shipment is None:
             raise ValueError("Реализация удалена")
-        if event.event_type == EVENT_POSTED and shipment.status != ShipmentDocumentStatus.POSTED:
+        if event.event_type == EVENT_POSTED and not is_exchangeable_shipment(shipment):
             raise ValueError("Реализация больше не проведена")
         if event.event_type == EVENT_CANCELLED:
             return event.payload
@@ -842,7 +845,7 @@ async def history_audit(session: AsyncSession) -> dict[str, Any]:
                 func.count(ShipmentDocument.id),
                 func.min(ShipmentDocument.doc_date),
                 func.max(ShipmentDocument.doc_date),
-            ).where(ShipmentDocument.status == ShipmentDocumentStatus.POSTED)
+            ).where(exchangeable_shipment())
         )
     ).one()
 
@@ -924,7 +927,7 @@ async def history_audit(session: AsyncSession) -> dict[str, Any]:
         select(func.count(ShipmentDocument.id))
         .outerjoin(OneCExchangeEvent, shipment_events)
         .where(
-            ShipmentDocument.status == ShipmentDocumentStatus.POSTED,
+            exchangeable_shipment(),
             OneCExchangeEvent.id.is_(None),
         )
     )
@@ -1269,7 +1272,7 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
         posted_filter = (
             model.posted_at.is_not(None)
             if entity_type == ENTITY_RECEIPT
-            else model.status == ShipmentDocumentStatus.POSTED
+            else exchangeable_shipment()
         )
         ids = (
             (

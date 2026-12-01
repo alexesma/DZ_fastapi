@@ -33,7 +33,7 @@ from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.diadoc import DiadocIncomingDocument, DiadocOutgoingDocument
-from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
+from dz_fastapi.models.inventory import ShipmentDocument
 from dz_fastapi.models.one_c import (
     OneCEnterpriseConfig,
     OneCExchangeBatch,
@@ -50,6 +50,7 @@ from dz_fastapi.schemas.one_c import (
     OneCOutboxEnvelope,
     OneCOutboxPingResponse,
 )
+from dz_fastapi.services.diadoc_shipment_posting import is_exchangeable_shipment
 from dz_fastapi.services.one_c_enterprise_data import (
     get_exchange_status as get_enterprise_data_status,
 )
@@ -865,7 +866,7 @@ async def enterprise_data_send(
             raise HTTPException(status_code=409, detail="Поступление больше не проведено")
     elif event.entity_type == ENTITY_SHIPMENT:
         shipment = await session.get(ShipmentDocument, event.entity_id)
-        if shipment is None or shipment.status != ShipmentDocumentStatus.POSTED:
+        if shipment is None or not is_exchangeable_shipment(shipment):
             raise HTTPException(status_code=409, detail="Реализация больше не проведена")
     company = await _company_for_enterprise_data(session)
     entity_type = event.entity_type

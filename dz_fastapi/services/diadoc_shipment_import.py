@@ -349,6 +349,28 @@ def _mark(outgoing: DiadocOutgoingDocument, **info: Any) -> None:
     outgoing.metadata_json = {**(outgoing.metadata_json or {}), "shipment_import": info}
 
 
+async def _maybe_apply_stock(
+    session: AsyncSession, document: ShipmentDocument, environment: Optional[str]
+) -> None:
+    """Проводит импортную реализацию по остаткам, если включено и дата не раньше старта."""
+    from dz_fastapi.services.diadoc_shipment_posting import (
+        apply_imported_shipment_stock,
+        stock_start_date,
+    )
+
+    start = await stock_start_date(session, environment)
+    if start is None or document.doc_date.date() < start:
+        return
+    try:
+        async with session.begin_nested():
+            await apply_imported_shipment_stock(session, document.id)
+    except Exception as exc:  # noqa: BLE001 - импорт накладной не должен падать из-за остатков
+        logger.exception("Imported shipment %s: stock not applied", document.id)
+        document.notes = "\n".join(
+            filter(None, [document.notes, f"Списание остатков не выполнено: {exc}"[:300]])
+        )
+
+
 async def import_shipment_from_outgoing_upd(
     session: AsyncSession,
     outgoing: DiadocOutgoingDocument,
@@ -424,6 +446,8 @@ async def import_shipment_from_outgoing_upd(
     order_parts = await load_recent_order_parts(
         session, customer.id if customer else None, moment
     )
+    order_items = await load_recent_order_items(session, customer.id if customer else None, moment)
+    linked_order_items: set[int] = set()
     for line in upd.items:
         if not line.quantity or line.quantity <= 0:
             continue
@@ -470,10 +494,16 @@ async def import_shipment_from_outgoing_upd(
                 }
             )
             continue
+        order_item_id = await pick_order_item(
+            session, order_items.get(int(autopart_id), []), int(line.quantity), linked_order_items
+        )
+        if order_item_id is not None:
+            linked_order_items.add(order_item_id)
         session.add(
             ShipmentDocumentItem(
                 document_id=document.id,
                 autopart_id=autopart_id,
+                customer_order_item_id=order_item_id,
                 customer_oem=line.oem_number,
                 customer_name=(line.name or "")[:512] or None,
                 quantity=line.quantity,
@@ -496,6 +526,7 @@ async def import_shipment_from_outgoing_upd(
     _mark(outgoing, shipment_id=document.id, matched=matched, unmatched=len(review))
     session.add_all([document, outgoing])
     await session.flush()
+    await _maybe_apply_stock(session, document, outgoing.environment)
     return {
         "created": True,
         "reason": "created",
@@ -655,12 +686,110 @@ async def resolve_review_line(
             Decimal(str(line["vat_amount"])) if line.get("vat_amount") is not None else None
         ),
     )
+    order_items = await load_recent_order_items(session, shipment.customer_id, shipment.doc_date)
+    taken = {
+        int(value)
+        for value in (
+            await session.execute(
+                select(ShipmentDocumentItem.customer_order_item_id).where(
+                    ShipmentDocumentItem.document_id == shipment.id,
+                    ShipmentDocumentItem.customer_order_item_id.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    item.customer_order_item_id = await pick_order_item(
+        session, order_items.get(int(autopart_id), []), int(item.quantity), taken
+    )
     session.add(item)
     shipment.import_review = lines or None
     session.add(shipment)
     await session.flush()
     await apply_import_gtd_to_lots(session, autopart_ids=[autopart_id])
+    if shipment.stock_applied_at is not None:
+        from dz_fastapi.services.diadoc_shipment_posting import apply_item_stock
+
+        await apply_item_stock(session, shipment, item)
     return item
+
+
+async def load_recent_order_items(
+    session: AsyncSession, customer_id: Optional[int], moment: datetime
+) -> dict[int, list[dict[str, Any]]]:
+    """Позиции свежих заказов клиента по номенклатуре (для постоянной связи строки)."""
+    if customer_id is None:
+        return {}
+    since = datetime.combine(
+        (moment - timedelta(days=order_lookback_days(moment))).date(), time.min, tzinfo=MOSCOW_TZ
+    )
+    until = datetime.combine((moment + timedelta(days=1)).date(), time.min, tzinfo=MOSCOW_TZ)
+    rows = (
+        await session.execute(
+            select(
+                CustomerOrderItem.id,
+                CustomerOrderItem.autopart_id,
+                CustomerOrderItem.ship_qty,
+                CustomerOrder.id,
+                CustomerOrder.received_at,
+            )
+            .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+            .where(
+                CustomerOrder.customer_id == customer_id,
+                CustomerOrder.received_at >= since,
+                CustomerOrder.received_at < until,
+                CustomerOrderItem.autopart_id.is_not(None),
+                func.coalesce(CustomerOrderItem.ship_qty, 0) > 0,
+            )
+            .order_by(CustomerOrder.received_at, CustomerOrderItem.id)
+        )
+    ).all()
+    index: dict[int, list[dict[str, Any]]] = {}
+    for item_id, autopart_id, ship_qty, order_id, received_at in rows:
+        index.setdefault(int(autopart_id), []).append(
+            {
+                "item_id": int(item_id),
+                "order_id": int(order_id),
+                "ship_qty": int(ship_qty or 0),
+                "received_at": received_at,
+            }
+        )
+    return index
+
+
+async def pick_order_item(
+    session: AsyncSession,
+    candidates: list[dict[str, Any]],
+    quantity: int,
+    taken: set[int],
+) -> Optional[int]:
+    """Строка заказа для позиции УПД: единственная, иначе подходящая по количеству.
+
+    Строки заказа, уже связанные с другими реализациями, не берём: одна позиция
+    заказа отгружается один раз.
+    """
+    if not candidates:
+        return None
+    ids = [c["item_id"] for c in candidates]
+    shipped = set(
+        (
+            await session.execute(
+                select(ShipmentDocumentItem.customer_order_item_id).where(
+                    ShipmentDocumentItem.customer_order_item_id.in_(ids)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    free = [c for c in candidates if c["item_id"] not in shipped and c["item_id"] not in taken]
+    if len(free) == 1:
+        return free[0]["item_id"]
+    exact = [c for c in free if c["ship_qty"] == quantity]
+    if exact:
+        return exact[0]["item_id"]
+    return None
 
 
 async def shipment_item_orders(

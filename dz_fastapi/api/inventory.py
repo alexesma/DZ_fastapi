@@ -30,6 +30,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy import delete, func, insert, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -3037,6 +3038,7 @@ def _shipment_item_to_out(
         storage_location_name=loc.name if loc else None,
         gtd_number=(lot.gtd_number if lot else None) or item.import_gtd_number,
         import_article=item.import_article,
+        shortage_quantity=int(item.shortage_quantity or 0),
         import_match=item.import_match,
         import_gtd_number=item.import_gtd_number,
         import_country_code=item.import_country_code,
@@ -3076,6 +3078,7 @@ def _shipment_to_out(
             out_item.orders = [ShipmentOrderRef(**ref) for ref in item_orders.get(out_item.id, [])]
     return ShipmentDocumentOut(
         id=doc.id,
+        stock_applied_at=doc.stock_applied_at,
         doc_number=doc.doc_number,
         doc_date=doc.doc_date,
         status=doc.status,
@@ -3924,6 +3927,111 @@ async def match_imported_shipment_line(
     await session.commit()
     await session.refresh(doc)
     return await _shipment_to_out_with_orders(session, doc)
+
+
+class ShipmentImportStockStart(BaseModel):
+    from_date: Optional[date] = None
+
+
+@router.put(
+    "/shipments/import-stock/start",
+    summary="С какой даты УПД из Диадока списывают остатки (пусто — выключить)",
+)
+async def set_import_stock_start(
+    data: ShipmentImportStockStart,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.models.settings import DiadocIntegrationSettings
+
+    rows = (await session.execute(select(DiadocIntegrationSettings))).scalars().all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Настройки Диадока не найдены")
+    for row in rows:
+        row.shipment_stock_from = data.from_date
+    await session.commit()
+    return {"from_date": data.from_date, "settings": len(rows)}
+
+
+@router.get(
+    "/shipments/shortages",
+    summary="Недостача при списании импортных реализаций",
+)
+async def list_import_shortages(
+    limit: int = Query(default=300, ge=1, le=1000),
+    session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.models.brand import Brand
+    from dz_fastapi.models.partner import Customer
+    from dz_fastapi.services.diadoc_shipment_posting import free_quantity
+
+    rows = (
+        await session.execute(
+            select(ShipmentDocumentItem, ShipmentDocument, AutoPart, Brand, Customer)
+            .join(ShipmentDocument, ShipmentDocument.id == ShipmentDocumentItem.document_id)
+            .join(AutoPart, AutoPart.id == ShipmentDocumentItem.autopart_id)
+            .outerjoin(Brand, Brand.id == AutoPart.brand_id)
+            .outerjoin(Customer, Customer.id == ShipmentDocument.customer_id)
+            .where(
+                ShipmentDocument.stock_applied_at.is_not(None),
+                ShipmentDocumentItem.shortage_quantity > 0,
+            )
+            .order_by(ShipmentDocument.doc_date.desc(), ShipmentDocumentItem.id)
+            .limit(limit)
+        )
+    ).all()
+    result = []
+    for item, doc, part, brand, customer in rows:
+        result.append(
+            {
+                "item_id": item.id,
+                "document_id": doc.id,
+                "doc_number": doc.doc_number,
+                "doc_date": doc.doc_date,
+                "customer_name": customer.document_name if customer else None,
+                "autopart_id": part.id,
+                "oem": part.oem_number,
+                "brand": brand.name if brand else None,
+                "name": part.name,
+                "quantity": int(item.quantity or 0),
+                "shortage": int(item.shortage_quantity or 0),
+                "free_now": await free_quantity(session, part.id),
+                "customer_order_item_id": item.customer_order_item_id,
+            }
+        )
+    return result
+
+
+@router.post(
+    "/shipments/shortages/retry",
+    summary="Дописать списание по строкам с недостачей, если товар уже пришёл",
+)
+async def retry_import_shortages(
+    shipment_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import retry_shortages
+
+    result = await retry_shortages(session, shipment_id=shipment_id)
+    await session.commit()
+    return result
+
+
+@router.post(
+    "/shipments/{doc_id}/apply-stock",
+    summary="Списать остатки по импортной реализации из Диадока",
+)
+async def apply_import_stock(
+    doc_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import apply_imported_shipment_stock
+
+    result = await apply_imported_shipment_stock(session, doc_id)
+    await session.commit()
+    return result
 
 
 @router.post(
