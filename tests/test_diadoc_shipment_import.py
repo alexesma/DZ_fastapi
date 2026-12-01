@@ -319,3 +319,136 @@ async def test_equal_names_prefer_own_brand_but_other_ties_stay_unmatched(test_s
     )
     # Без собственного бренда ничью не разрешаем.
     assert await _find_autopart(test_session, "K9", "Прокладка впускная", brands) == (None, None)
+
+
+def test_order_lookback_is_two_days_and_four_after_weekend_or_holiday():
+    from dz_fastapi.services.diadoc_shipment_import import order_lookback_days
+
+    assert order_lookback_days(datetime(2026, 12, 2, 12, 0)) == 2  # среда
+    assert order_lookback_days(datetime(2026, 12, 7, 12, 0)) == 4  # понедельник
+    assert order_lookback_days(datetime(2026, 12, 6, 12, 0)) == 4  # воскресенье
+    assert order_lookback_days(datetime(2026, 11, 5, 12, 0)) == 4  # после 4 ноября
+
+
+@pytest.mark.asyncio
+async def test_recent_customer_order_resolves_ambiguous_brand(test_session):
+    from datetime import timedelta
+
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+    from dz_fastapi.services.diadoc_shipment_import import (
+        _find_autopart,
+        load_brand_index,
+        load_recent_order_parts,
+    )
+
+    own = Brand(name="DRAGONZAP")
+    hot = Brand(name="HOT-PARTS")
+    customer = Customer(name="Клиент", inn="7700000009")
+    test_session.add_all([own, hot, customer])
+    await test_session.flush()
+    mine = AutoPart(brand_id=own.id, oem_number="F3502460", name="Цилиндр Тормозной Задний")
+    copy = AutoPart(brand_id=hot.id, oem_number="F3502460", name="Цилиндр Тормозной Задний")
+    test_session.add_all([mine, copy])
+    await test_session.flush()
+    moment = datetime(2026, 12, 2, 12, 0, tzinfo=MOSCOW_TZ)  # среда: глубина 2 дня
+
+    def order(days_ago):
+        return CustomerOrder(customer_id=customer.id, received_at=moment - timedelta(days=days_ago))
+
+    fresh, stale = order(1), order(3)
+    test_session.add_all([fresh, stale])
+    await test_session.flush()
+    test_session.add_all(
+        [
+            CustomerOrderItem(
+                order_id=fresh.id,
+                oem="F3502460",
+                brand="HOT-PARTS",
+                requested_qty=1,
+                ship_qty=1,
+                autopart_id=copy.id,
+            ),
+            CustomerOrderItem(
+                order_id=stale.id,
+                oem="F3502460",
+                brand="DRAGONZAP",
+                requested_qty=1,
+                ship_qty=1,
+                autopart_id=mine.id,
+            ),
+        ]
+    )
+    await test_session.commit()
+    brands = await load_brand_index(test_session)
+
+    index = await load_recent_order_parts(test_session, customer.id, moment)
+    assert index == {"F3502460": {copy.id}}  # старый заказ (3 дня) не учитывается
+    # Заказ клиента важнее правила «при равенстве названий — свой бренд».
+    assert await _find_autopart(
+        test_session, "F3502460", "Цилиндр тормозной задний", brands, index
+    ) == (copy.id, "order")
+    # Без заказов работает прежнее правило.
+    assert await _find_autopart(
+        test_session, "F3502460", "Цилиндр тормозной задний", brands, {}
+    ) == (mine.id, "exact")
+
+
+@pytest.mark.asyncio
+async def test_rematch_binds_review_lines_from_recent_orders(test_session):
+    from datetime import timedelta
+
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+    from dz_fastapi.services.diadoc_shipment_import import rematch_all_imported
+
+    own = Brand(name="DRAGONZAP")
+    hot = Brand(name="HOT-PARTS")
+    customer = Customer(name="Клиент", inn="7700000009")
+    test_session.add_all([own, hot, customer])
+    await test_session.flush()
+    copy = AutoPart(brand_id=hot.id, oem_number="K77", name="Прокладка Впускная")
+    mine = AutoPart(brand_id=own.id, oem_number="K77", name="Прокладка Другая")
+    test_session.add_all([copy, mine])
+    await test_session.flush()
+    moment = datetime(2026, 12, 2, 12, 0, tzinfo=MOSCOW_TZ)
+    order = CustomerOrder(customer_id=customer.id, received_at=moment - timedelta(days=1))
+    test_session.add(order)
+    await test_session.flush()
+    test_session.add(
+        CustomerOrderItem(
+            order_id=order.id,
+            oem="K77",
+            brand="HOT-PARTS",
+            requested_qty=2,
+            ship_qty=2,
+            autopart_id=copy.id,
+        )
+    )
+    shipment = ShipmentDocument(
+        doc_number="1",
+        doc_date=moment,
+        status=ShipmentDocumentStatus.IMPORTED,
+        customer_id=customer.id,
+        sync_status=SyncStatus.SYNCED,
+        import_review=[
+            {"line": 1, "article": "K77", "name": "Прокладка", "quantity": 2, "price": "50.00"},
+            {"line": 2, "article": "NOPE", "name": "Нет", "quantity": 1, "price": "10.00"},
+        ],
+    )
+    test_session.add(shipment)
+    await test_session.commit()
+
+    result = await rematch_all_imported(test_session)
+    await test_session.commit()
+    assert result == {"checked": 1, "documents": 1, "lines": 1}
+    await test_session.refresh(shipment)
+    assert [line["article"] for line in shipment.import_review] == ["NOPE"]
+    items = (
+        (
+            await test_session.execute(
+                select(ShipmentDocumentItem).where(ShipmentDocumentItem.document_id == shipment.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(i.autopart_id, i.import_match) for i in items] == [(copy.id, "order")]

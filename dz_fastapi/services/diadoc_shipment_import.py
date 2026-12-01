@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
@@ -34,7 +34,7 @@ from dz_fastapi.models.inventory import (
     StockLot,
     SyncStatus,
 )
-from dz_fastapi.models.partner import Customer
+from dz_fastapi.models.partner import Customer, CustomerOrder, CustomerOrderItem
 from dz_fastapi.services.diadoc_direction import get_our_inn
 from dz_fastapi.services.upd_xml import UpdXmlDocument, extract_document_parties, parse_upd_xml
 
@@ -180,19 +180,87 @@ async def _pick_group_by_stock_or_name(
     return None
 
 
+ORDER_LOOKBACK_DAYS = 2
+ORDER_LOOKBACK_DAYS_AFTER_BREAK = 4
+
+
+def _is_non_working_day(day: date) -> bool:
+    if day.weekday() >= 5:
+        return True
+    try:
+        import holidays
+
+        return day in holidays.country_holidays("RU")
+    except Exception:  # noqa: BLE001 - календарь не должен ломать импорт
+        return False
+
+
+def order_lookback_days(moment: datetime) -> int:
+    """Глубина поиска заказов клиента: 2 дня, а после выходных и праздников — 4."""
+    day = moment.date()
+    if day.weekday() == 0 or any(
+        _is_non_working_day(day - timedelta(days=offset)) for offset in (1, 2)
+    ):
+        return ORDER_LOOKBACK_DAYS_AFTER_BREAK
+    return ORDER_LOOKBACK_DAYS
+
+
+async def load_recent_order_parts(
+    session: AsyncSession, customer_id: Optional[int], moment: datetime
+) -> dict[str, set[int]]:
+    """Номенклатура из свежих заказов клиента: нормализованный артикул -> id позиций.
+
+    Реализации почти всегда рождаются из заказов клиентов, а в позиции заказа
+    уже определена фактическая номенклатура (бренд и артикул). Это самый
+    надёжный признак, когда бренд в строке УПД не назван.
+    """
+    if customer_id is None:
+        return {}
+    since = datetime.combine(
+        (moment - timedelta(days=order_lookback_days(moment))).date(), time.min, tzinfo=MOSCOW_TZ
+    )
+    until = datetime.combine((moment + timedelta(days=1)).date(), time.min, tzinfo=MOSCOW_TZ)
+    rows = (
+        await session.execute(
+            select(
+                CustomerOrderItem.oem,
+                CustomerOrderItem.actual_oem,
+                CustomerOrderItem.autopart_id,
+            )
+            .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+            .where(
+                CustomerOrder.customer_id == customer_id,
+                CustomerOrder.received_at >= since,
+                CustomerOrder.received_at < until,
+                CustomerOrderItem.autopart_id.is_not(None),
+                func.coalesce(CustomerOrderItem.ship_qty, 0) > 0,
+            )
+        )
+    ).all()
+    index: dict[str, set[int]] = {}
+    for oem, actual_oem, autopart_id in rows:
+        for raw in (oem, actual_oem):
+            key = preprocess_oem_number(str(raw)) if raw else None
+            if key:
+                index.setdefault(key, set()).add(int(autopart_id))
+    return index
+
+
 async def _find_autopart(
     session: AsyncSession,
     article: Optional[str],
     name: Optional[str],
     brands: BrandIndex,
+    order_parts: Optional[dict[str, set[int]]] = None,
 ) -> tuple[Optional[int], Optional[str]]:
     """Номенклатура по артикулу и бренду (с учётом синонимов брендов).
 
     Название строки не сопоставляется: оно в 1С свободное. В УПД бренда нет
     отдельным полем, поэтому ищем его упоминание в тексте строки. Если у
     артикула один бренд (или все бренды — синонимы друг друга), берём его.
-    Если брендов несколько и в строке бренд не назван, выбираем тот, у которого
-    были партии на складе, затем ближайший по названию; если и это не помогло,
+    Если брендов несколько, сначала смотрим номенклатуру из свежих заказов этого
+    клиента (если она однозначна); если же в строке бренд не назван, выбираем
+    тот, у которого были партии на складе, затем ближайший по названию; если и это не помогло,
     привязку не делаем: ошибочная связь хуже, чем строка «на сопоставление».
     """
     if not article:
@@ -214,6 +282,11 @@ async def _find_autopart(
     groups: dict[Optional[int], list[AutoPart]] = {}
     for part in parts:
         groups.setdefault(brands.canonical(part.brand_id), []).append(part)
+    if len(groups) > 1 and order_parts:
+        # Заказы этого клиента за последние дни называют фактическую номенклатуру.
+        ordered = order_parts.get(normalized, set()) & {int(p.id) for p in parts}
+        if len(ordered) == 1:
+            return next(iter(ordered)), "order"
     if len(groups) > 1:
         mentioned = brands.brands_in_text(name) & set(groups)
         if len(mentioned) == 1:
@@ -348,11 +421,14 @@ async def import_shipment_from_outgoing_upd(
     review: list[dict[str, Any]] = []
     if brand_index is None:
         brand_index = await load_brand_index(session)
+    order_parts = await load_recent_order_parts(
+        session, customer.id if customer else None, moment
+    )
     for line in upd.items:
         if not line.quantity or line.quantity <= 0:
             continue
         autopart_id, match = await _find_autopart(
-            session, line.oem_number, line.name, brand_index
+            session, line.oem_number, line.name, brand_index, order_parts
         )
         gross_unit = (
             _q2(Decimal(str(line.total_with_vat)) / line.quantity)
@@ -550,8 +626,9 @@ async def resolve_review_line(
     *,
     index: int,
     autopart_id: int,
+    match: str = "manual",
 ) -> ShipmentDocumentItem:
-    """Сопоставляет строку «на сопоставление» с номенклатурой вручную."""
+    """Сопоставляет строку «на сопоставление» с номенклатурой (по умолчанию вручную)."""
     if shipment.status != ShipmentDocumentStatus.IMPORTED:
         raise ValueError("Сопоставление доступно только для импортных реализаций")
     lines = list(shipment.import_review or [])
@@ -569,7 +646,7 @@ async def resolve_review_line(
         price=Decimal(str(line.get("price") or 0)),
         vat_rate=Decimal(str(line.get("vat_rate") or DEFAULT_VAT)),
         import_article=line.get("article"),
-        import_match="manual",
+        import_match=match,
         import_gtd_number=line.get("gtd"),
         import_country_code=line.get("country_code"),
         import_country_name=line.get("country_name"),
@@ -584,6 +661,65 @@ async def resolve_review_line(
     await session.flush()
     await apply_import_gtd_to_lots(session, autopart_ids=[autopart_id])
     return item
+
+
+async def rematch_review_lines(
+    session: AsyncSession,
+    shipment: ShipmentDocument,
+    *,
+    brand_index: Optional[BrandIndex] = None,
+) -> int:
+    """Повторно сопоставляет строки «на сопоставление» по текущим правилам и заказам.
+
+    Возвращает число привязанных строк. Ничего не угадывает: строки, которые
+    правило не разрешает однозначно, остаются на ручное сопоставление.
+    """
+    lines = list(shipment.import_review or [])
+    if not lines or shipment.status != ShipmentDocumentStatus.IMPORTED:
+        return 0
+    brand_index = brand_index or await load_brand_index(session)
+    order_parts = await load_recent_order_parts(session, shipment.customer_id, shipment.doc_date)
+    matched = 0
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        autopart_id, match = await _find_autopart(
+            session, line.get("article"), line.get("name"), brand_index, order_parts
+        )
+        if autopart_id is None:
+            continue
+        await resolve_review_line(
+            session, shipment, index=index, autopart_id=autopart_id, match=match or "auto"
+        )
+        matched += 1
+    return matched
+
+
+async def rematch_all_imported(session: AsyncSession, *, limit: int = 500) -> dict[str, int]:
+    """Повторное сопоставление всех импортных реализаций, где остались строки."""
+    shipments = (
+        (
+            await session.execute(
+                select(ShipmentDocument)
+                .where(
+                    ShipmentDocument.status == ShipmentDocumentStatus.IMPORTED,
+                    ShipmentDocument.import_review.is_not(None),
+                )
+                .order_by(ShipmentDocument.id.desc())
+                .limit(max(1, int(limit)))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    brand_index = await load_brand_index(session)
+    lines = 0
+    documents = 0
+    for shipment in shipments:
+        matched = await rematch_review_lines(session, shipment, brand_index=brand_index)
+        if matched:
+            documents += 1
+            lines += matched
+    return {"checked": len(shipments), "documents": documents, "lines": lines}
 
 
 async def rebuild_imported_shipments(session: AsyncSession, *, environment: str) -> int:

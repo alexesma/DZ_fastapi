@@ -3911,6 +3911,20 @@ async def match_imported_shipment_line(
 
 
 @router.post(
+    "/shipments/import-review/rematch",
+    summary="Повторно сопоставить строки импортных реализаций по заказам и правилам",
+)
+async def rematch_imported_shipments(
+    session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.services.diadoc_shipment_import import rematch_all_imported
+
+    result = await rematch_all_imported(session)
+    await session.commit()
+    return result
+
+
+@router.post(
     "/shipments/{doc_id}/items/",
     response_model=ShipmentDocumentItemOut,
     status_code=status.HTTP_201_CREATED,
