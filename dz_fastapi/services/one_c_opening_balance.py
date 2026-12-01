@@ -588,7 +588,14 @@ async def create_unf_excess_writeoff(
         .scalars()
         .all()
     ) | set((await session.execute(select(StockLot.autopart_id).distinct())).scalars().all())
+    # Позиции, которые уже ушли в УНФ поступлениями, могут быть без остатка и партий.
+    stocked |= set(
+        (await session.execute(select(SupplierReceiptItem.autopart_id).distinct()))
+        .scalars()
+        .all()
+    )
     stocked |= set(our_by_autopart)
+    stocked.discard(None)
     parts = (
         (
             await session.execute(
