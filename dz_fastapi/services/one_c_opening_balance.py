@@ -552,3 +552,121 @@ async def rebase_opening_balance_on_unf(
     result["applied"] = True
     result["event_id"] = event.id if event else None
     return result
+
+
+UNF_EXCESS_REASON = "Списание излишка в УНФ (сверка остатков)"
+
+
+async def create_unf_excess_writeoff(
+    session: AsyncSession,
+    *,
+    unf_stock: dict[str, int],
+    document_date: datetime,
+    warehouse_id: Optional[int] = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Списание в УНФ того, что там числится сверх наших остатков склада.
+
+    ``unf_stock`` — остатки склада в УНФ по названию номенклатуры. Документ
+    нужен только для обмена: наши остатки и партии он не меняет. Без
+    ``apply`` возвращается только расчёт.
+    """
+    from dz_fastapi.models.autopart import AutoPart
+
+    merged: dict[str, int] = defaultdict(int)
+    for raw_name, qty in unf_stock.items():
+        merged[raw_name[:_ONE_C_REPORT_NAME_LIMIT].rstrip()] += int(qty)
+
+    warehouse = await _main_warehouse(session, warehouse_id)
+    built = await build_opening_rows(session, warehouse)
+    our_by_autopart: dict[int, int] = defaultdict(int)
+    for row in built["rows"]:
+        our_by_autopart[int(row["autopart_id"])] += int(row["quantity"])
+
+    stocked = set(
+        (await session.execute(select(StockByLocation.autopart_id).distinct()))
+        .scalars()
+        .all()
+    ) | set((await session.execute(select(StockLot.autopart_id).distinct())).scalars().all())
+    stocked |= set(our_by_autopart)
+    parts = (
+        (
+            await session.execute(
+                select(AutoPart)
+                .where(AutoPart.id.in_(stocked))
+                .options(selectinload(AutoPart.brand))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    id_by_name: dict[str, int] = {}
+    for part in parts:
+        name = _one_c_item_name(
+            getattr(part.brand, "name", None), part.oem_number, part.name
+        )
+        id_by_name.setdefault(name, int(part.id))
+
+    excess: dict[int, int] = {}
+    unresolved: list[tuple[str, int]] = []
+    for name, qty in merged.items():
+        part_id = id_by_name.get(name)
+        if part_id is None:
+            if qty > 0:
+                unresolved.append((name, qty))
+            continue
+        surplus = qty - our_by_autopart.get(part_id, 0)
+        if surplus > 0:
+            excess[part_id] = surplus
+
+    prices = await _purchase_price_fallback(session, list(excess))
+    lines = [
+        (part_id, qty, prices.get(part_id) or Decimal("1"))
+        for part_id, qty in sorted(excess.items())
+    ]
+    result: dict[str, Any] = {
+        "warehouse": {"id": warehouse.id, "name": warehouse.name},
+        "lines": len(lines),
+        "quantity": sum(qty for _, qty, _ in lines),
+        "amount": str(
+            sum((qty * price for _, qty, price in lines), Decimal("0")).quantize(
+                Decimal("0.01")
+            )
+        ),
+        "unresolved_positions": len(unresolved),
+        "unresolved_quantity": sum(qty for _, qty in unresolved),
+        "unresolved_sample": unresolved[:15],
+        "applied": False,
+    }
+    if not apply or not lines:
+        return result
+    if document_date.tzinfo is None:
+        document_date = document_date.replace(tzinfo=MSK)
+    document = StockDocument(
+        doc_type=StockDocumentType.MANUAL_WRITEOFF,
+        status=StockDocumentStatus.POSTED,
+        document_date=document_date,
+        warehouse_id=warehouse.id,
+        reason=UNF_EXCESS_REASON,
+        notes="Только для выгрузки в 1С. Остатки и партии системы не меняет.",
+        sync_status=SyncStatus.PENDING,
+        posted_at=now_moscow(),
+    )
+    session.add(document)
+    await session.flush()
+    document.document_number = f"DZ-UNFFIX-{document.id}"
+    for part_id, qty, price in lines:
+        session.add(
+            StockDocumentItem(
+                document_id=document.id,
+                autopart_id=part_id,
+                quantity=qty,
+                cost_price=price,
+            )
+        )
+    await session.flush()
+    event = await enqueue_stock_document_event(session, document.id)
+    result["applied"] = True
+    result["document_id"] = document.id
+    result["event_id"] = event.id
+    return result

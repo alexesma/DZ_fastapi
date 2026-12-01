@@ -294,3 +294,74 @@ async def test_rebase_opening_balance_subtracts_other_documents_in_unf(test_sess
     event = await test_session.get(OneCExchangeEvent, created["event_id"])
     await test_session.refresh(event)
     assert sorted(i["quantity"] for i in event.payload["items"]) == [3, 7]
+
+
+@pytest.mark.asyncio
+async def test_unf_excess_writeoff_covers_only_what_unf_has_above_our_stock(test_session):
+    from datetime import datetime
+
+    from dz_fastapi.models.inventory import StockDocumentItem
+    from dz_fastapi.services.one_c_opening_balance import create_unf_excess_writeoff
+
+    main = Warehouse(name="Основной склад")
+    other = Warehouse(name="Склад Заказа")
+    brand = Brand(name="TOYOTA")
+    test_session.add_all([main, other, brand])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=main.id)
+    far = StorageLocation(name="B 1", warehouse_id=other.id)
+    a = AutoPart(brand_id=brand.id, oem_number="E1", name="Первая")
+    b = AutoPart(brand_id=brand.id, oem_number="E2", name="Вторая")
+    test_session.add_all([cell, far, a, b])
+    await test_session.flush()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=a.id,
+        storage_location_id=cell.id,
+        target_quantity=5,
+        unit_cost=Decimal("10"),
+    )
+    # b лежит только на втором складе: в основном складе его нет
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=b.id,
+        storage_location_id=far.id,
+        target_quantity=7,
+        unit_cost=Decimal("20"),
+    )
+    await test_session.commit()
+
+    # В УНФ основной склад: a=5 (как у нас), b=3 (у нас в основном 0), неизвестная позиция
+    unf = {"TOYOTA E1 Первая": 5, "TOYOTA E2 Вторая": 3, "TOYOTA ZZ Чужая": 4}
+    dry = await create_unf_excess_writeoff(
+        test_session, unf_stock=unf, document_date=datetime(2026, 12, 1)
+    )
+    assert dry["applied"] is False
+    assert dry["lines"] == 1
+    assert dry["quantity"] == 3
+    assert dry["unresolved_quantity"] == 4
+
+    stock_before = (
+        await test_session.execute(select(func.sum(StockByLocation.quantity)))
+    ).scalar_one()
+    result = await create_unf_excess_writeoff(
+        test_session, unf_stock=unf, document_date=datetime(2026, 12, 1), apply=True
+    )
+    await test_session.commit()
+    assert result["applied"] is True
+    items = (
+        (
+            await test_session.execute(
+                select(StockDocumentItem).where(
+                    StockDocumentItem.document_id == result["document_id"]
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(i.autopart_id, int(i.quantity)) for i in items] == [(b.id, 3)]
+    stock_after = (
+        await test_session.execute(select(func.sum(StockByLocation.quantity)))
+    ).scalar_one()
+    assert stock_after == stock_before

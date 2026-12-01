@@ -397,13 +397,14 @@ async def enterprise_data_history_audit(
     summary="Предпросмотр документа начальных остатков для 1С",
 )
 async def enterprise_data_opening_balance_preview(
+    warehouse_id: Optional[int] = Query(default=None),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
     from dz_fastapi.services.one_c_opening_balance import preview_opening_balance
 
     try:
-        return await preview_opening_balance(session)
+        return await preview_opening_balance(session, warehouse_id=warehouse_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -411,6 +412,7 @@ async def enterprise_data_opening_balance_preview(
 class OpeningBalanceRequest(BaseModel):
     document_date: date
     confirm: str = ""
+    warehouse_id: Optional[int] = None
 
 
 @router.post(
@@ -432,6 +434,7 @@ async def enterprise_data_opening_balance_create(
         result = await create_opening_balance_event(
             session,
             document_date=datetime.combine(body.document_date, time(9, 0)),
+            warehouse_id=body.warehouse_id,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -451,13 +454,16 @@ async def enterprise_data_opening_balance_refill_prices(
         gt=0,
         description="Цена для строк, у которых закупочную цену найти нельзя",
     ),
+    warehouse_id: Optional[int] = Query(default=None),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
     from dz_fastapi.services.one_c_opening_balance import refill_opening_balance_prices
 
     try:
-        result = await refill_opening_balance_prices(session, fallback_price=fallback_price)
+        result = await refill_opening_balance_prices(
+            session, warehouse_id=warehouse_id, fallback_price=fallback_price
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     await session.commit()
@@ -477,6 +483,7 @@ class OpeningBalanceRebase(BaseModel):
 async def enterprise_data_opening_balance_rebase(
     data: OpeningBalanceRebase,
     apply: bool = Query(default=False, description="Без apply — только расчёт"),
+    warehouse_id: Optional[int] = Query(default=None),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
@@ -484,7 +491,38 @@ async def enterprise_data_opening_balance_rebase(
 
     try:
         result = await rebase_opening_balance_on_unf(
-            session, unf_stock=data.unf_stock, apply=apply
+            session, unf_stock=data.unf_stock, warehouse_id=warehouse_id, apply=apply
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if apply:
+        await session.commit()
+    return result
+
+
+@router.post(
+    "/enterprise-data/opening-balance/unf-excess",
+    summary="Списать в УНФ излишек сверх наших остатков склада",
+)
+async def enterprise_data_unf_excess_writeoff(
+    data: OpeningBalanceRebase,
+    document_date: date = Query(description="Дата документа списания"),
+    apply: bool = Query(default=False, description="Без apply — только расчёт"),
+    warehouse_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from datetime import datetime, time
+
+    from dz_fastapi.services.one_c_opening_balance import create_unf_excess_writeoff
+
+    try:
+        result = await create_unf_excess_writeoff(
+            session,
+            unf_stock=data.unf_stock,
+            document_date=datetime.combine(document_date, time(9, 0)),
+            warehouse_id=warehouse_id,
+            apply=apply,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
