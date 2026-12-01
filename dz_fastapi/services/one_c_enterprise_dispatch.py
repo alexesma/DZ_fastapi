@@ -29,6 +29,7 @@ from dz_fastapi.models.inventory import (
     StockDocumentItem,
     StockLot,
     StockMovement,
+    Warehouse,
 )
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
 from dz_fastapi.models.partner import (
@@ -45,7 +46,7 @@ from dz_fastapi.models.partner import (
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status, send_body_message
 from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, event_body_objects
-from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
+from dz_fastapi.services.one_c_opening_balance import MAIN_WAREHOUSE_NAME, OPENING_REASON
 from dz_fastapi.services.one_c_outbox import (
     ENTITY_CUSTOMER_ORDER,
     ENTITY_CUSTOMER_RETURN,
@@ -667,6 +668,20 @@ async def _ensure_configured_events(
     return created
 
 
+EXCLUDED_WAREHOUSE_REASON = "Склад не зеркалируется в УНФ (только основной склад)"
+
+
+def _outside_mirrored_warehouse(
+    payload: dict[str, Any] | None, mirrored_warehouse_id: int | None
+) -> bool:
+    """Документ относится к складу, который не отражается в УНФ."""
+    if mirrored_warehouse_id is None or not isinstance(payload, dict):
+        return False
+    warehouse = payload.get("warehouse")
+    warehouse_id = warehouse.get("id") if isinstance(warehouse, dict) else None
+    return warehouse_id is not None and int(warehouse_id) != int(mirrored_warehouse_id)
+
+
 async def dispatch_next(
     session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
 ) -> dict[str, Any]:
@@ -753,11 +768,20 @@ async def dispatch_next(
     seen_references: set[tuple[str, str | bytes]] = set()
     events: list[OneCExchangeEvent] = []
     blocked_event_ids: list[int] = []
+    # В УНФ зеркалится только основной склад: документы по другим складам
+    # (например, «Склад Заказа») в обмен не попадают.
+    mirrored_warehouse_id = await session.scalar(
+        select(Warehouse.id).where(Warehouse.name == MAIN_WAREHOUSE_NAME)
+    )
     for event in candidates:
         if len(events) >= batch_size:
             break
         try:
             payload = await _current_payload(session, event)
+            if _outside_mirrored_warehouse(payload, mirrored_warehouse_id):
+                event.ed_excluded_at = now_moscow()
+                event.ed_exclusion_reason = EXCLUDED_WAREHOUSE_REASON
+                continue
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
         except (KeyError, TypeError, ValueError) as exc:
             event.ed_last_error = str(exc)
