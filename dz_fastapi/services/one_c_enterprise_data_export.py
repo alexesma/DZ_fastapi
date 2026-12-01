@@ -7,6 +7,7 @@ before placing a Body in the FTP exchange.
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from decimal import Decimal
 from os import getenv
@@ -258,17 +259,37 @@ def _vat(parent: ET.Element, rate: Any = "22") -> None:
     _add(vat, "ВидСтавки", "Общая")
 
 
+def _warehouse_guids() -> dict[str, str]:
+    """GUID складов УНФ по названию (JSON в ONE_C_WAREHOUSE_GUIDS)."""
+    raw = getenv("ONE_C_WAREHOUSE_GUIDS", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("ONE_C_WAREHOUSE_GUIDS должен быть JSON-объектом") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("ONE_C_WAREHOUSE_GUIDS должен быть JSON-объектом")
+    return {str(name).strip(): str(guid).strip() for name, guid in parsed.items()}
+
+
 def _warehouse(parent: ET.Element, warehouse: dict[str, Any] | None) -> None:
-    # DragonZap's logical warehouses (for example, "Склад Заказа") belong to
-    # the same physical warehouse.  Sending them literally makes UNF create
-    # incomplete warehouse cards and splits the accounting stock.
-    name = getenv("ONE_C_PHYSICAL_WAREHOUSE_NAME", "Основной склад").strip()
-    if not name:
-        raise ValueError("Не задан физический склад для обмена с УНФ")
+    # Склады DragonZap («Основной склад», «Склад Заказа») зеркалятся в УНФ
+    # одноимёнными складами; места хранения в УНФ не передаются.
+    main_name = getenv("ONE_C_PHYSICAL_WAREHOUSE_NAME", "Основной склад").strip()
+    if not main_name:
+        raise ValueError("Не задан основной склад для обмена с УНФ")
+    warehouse = warehouse or {}
+    name = str(warehouse.get("name") or "").strip() or main_name
     node = _add(parent, "Склад")
     # Без GUID УНФ заводит по имени новую неполную карточку склада (без типа и
-    # вида цен). GUID существующего склада УНФ берём из настроек.
-    guid = getenv("ONE_C_PHYSICAL_WAREHOUSE_GUID", "").strip()
+    # вида цен). Для основного склада GUID берём из настроек, для остальных —
+    # из ONE_C_WAREHOUSE_GUIDS или стабильный из id склада DragonZap.
+    guid = _warehouse_guids().get(name, "")
+    if not guid and name == main_name:
+        guid = getenv("ONE_C_PHYSICAL_WAREHOUSE_GUID", "").strip()
+    if not guid and name != main_name and warehouse.get("id") is not None:
+        guid = _guid("warehouse", warehouse["id"])
     if guid:
         _add(node, "Ссылка", guid)
     _add(node, "Наименование", name)

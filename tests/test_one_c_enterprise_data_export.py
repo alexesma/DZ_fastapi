@@ -36,7 +36,7 @@ DOCUMENT = {
     "items": [ITEM],
     "customer": PARTY,
     "provider": PROVIDER,
-    "warehouse": {"name": "Основной"},
+    "warehouse": {"name": "Основной склад"},
 }
 
 
@@ -71,10 +71,19 @@ def test_document_references_and_stable_guid(kind: str, party_path: str):
     assert _value(first, "Склад/Наименование") == "Основной склад"
 
 
-def test_logical_order_warehouse_uses_the_physical_unf_warehouse():
-    document = {**DOCUMENT, "warehouse": {"name": "Склад Заказа"}}
+def test_order_warehouse_is_mirrored_as_its_own_unf_warehouse(monkeypatch):
+    monkeypatch.delenv("ONE_C_WAREHOUSE_GUIDS", raising=False)
+    document = {**DOCUMENT, "warehouse": {"id": 2, "name": "Склад Заказа"}}
+    first = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", document, COMPANY))
+    second = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", document, COMPANY))
+    assert _value(first, "Склад/Наименование") == "Склад Заказа"
+    assert _value(first, "Склад/Ссылка")
+    assert _value(first, "Склад/Ссылка") == _value(second, "Склад/Ссылка")
+
+    guid = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setenv("ONE_C_WAREHOUSE_GUIDS", '{"Склад Заказа": "%s"}' % guid)
     root = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", document, COMPANY))
-    assert _value(root, "Склад/Наименование") == "Основной склад"
+    assert _value(root, "Склад/Ссылка") == guid
 
 
 def test_unnumbered_supplier_receipt_keeps_stable_unf_number():
