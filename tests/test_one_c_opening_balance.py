@@ -227,3 +227,70 @@ async def test_refill_uses_explicit_fallback_price_for_the_rest(test_session):
     assert result["lines_still_without_price"] == 0
     event = await test_session.get(OneCExchangeEvent, created["event_id"])
     assert Decimal(str(event.payload["items"][0]["cost_price"])) == Decimal("1")
+
+
+@pytest.mark.asyncio
+async def test_rebase_opening_balance_subtracts_other_documents_in_unf(test_session):
+    from datetime import datetime
+
+    from dz_fastapi.models.inventory import StockDocumentItem
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.services.one_c_opening_balance import rebase_opening_balance_on_unf
+
+    main = Warehouse(name="Основной склад")
+    brand = Brand(name="TOYOTA")
+    test_session.add_all([main, brand])
+    await test_session.flush()
+    cell = StorageLocation(name="A 1", warehouse_id=main.id)
+    a = AutoPart(brand_id=brand.id, oem_number="R1", name="Первая")
+    b = AutoPart(brand_id=brand.id, oem_number="R2", name="Вторая")
+    c = AutoPart(brand_id=brand.id, oem_number="R3", name="Третья")
+    test_session.add_all([cell, a, b, c])
+    await test_session.flush()
+    for part, qty in ((a, 10), (b, 4), (c, 3)):
+        await reconcile_stock_absolute(
+            test_session,
+            autopart_id=part.id,
+            storage_location_id=cell.id,
+            target_quantity=qty,
+            unit_cost=Decimal("10"),
+        )
+    created = await create_opening_balance_event(
+        test_session, document_date=datetime(2026, 11, 21, 9, 0)
+    )
+    await test_session.commit()
+
+    # В 1С: документ остатков (10/4/3) + чужие приходы: a +3, b +9, d +2 (нет у нас)
+    unf = {
+        "TOYOTA R1 Первая": 13,
+        "TOYOTA R2 Вторая": 13,
+        "TOYOTA R3 Третья": 3,
+        "TOYOTA R9 Лишняя": 2,
+    }
+    dry = await rebase_opening_balance_on_unf(test_session, unf_stock=unf)
+    assert dry["applied"] is False
+    assert dry["unf_other_quantity"] == 14
+    assert dry["new_quantity"] == 10  # a: 10-3, b: 4-9 -> 0, c: 3
+    assert dry["unf_more_quantity"] == 5
+    assert dry["unf_only_quantity"] == 2
+
+    result = await rebase_opening_balance_on_unf(
+        test_session, unf_stock=unf, apply=True
+    )
+    await test_session.commit()
+    assert result["applied"] is True
+    items = (
+        (
+            await test_session.execute(
+                select(StockDocumentItem).where(
+                    StockDocumentItem.document_id == created["document_id"]
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert sorted(int(i.quantity) for i in items) == [3, 7]
+    event = await test_session.get(OneCExchangeEvent, created["event_id"])
+    await test_session.refresh(event)
+    assert sorted(i["quantity"] for i in event.payload["items"]) == [3, 7]

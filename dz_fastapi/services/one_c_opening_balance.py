@@ -13,8 +13,9 @@ from decimal import Decimal
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from dz_fastapi.core.time import now_moscow
@@ -383,3 +384,158 @@ async def refill_opening_balance_prices(
         "lines_updated": updated,
         "lines_still_without_price": len(zero) - updated,
     }
+
+
+def _one_c_item_name(brand: Optional[str], oem: Optional[str], name: Optional[str]) -> str:
+    """Название номенклатуры так, как оно уходит в 1С (бренд, артикул, название)."""
+    return " ".join(str(v).strip() for v in (brand, oem, name) if v)
+
+
+async def rebase_opening_balance_on_unf(
+    session: AsyncSession,
+    *,
+    unf_stock: dict[str, int],
+    warehouse_id: Optional[int] = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Пересобирает документ начальных остатков как разницу с остатками 1С.
+
+    ``unf_stock`` — текущие остатки склада в 1С по названию номенклатуры
+    (с учётом самого документа начальных остатков). Остатки «от других
+    документов» = остаток 1С минус строки нашего документа. Новый документ =
+    наши текущие остатки минус эти остатки. Что у 1С больше, чем у нас,
+    оприходованием не исправить — такие позиции возвращаются в отчёте.
+    Без ``apply`` ничего не меняется (только расчёт).
+    """
+    from dz_fastapi.models.autopart import AutoPart
+
+    warehouse = await _main_warehouse(session, warehouse_id)
+    document = await _existing_opening(session, warehouse)
+    if document is None:
+        raise LookupError("Документ начальных остатков не создан")
+    document_id = document.id
+    built = await build_opening_rows(session, warehouse)
+    old_items = (
+        (
+            await session.execute(
+                select(StockDocumentItem).where(
+                    StockDocumentItem.document_id == document_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    ids = {int(r["autopart_id"]) for r in built["rows"]} | {
+        int(i.autopart_id) for i in old_items
+    }
+    parts = (
+        (
+            await session.execute(
+                select(AutoPart)
+                .where(AutoPart.id.in_(ids))
+                .options(selectinload(AutoPart.brand))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    names = {
+        int(p.id): _one_c_item_name(
+            getattr(p.brand, "name", None), p.oem_number, p.name
+        )
+        for p in parts
+    }
+
+    old_by_name: dict[str, int] = defaultdict(int)
+    for item in old_items:
+        old_by_name[names.get(int(item.autopart_id), "")] += int(item.quantity or 0)
+    others = {
+        name: max(int(qty) - old_by_name.get(name, 0), 0)
+        for name, qty in unf_stock.items()
+    }
+    others = {n: q for n, q in others.items() if q > 0}
+    others_total = sum(others.values())
+
+    by_part: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in built["rows"]:
+        by_part[int(row["autopart_id"])].append(dict(row))
+
+    budget = dict(others)
+    new_rows: list[dict[str, Any]] = []
+    for autopart_id in sorted(by_part):
+        lines = by_part[autopart_id]
+        name = names.get(autopart_id, "")
+        cut = min(budget.get(name, 0), sum(r["quantity"] for r in lines))
+        if cut:
+            budget[name] -= cut
+            for line in reversed(lines):
+                take = min(line["quantity"], cut)
+                line["quantity"] -= take
+                cut -= take
+                if not cut:
+                    break
+        new_rows.extend(r for r in lines if r["quantity"] > 0)
+
+    our_names = {names.get(a, "") for a in by_part}
+    unf_only = {n: q for n, q in others.items() if n not in our_names}
+    unf_more = {
+        n: left
+        for n, left in budget.items()
+        if left > 0 and n in our_names
+    }
+    amount = sum((r["quantity"] * r["cost_price"] for r in new_rows), Decimal(0))
+    result: dict[str, Any] = {
+        "document_id": document_id,
+        "applied": False,
+        "old_quantity": sum(old_by_name.values()),
+        "unf_quantity_total": sum(int(q) for q in unf_stock.values()),
+        "unf_other_quantity": others_total,
+        "our_quantity": built["quantity"],
+        "new_lines": len(new_rows),
+        "new_quantity": sum(r["quantity"] for r in new_rows),
+        "new_amount": str(amount.quantize(Decimal("0.01"))),
+        "unf_only_positions": len(unf_only),
+        "unf_only_quantity": sum(unf_only.values()),
+        "unf_more_positions": len(unf_more),
+        "unf_more_quantity": sum(unf_more.values()),
+        "unf_only_sample": sorted(unf_only.items(), key=lambda x: -x[1])[:15],
+        "unf_more_sample": sorted(unf_more.items(), key=lambda x: -x[1])[:15],
+    }
+    if not apply:
+        return result
+
+    await session.execute(
+        delete(StockDocumentItem).where(StockDocumentItem.document_id == document_id)
+    )
+    for row in new_rows:
+        session.add(
+            StockDocumentItem(
+                document_id=document_id,
+                autopart_id=row["autopart_id"],
+                quantity=row["quantity"],
+                cost_price=row["cost_price"],
+                gtd_number=row["gtd_number"],
+                country_code=row["country_code"],
+                country_name=row["country_name"],
+            )
+        )
+    await session.flush()
+    event = (
+        await session.execute(
+            select(OneCExchangeEvent)
+            .where(
+                OneCExchangeEvent.entity_type == ENTITY_STOCK_DOCUMENT,
+                OneCExchangeEvent.entity_id == document_id,
+            )
+            .order_by(OneCExchangeEvent.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if event is not None:
+        session.expire(document)
+        event.payload = await build_stock_document_snapshot(session, document_id)
+        flag_modified(event, "payload")
+    result["applied"] = True
+    result["event_id"] = event.id if event else None
+    return result

@@ -464,6 +464,35 @@ async def enterprise_data_opening_balance_refill_prices(
     return result
 
 
+class OpeningBalanceRebase(BaseModel):
+    unf_stock: dict[str, int] = Field(
+        description="Остатки склада в 1С по названию номенклатуры (весь склад)"
+    )
+
+
+@router.post(
+    "/enterprise-data/opening-balance/rebase",
+    summary="Пересобрать документ начальных остатков как разницу с остатками 1С",
+)
+async def enterprise_data_opening_balance_rebase(
+    data: OpeningBalanceRebase,
+    apply: bool = Query(default=False, description="Без apply — только расчёт"),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_opening_balance import rebase_opening_balance_on_unf
+
+    try:
+        result = await rebase_opening_balance_on_unf(
+            session, unf_stock=data.unf_stock, apply=apply
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if apply:
+        await session.commit()
+    return result
+
+
 @router.post(
     "/enterprise-data/history/backfill",
     summary="Подготовить исторические документы для EnterpriseData",
