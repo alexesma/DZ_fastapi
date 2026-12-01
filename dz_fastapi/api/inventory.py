@@ -130,6 +130,7 @@ from dz_fastapi.schemas.inventory import (
     ShipmentDocumentOut,
     ShipmentDocumentUpdate,
     ShipmentImportMatchRequest,
+    ShipmentOrderRef,
     ShipmentPostResult,
     ShipmentProfitReportRow,
     ShipmentsExportOut,
@@ -3054,10 +3055,25 @@ def _shipment_item_to_out(
     )
 
 
-def _shipment_to_out(doc: ShipmentDocument) -> ShipmentDocumentOut:
+async def _shipment_to_out_with_orders(
+    session: AsyncSession, doc: ShipmentDocument
+) -> ShipmentDocumentOut:
+    """Карточка реализации с заказами клиентов напротив каждой позиции."""
+    from dz_fastapi.services.diadoc_shipment_import import shipment_item_orders
+
+    orders = await shipment_item_orders(session, doc)
+    return _shipment_to_out(doc, item_orders=orders)
+
+
+def _shipment_to_out(
+    doc: ShipmentDocument, item_orders: Optional[dict] = None
+) -> ShipmentDocumentOut:
     customer = doc.customer
     warehouse = doc.warehouse
     items = [_shipment_item_to_out(i) for i in (doc.items or [])]
+    if item_orders:
+        for out_item in items:
+            out_item.orders = [ShipmentOrderRef(**ref) for ref in item_orders.get(out_item.id, [])]
     return ShipmentDocumentOut(
         id=doc.id,
         doc_number=doc.doc_number,
@@ -3321,7 +3337,7 @@ async def create_shipment_document(
     await session.flush()
     doc = await _load_shipment(session, doc.id)
     await session.commit()
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.get(
@@ -3850,7 +3866,7 @@ async def get_shipment_document(
     doc = await _load_shipment(session, doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Накладная не найдена")
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.patch(
@@ -3881,7 +3897,7 @@ async def update_shipment_document(
     await session.flush()
     doc = await _load_shipment(session, doc_id)
     await session.commit()
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.post(
@@ -3907,7 +3923,7 @@ async def match_imported_shipment_line(
         raise HTTPException(status_code=400, detail=str(exc))
     await session.commit()
     await session.refresh(doc)
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.post(

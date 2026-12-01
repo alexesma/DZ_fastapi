@@ -452,3 +452,74 @@ async def test_rematch_binds_review_lines_from_recent_orders(test_session):
         .all()
     )
     assert [(i.autopart_id, i.import_match) for i in items] == [(copy.id, "order")]
+
+
+@pytest.mark.asyncio
+async def test_shipment_item_orders_use_links_and_recent_customer_orders(test_session):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import selectinload
+
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+    from dz_fastapi.services.diadoc_shipment_import import shipment_item_orders
+
+    brand = Brand(name="TOYOTA")
+    customer = Customer(name="Клиент", inn="7700000009")
+    test_session.add_all([brand, customer])
+    await test_session.flush()
+    a = AutoPart(brand_id=brand.id, oem_number="A1", name="Первая")
+    b = AutoPart(brand_id=brand.id, oem_number="B1", name="Вторая")
+    c = AutoPart(brand_id=brand.id, oem_number="C1", name="Третья")
+    test_session.add_all([a, b, c])
+    await test_session.flush()
+    moment = datetime(2026, 12, 2, 12, 0, tzinfo=MOSCOW_TZ)  # среда: глубина 2 дня
+    first = CustomerOrder(
+        customer_id=customer.id, order_number="48848", received_at=moment - timedelta(days=1)
+    )
+    second = CustomerOrder(customer_id=customer.id, received_at=moment - timedelta(hours=5))
+    old = CustomerOrder(customer_id=customer.id, received_at=moment - timedelta(days=5))
+    test_session.add_all([first, second, old])
+    await test_session.flush()
+
+    def order_item(order, part):
+        return CustomerOrderItem(
+            order_id=order.id, oem=part.oem_number, brand="TOYOTA",
+            requested_qty=1, ship_qty=1, autopart_id=part.id,
+        )
+
+    linked = order_item(old, c)
+    test_session.add_all([order_item(first, a), order_item(second, a), linked, order_item(old, b)])
+    await test_session.flush()
+    shipment = ShipmentDocument(
+        doc_number="1", doc_date=moment, status=ShipmentDocumentStatus.IMPORTED,
+        customer_id=customer.id, sync_status=SyncStatus.SYNCED,
+    )
+    test_session.add(shipment)
+    await test_session.flush()
+    for part, link in ((a, None), (b, None), (c, linked.id)):
+        test_session.add(
+            ShipmentDocumentItem(
+                document_id=shipment.id, autopart_id=part.id, quantity=1,
+                price=Decimal("10"), customer_order_item_id=link,
+            )
+        )
+    await test_session.commit()
+    loaded = (
+        await test_session.execute(
+            select(ShipmentDocument)
+            .where(ShipmentDocument.id == shipment.id)
+            .options(
+                selectinload(ShipmentDocument.items).selectinload(
+                    ShipmentDocumentItem.customer_order_item
+                )
+            )
+        )
+    ).scalar_one()
+    result = await shipment_item_orders(test_session, loaded)
+    by_part = {item.autopart_id: result.get(item.id, []) for item in loaded.items}
+    assert [(r["id"], r["number"], r["matched_by"]) for r in by_part[a.id]] == [
+        (first.id, "48848", "recent"),
+        (second.id, None, "recent"),
+    ]
+    assert by_part[b.id] == []  # заказ 5 дней назад вне глубины
+    assert [(r["id"], r["matched_by"]) for r in by_part[c.id]] == [(old.id, "document")]

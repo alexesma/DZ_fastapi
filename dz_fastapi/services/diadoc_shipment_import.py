@@ -663,6 +663,90 @@ async def resolve_review_line(
     return item
 
 
+async def shipment_item_orders(
+    session: AsyncSession, shipment: ShipmentDocument
+) -> dict[int, list[dict[str, Any]]]:
+    """Заказы клиентов по каждой позиции реализации: id позиции -> список заказов.
+
+    Сначала берётся прямая связь строки с позицией заказа. Если её нет (в
+    реализации, загруженной из УПД, связи не бывает), ищем заказы того же
+    клиента с той же номенклатурой за последние 2 дня (4 после выходных).
+    """
+    items = list(shipment.items or [])
+    if not items:
+        return {}
+    direct: dict[int, int] = {}
+    for item in items:
+        link = getattr(item, "customer_order_item", None)
+        if link is not None:
+            direct[int(item.id)] = int(link.order_id)
+    derived: dict[int, set[int]] = {}
+    unlinked = [i for i in items if int(i.id) not in direct and i.autopart_id]
+    if unlinked and shipment.customer_id is not None and shipment.doc_date is not None:
+        moment = shipment.doc_date
+        since = datetime.combine(
+            (moment - timedelta(days=order_lookback_days(moment))).date(),
+            time.min,
+            tzinfo=MOSCOW_TZ,
+        )
+        until = datetime.combine((moment + timedelta(days=1)).date(), time.min, tzinfo=MOSCOW_TZ)
+        wanted = {int(i.autopart_id) for i in unlinked}
+        rows = (
+            await session.execute(
+                select(CustomerOrderItem.autopart_id, CustomerOrder.id)
+                .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+                .where(
+                    CustomerOrder.customer_id == shipment.customer_id,
+                    CustomerOrder.received_at >= since,
+                    CustomerOrder.received_at < until,
+                    CustomerOrderItem.autopart_id.in_(wanted),
+                    func.coalesce(CustomerOrderItem.ship_qty, 0) > 0,
+                )
+            )
+        ).all()
+        by_part: dict[int, set[int]] = {}
+        for autopart_id, order_id in rows:
+            by_part.setdefault(int(autopart_id), set()).add(int(order_id))
+        for item in unlinked:
+            if int(item.autopart_id) in by_part:
+                derived[int(item.id)] = by_part[int(item.autopart_id)]
+    order_ids = set(direct.values()).union(*derived.values()) if (direct or derived) else set()
+    if not order_ids:
+        return {}
+    orders = {
+        int(o.id): o
+        for o in (
+            await session.execute(select(CustomerOrder).where(CustomerOrder.id.in_(order_ids)))
+        )
+        .scalars()
+        .all()
+    }
+
+    def ref(order_id: int, matched_by: str) -> Optional[dict[str, Any]]:
+        order = orders.get(order_id)
+        if order is None:
+            return None
+        return {
+            "id": order_id,
+            "number": order.order_number,
+            "status": getattr(order.status, "name", None) or str(order.status or ""),
+            "received_at": order.received_at,
+            "matched_by": matched_by,
+        }
+
+    result: dict[int, list[dict[str, Any]]] = {}
+    for item_id, order_id in direct.items():
+        found = ref(order_id, "document")
+        if found:
+            result[item_id] = [found]
+    for item_id, ids in derived.items():
+        refs = [ref(oid, "recent") for oid in sorted(ids)]
+        refs = [r for r in refs if r]
+        if refs:
+            result[item_id] = refs
+    return result
+
+
 async def rematch_review_lines(
     session: AsyncSession,
     shipment: ShipmentDocument,
