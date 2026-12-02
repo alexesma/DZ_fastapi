@@ -1247,3 +1247,48 @@ async def test_cash_flow_accepts_details_as_list(async_client, ozon_mock):
     assert (await async_client.post("/ozon/sync/cash-flow", json={})).json()["count"] == 1
     row = (await async_client.get("/ozon/records/cash-flow")).json()["items"][0]
     assert row["data"]["payments"] == [{"payment": 5, "currency_code": "RUB"}]
+
+
+async def test_fbo_page_size_period_without_id_and_kit_suggestions(
+    async_client, ozon_mock, test_session
+):
+    from dz_fastapi.models.autopart import AutoPart
+    from dz_fastapi.models.brand import Brand
+
+    toyota = Brand(name="TOYOTA")
+    test_session.add(toyota)
+    await test_session.flush()
+    part = AutoPart(brand_id=toyota.id, oem_number="9015960444", name="Кольцо")
+    test_session.add(part)
+    await test_session.commit()
+    limits = []
+
+    def handler(path, data):
+        if path == "/v3/posting/fbo/list":
+            limits.append(data["limit"])
+            return httpx.Response(200, json={"result": [{"posting_number": "F1"}]})
+        assert path == "/v1/finance/cash-flow-statement/list"
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "page_count": 1,
+                    "cash_flows": [
+                        {"period": {"begin": "2026-12-01", "end": "2026-12-07"}, "orders_amount": 1}
+                    ],
+                    "details": {"period": {"begin": "2026-12-01", "end": "2026-12-07"}},
+                }
+            },
+        )
+
+    ozon_mock(handler)
+    assert (await async_client.post("/ozon/sync/fbo", json={})).status_code == 200
+    assert limits == [100]
+    assert (await async_client.post("/ozon/sync/cash-flow", json={})).json()["count"] == 1
+    items = (await async_client.get("/ozon/records/cash-flow")).json()["items"]
+    assert items[0]["id"] == "2026-12-01_2026-12-07"
+    found = (
+        await async_client.get("/ozon/offer-suggestions?offer_id=TOYOTALEXUS9015960444KIT")
+    ).json()["items"]
+    assert [item["id"] for item in found] == [part.id]
+    assert found[0]["exact"] is False

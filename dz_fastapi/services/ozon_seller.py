@@ -10,7 +10,7 @@ import httpx
 OZON_URL = "https://api-seller.ozon.ru"
 MOSCOW = ZoneInfo("Europe/Moscow")
 PAGE_SIZE = 200
-FBS_PAGE_SIZE = 100  # /v4/posting/fbs/list принимает limit только 1..100
+LIST_PAGE_SIZE = 100  # /v4/posting/fbs/list и /v3/posting/fbo/list принимают limit только 1..100
 MAX_PAGES = 100
 
 
@@ -92,19 +92,20 @@ class OzonSeller:
         return fields(await self.post("/v1/roles", {}), "expires_at")
 
     async def postings(self, dataset: Dataset, since: str, to: str) -> list[dict]:
-        body = {"dir": "DESC", "filter": {"since": since, "to": to}, "limit": PAGE_SIZE}
+        body = {"dir": "DESC", "filter": {"since": since, "to": to}, "limit": LIST_PAGE_SIZE}
         if dataset == Dataset.FBS:
-            body["limit"] = FBS_PAGE_SIZE
             rows = await self.paginate("/v4/posting/fbs/list", body, "postings", "cursor")
             await self.attach_images(rows)
             return rows
 
         rows = []
         for page in range(MAX_PAGES):
-            response = await self.post("/v3/posting/fbo/list", {**body, "offset": page * PAGE_SIZE})
+            response = await self.post(
+                "/v3/posting/fbo/list", {**body, "offset": page * LIST_PAGE_SIZE}
+            )
             batch = objects(response, "result")
             rows.extend(batch)
-            if len(batch) < PAGE_SIZE:
+            if len(batch) < LIST_PAGE_SIZE:
                 await self.attach_images(rows)
                 return rows
         raise OzonError("Слишком много отправлений. Выберите более короткий период.")
@@ -260,15 +261,23 @@ class OzonSeller:
                     "item_delivery_and_return_amount",
                     "services_amount",
                 )
+                period_id = period.get("id")
+                if (
+                    isinstance(period_id, bool)
+                    or not isinstance(period_id, (int, str))
+                    or not period_id
+                ):
+                    period_id = f"{period.get('begin')}_{period.get('end')}"
                 record.update(
-                    id=period.get("id"), date_from=period.get("begin"), date_to=period.get("end")
+                    id=period_id, date_from=period.get("begin"), date_to=period.get("end")
                 )
                 detail = next(
                     (
                         item
                         for item in details
                         if isinstance(item.get("period"), dict)
-                        and item["period"].get("id") == period.get("id")
+                        and item["period"].get("begin") == period.get("begin")
+                        and item["period"].get("end") == period.get("end")
                     ),
                     None,
                 )

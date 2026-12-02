@@ -140,3 +140,46 @@ async def offer_names(session: AsyncSession, account: str, offers: list[str]) ->
         offer: {"autopart_id": part_id, "oem": oem, "brand": brand}
         for offer, part_id, oem, brand in rows
     }
+
+
+KIT_SUFFIX = "KIT"
+
+
+async def suggest_parts(session: AsyncSession, offer_id: str, limit: int = 10) -> list[dict]:
+    """Кандидаты номенклатуры для ручного сопоставления артикула Ozon.
+
+    Перебирает бренд+артикул и тот же артикул без суффикса KIT (комплект).
+    """
+    brands = await load_brand_index(session)
+    variants = [offer_id]
+    if preprocess_oem_number(offer_id).endswith(KIT_SUFFIX):
+        variants.append(preprocess_oem_number(offer_id)[: -len(KIT_SUFFIX)])
+    found: dict[int, dict] = {}
+    for variant in variants:
+        for brand_id, oem in offer_candidates(variant, brands):
+            rows = (
+                await session.execute(
+                    select(
+                        AutoPart.id,
+                        AutoPart.oem_number,
+                        AutoPart.name,
+                        Brand.name,
+                        AutoPart.brand_id,
+                    )
+                    .join(Brand, Brand.id == AutoPart.brand_id)
+                    .where(AutoPart.oem_number == oem)
+                )
+            ).all()
+            for part_id, oem_number, name, brand, part_brand in rows:
+                found.setdefault(
+                    part_id,
+                    {
+                        "id": part_id,
+                        "oem_number": oem_number,
+                        "name": name,
+                        "brand": brand,
+                        "exact": brands.canonical(part_brand) == brand_id
+                        and variant == offer_id,
+                    },
+                )
+    return sorted(found.values(), key=lambda item: not item["exact"])[:limit]

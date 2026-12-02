@@ -15,6 +15,7 @@ from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
 from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.finance import BankTransaction, BankTxnDirection
 from dz_fastapi.models.inventory import ShipmentPackage, Warehouse
 from dz_fastapi.models.ozon import (
@@ -39,7 +40,7 @@ from dz_fastapi.services.ozon_fulfillment import (
     import_posting,
     make_draft,
 )
-from dz_fastapi.services.ozon_offers import auto_map_offers, offer_names
+from dz_fastapi.services.ozon_offers import auto_map_offers, offer_names, suggest_parts
 from dz_fastapi.services.ozon_operations import (
     assemble_fbs,
     close_cancelled_fbs,
@@ -233,24 +234,33 @@ async def record_links(session, account, dataset, rows):
         ).all()
         return {link.record_id: {"return_id": link.return_id} for link in links}
     if dataset == Dataset.PRODUCTS:
-        links = (
-            await session.scalars(
-                select(OzonOfferLink).where(
-                    OzonOfferLink.account_id == account,
-                    OzonOfferLink.offer_id.in_([row.external_id for row in rows]),
+        by_offer = {
+            link.offer_id: (link, brand, oem, name)
+            for link, brand, oem, name in (
+                await session.execute(
+                    select(OzonOfferLink, Brand.name, AutoPart.oem_number, AutoPart.name)
+                    .join(AutoPart, AutoPart.id == OzonOfferLink.autopart_id)
+                    .join(Brand, Brand.id == AutoPart.brand_id)
+                    .where(
+                        OzonOfferLink.account_id == account,
+                        OzonOfferLink.offer_id.in_([row.external_id for row in rows]),
+                    )
                 )
-            )
-        ).all()
-        by_offer = {link.offer_id: link for link in links}
+            ).all()
+        }
         return {
             row.id: {
                 "autopart_id": link.autopart_id,
                 "vat_rate": str(link.vat_rate),
                 "published_stock": link.published_stock,
                 "stock_error": link.stock_error,
+                "brand": brand,
+                "oem": oem,
+                "name": name,
             }
             for row in rows
-            if (link := by_offer.get(row.external_id)) is not None
+            if (found := by_offer.get(row.external_id)) is not None
+            for link, brand, oem, name in [found]
         }
     if dataset == Dataset.CASH_FLOW:
         links = (
@@ -544,6 +554,14 @@ async def auto_map(
     session: AsyncSession = Depends(get_session),
 ):
     return await auto_map_offers(session, account_id(), request.vat_rate)
+
+
+@router.get("/offer-suggestions")
+async def offer_suggestions(
+    offer_id: str = Query(min_length=1, max_length=255),
+    session: AsyncSession = Depends(get_session),
+):
+    return {"items": await suggest_parts(session, offer_id)}
 
 
 @router.put("/offers/{offer_id:path}")
