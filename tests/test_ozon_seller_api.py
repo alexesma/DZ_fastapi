@@ -1292,3 +1292,126 @@ async def test_fbo_page_size_period_without_id_and_kit_suggestions(
     ).json()["items"]
     assert [item["id"] for item in found] == [part.id]
     assert found[0]["exact"] is False
+
+
+async def test_kit_card_from_ozon_expands_into_parts_and_limits_published_stock(
+    async_client, ozon_mock, test_session, created_customers, created_storage
+):
+    from decimal import Decimal as D
+
+    from dz_fastapi.models.autopart import AutoPart, Photo
+    from dz_fastapi.models.brand import Brand
+    from dz_fastapi.models.ozon import AutoPartKitComponent, OzonOfferLink
+    from dz_fastapi.services.ozon_auto_stock import available_for_ozon
+
+    test_session.add(User(id=1, email="kit@example.com", password_hash="test"))
+    warehouse = Warehouse(name="KIT test")
+    test_session.add(warehouse)
+    toyota = Brand(name="TOYOTA")
+    test_session.add(toyota)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    base = AutoPart(brand_id=toyota.id, oem_number="9015960444", name="Кольцо")
+    test_session.add(base)
+    await test_session.flush()
+    test_session.add(
+        StockByLocation(
+            autopart_id=base.id, storage_location_id=created_storage.id, quantity=9
+        )
+    )
+    await test_session.commit()
+    offer = "TOYOTALEXUS9015960444KIT"
+
+    def handler(path, data):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": offer}]})
+        if path == "/v3/product/info/list":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "offer_id": offer,
+                            "name": "Комплект колец 4 шт",
+                            "primary_image": ["https://cdn.example/kit.jpg"],
+                            "images": ["https://cdn.example/kit2.jpg"],
+                        }
+                    ]
+                },
+            )
+        if path == "/v4/product/info/attributes":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "offer_id": offer,
+                            "depth": 100,
+                            "width": 50,
+                            "height": 20,
+                            "dimension_unit": "mm",
+                            "weight": 250,
+                            "weight_unit": "g",
+                        }
+                    ]
+                },
+            )
+        assert path == "/v4/posting/fbs/list"
+        return httpx.Response(
+            200,
+            json={
+                "postings": [
+                    {
+                        "posting_number": "FBS-KIT",
+                        "status": "awaiting_packaging",
+                        "products": [
+                            {
+                                "offer_id": offer,
+                                "sku": 77,
+                                "quantity": 2,
+                                "price": "400.00",
+                                "currency_code": "RUB",
+                            }
+                        ],
+                    }
+                ],
+                "has_next": False,
+            },
+        )
+
+    handler.images = True
+    ozon_mock(handler)
+    for dataset in ("products", "fbs"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    created = await async_client.post(
+        "/ozon/offer-cards",
+        json={"offer_id": offer, "components": [{"autopart_id": base.id, "quantity": 4}]},
+    )
+    assert created.status_code == 200, created.text
+    kit_id = created.json()["autopart_id"]
+    kit = await test_session.get(AutoPart, kit_id)
+    await test_session.refresh(kit)
+    assert kit.oem_number == "9015960444KIT" and kit.length == 100 and kit.weight == 0.25
+    photos = (
+        await test_session.scalars(select(Photo.url).where(Photo.autopart_id == kit_id))
+    ).all()
+    assert set(photos) == {"https://cdn.example/kit.jpg", "https://cdn.example/kit2.jpg"}
+    link = await test_session.scalar(select(OzonOfferLink).where(OzonOfferLink.offer_id == offer))
+    assert link.autopart_id == kit_id and link.vat_rate == D("0")
+    assert await available_for_ozon(test_session, kit_id, warehouse.id) == 2  # 9 // 4
+
+    loaded = await async_client.post(
+        "/ozon/fbs/FBS-KIT/import",
+        json={"customer_id": created_customers[0].id, "warehouse_id": warehouse.id},
+    )
+    assert loaded.status_code == 200, loaded.text
+    items = (
+        await test_session.scalars(
+            select(CustomerOrderItem).where(CustomerOrderItem.order_id == loaded.json()["order_id"])
+        )
+    ).all()
+    assert [(item.autopart_id, item.ship_qty) for item in items] == [(base.id, 8)]
+    assert items[0].requested_price == D("100.00")  # 400 за комплект / 4 штуки
+    rows = (await async_client.get("/ozon/records/products")).json()["items"]
+    assert rows[0]["workflow"]["kit"][0]["quantity"] == 4
+    assert await test_session.scalar(select(func.count(AutoPartKitComponent.id))) == 1

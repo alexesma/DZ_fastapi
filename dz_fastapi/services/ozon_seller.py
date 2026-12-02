@@ -336,6 +336,28 @@ class OzonSeller:
         response = await self.post("/v1/product/import/info", {"task_id": task_id})
         return objects(response.get("result") or {}, "items")
 
+    async def product_card(self, offer_id: str) -> dict:
+        """Карточка товара Ozon: название, фото, габариты. Габариты — по возможности."""
+        response = await self.post("/v3/product/info/list", {"offer_id": [offer_id]})
+        items = objects(response, "items")
+        if not items:
+            raise OzonError("Ozon не нашёл товар с таким артикулом.")
+        card = dict(items[0])
+        try:
+            attributes = await self.post(
+                "/v4/product/info/attributes",
+                {"filter": {"offer_id": [offer_id], "visibility": "ALL"}, "limit": 1},
+            )
+            rows = objects(attributes, "result")
+            if rows:
+                card.update(
+                    fields(rows[0], "height", "depth", "width", "dimension_unit", "weight",
+                           "weight_unit")
+                )
+        except OzonError:
+            pass
+        return card
+
     async def posting_detail(self, number: str) -> dict:
         response = await self.post(
             "/v3/posting/fbs/get",

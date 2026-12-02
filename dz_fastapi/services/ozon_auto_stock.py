@@ -21,6 +21,7 @@ from dz_fastapi.models.partner import (
     StockOrderItem,
     SupplierReceiptItem,
 )
+from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset, OzonError
 from dz_fastapi.services.ozon_sync import OzonBusy, lock, open_seller, scope
 
@@ -32,6 +33,19 @@ def auto_stock_offers() -> set[str]:
 
 
 async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> int | None:
+    kit = await kit_components(session, autopart_id)
+    if kit:
+        counts = []
+        for part_id, per_kit in kit:
+            free = await part_available(session, part_id, warehouse_id)
+            if free is None:
+                return None
+            counts.append(free // per_kit)
+        return min(counts)
+    return await part_available(session, autopart_id, warehouse_id)
+
+
+async def part_available(session, autopart_id: int, warehouse_id: int) -> int | None:
     physical = await session.scalar(
         select(func.sum(StockByLocation.quantity))
         .join(

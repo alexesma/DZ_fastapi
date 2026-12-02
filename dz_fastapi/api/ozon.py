@@ -19,6 +19,7 @@ from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.finance import BankTransaction, BankTxnDirection
 from dz_fastapi.models.inventory import ShipmentPackage, Warehouse
 from dz_fastapi.models.ozon import (
+    AutoPartKitComponent,
     OzonFulfillment,
     OzonOfferLink,
     OzonPackagePosting,
@@ -40,6 +41,7 @@ from dz_fastapi.services.ozon_fulfillment import (
     import_posting,
     make_draft,
 )
+from dz_fastapi.services.ozon_kits import create_kit_card, kit_components, set_components
 from dz_fastapi.services.ozon_offers import auto_map_offers, offer_names, suggest_parts
 from dz_fastapi.services.ozon_operations import (
     assemble_fbs,
@@ -248,8 +250,40 @@ async def record_links(session, account, dataset, rows):
                 )
             ).all()
         }
+        kit_rows = (
+            await session.execute(
+                select(
+                    AutoPartKitComponent.kit_autopart_id,
+                    AutoPartKitComponent.quantity,
+                    AutoPart.id,
+                    AutoPart.oem_number,
+                    AutoPart.name,
+                    Brand.name,
+                )
+                .join(AutoPart, AutoPart.id == AutoPartKitComponent.component_autopart_id)
+                .join(Brand, Brand.id == AutoPart.brand_id)
+                .where(
+                    AutoPartKitComponent.kit_autopart_id.in_(
+                        [found[0].autopart_id for found in by_offer.values()]
+                    )
+                )
+                .order_by(AutoPartKitComponent.id)
+            )
+        ).all()
+        kits = defaultdict(list)
+        for kit_id, quantity, part_id, oem, part_name, part_brand in kit_rows:
+            kits[kit_id].append(
+                {
+                    "id": part_id,
+                    "quantity": quantity,
+                    "brand": part_brand,
+                    "oem": oem,
+                    "name": part_name,
+                }
+            )
         return {
             row.id: {
+                "kit": kits.get(link.autopart_id, []),
                 "autopart_id": link.autopart_id,
                 "vat_rate": str(link.vat_rate),
                 "published_stock": link.published_stock,
@@ -562,6 +596,64 @@ async def offer_suggestions(
     session: AsyncSession = Depends(get_session),
 ):
     return {"items": await suggest_parts(session, offer_id)}
+
+
+class KitComponent(BaseModel):
+    autopart_id: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=1000)
+
+
+class KitComposition(BaseModel):
+    components: list[KitComponent] = Field(min_length=1, max_length=50)
+
+
+class OfferCard(KitComposition):
+    offer_id: str = Field(min_length=1, max_length=255)
+
+
+@router.get("/kits/{autopart_id}")
+async def get_kit(autopart_id: int, session: AsyncSession = Depends(get_session)):
+    rows = await kit_components(session, autopart_id)
+    return {"components": [{"autopart_id": part, "quantity": qty} for part, qty in rows]}
+
+
+@router.put("/kits/{autopart_id}")
+async def put_kit(
+    autopart_id: int,
+    composition: KitComposition,
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        await set_components(
+            session,
+            autopart_id,
+            [(item.autopart_id, item.quantity) for item in composition.components],
+        )
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(422, str(exc)) from None
+    await session.commit()
+    return {"saved": True}
+
+
+@router.post("/offer-cards")
+async def offer_card(card: OfferCard, session: AsyncSession = Depends(get_session)):
+    """Создаёт карточку комплекта в номенклатуре по карточке Ozon и привязывает артикул."""
+    account = account_id()
+    await get_record(session, account, Dataset.PRODUCTS, card.offer_id)
+    try:
+        with translate_ozon_errors():
+            async with open_seller(account) as client:
+                return await create_kit_card(
+                    session,
+                    client,
+                    account,
+                    card.offer_id,
+                    [(item.autopart_id, item.quantity) for item in card.components],
+                )
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(422, str(exc)) from None
 
 
 @router.put("/offers/{offer_id:path}")

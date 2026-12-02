@@ -1,6 +1,7 @@
 from sqlalchemy import (
     JSON,
     BigInteger,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -88,3 +89,22 @@ class OzonPackagePosting(Base):
     fulfillment_id = Column(Integer, ForeignKey("ozon_fulfillments.id"), nullable=False, index=True)
     package_id = Column(Integer, ForeignKey("shipmentpackage.id"), nullable=False, unique=True)
     posting_number = Column(String(255), nullable=False)
+
+
+class AutoPartKitComponent(Base):
+    """Состав комплекта: из каких деталей и в каком количестве собран набор (KIT)."""
+
+    __tablename__ = "autopart_kit_components"
+    __table_args__ = (
+        UniqueConstraint("kit_autopart_id", "component_autopart_id", name="uq_kit_component"),
+        CheckConstraint("quantity > 0", name="ck_kit_component_quantity"),
+        CheckConstraint("kit_autopart_id <> component_autopart_id", name="ck_kit_not_itself"),
+    )
+
+    kit_autopart_id = Column(
+        Integer, ForeignKey("autopart.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    component_autopart_id = Column(
+        Integer, ForeignKey("autopart.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    quantity = Column(Integer, nullable=False)

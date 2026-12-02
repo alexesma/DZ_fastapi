@@ -46,6 +46,7 @@ from dz_fastapi.services.customer_assembly import (
     validate_assembly_packing,
 )
 from dz_fastapi.services.marking_code_parse import fix_russian_layout, parse_marking_code
+from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset
 
 HANDOFF_STATUSES = {"delivering", "delivered"}
@@ -157,49 +158,62 @@ async def import_posting(
         status=STOCK_ORDER_STATUS.NEW,
         packing_required=True,
     )
-    for index, product in enumerate(products, start=1):
+    for product in products:
         offer = product.get("offer_id")
         mapping = mappings.get(offer)
         if mapping is None:
             raise ValueError(
                 f"Сопоставьте артикул Ozon «{offer or 'без артикула'}» с номенклатурой"
             )
-        part = await session.scalar(
-            select(AutoPart)
-            .options(selectinload(AutoPart.brand))
-            .where(AutoPart.id == mapping.autopart_id)
-        )
         sku = positive_int(product.get("sku"), "SKU")
         qty = positive_int(product.get("quantity"), "Количество")
         price = decimal_amount(product.get("price"))
         if product.get("currency_code") != "RUB" or qty > 2**31 - 1 or price >= 10**8:
             raise ValueError("Заказ содержит неподдерживаемую валюту, цену или количество")
-        item = CustomerOrderItem(
-            order=order,
-            row_index=index,
-            external_order_item_id=str(index),
-            external_offer_id=offer[:128],
-            autopart_id=part.id,
-            oem=part.oem_number,
-            brand=part.brand.name,
-            name=part.name,
-            actual_oem=part.oem_number,
-            actual_brand=part.brand.name,
-            actual_name=part.name,
-            requested_qty=qty,
-            ship_qty=qty,
-            reject_qty=0,
-            requested_price=price,
-            status=CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
-            source_payload={"ozon_sku": str(sku), "offer_id": offer, "vat": str(mapping.vat_rate)},
-        )
-        stock_order.items.append(
-            StockOrderItem(
-                customer_order_item=item,
-                autopart_id=part.id,
-                quantity=qty,
+        parts = [(mapping.autopart_id, 1)]
+        kit = await kit_components(session, mapping.autopart_id)
+        if kit:
+            parts = kit
+        units = sum(per_kit for _, per_kit in parts)
+        for position, (part_id, per_kit) in enumerate(parts):
+            part = await session.scalar(
+                select(AutoPart)
+                .options(selectinload(AutoPart.brand))
+                .where(AutoPart.id == part_id)
             )
-        )
+            line_qty = qty * per_kit
+            if line_qty > 2**31 - 1:
+                raise ValueError("Заказ содержит неподдерживаемое количество")
+            payload = {"ozon_sku": str(sku), "offer_id": offer, "vat": str(mapping.vat_rate)}
+            if kit:
+                # Комплект раскрыт в детали: цена комплекта делится поровну на штуки.
+                payload.update(kit_offer=True, kit_per_unit=per_kit, kit_primary=position == 0)
+            item = CustomerOrderItem(
+                order=order,
+                row_index=len(order.items) + 1,
+                external_order_item_id=str(len(order.items) + 1),
+                external_offer_id=offer[:128],
+                autopart_id=part.id,
+                oem=part.oem_number,
+                brand=part.brand.name,
+                name=part.name,
+                actual_oem=part.oem_number,
+                actual_brand=part.brand.name,
+                actual_name=part.name,
+                requested_qty=line_qty,
+                ship_qty=line_qty,
+                reject_qty=0,
+                requested_price=(price / units).quantize(Decimal("0.01")) if kit else price,
+                status=CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
+                source_payload=payload,
+            )
+            stock_order.items.append(
+                StockOrderItem(
+                    customer_order_item=item,
+                    autopart_id=part.id,
+                    quantity=line_qty,
+                )
+            )
     session.add_all([order, stock_order])
     await session.flush()
     link = OzonFulfillment(record_id=record.id, order_id=order.id, warehouse_id=warehouse.id)
@@ -303,7 +317,10 @@ async def packing_snapshot(session, shipment, link):
     for line, item, part in rows:
         if item.order_id != link.order_id or item.autopart_id != line.autopart_id:
             raise ValueError("В накладной есть строка другого заказа или товара")
-        by_id[line.id] = positive_int(item.source_payload.get("ozon_sku"), "SKU")
+        by_id[line.id] = (
+            positive_int(item.source_payload.get("ozon_sku"), "SKU"),
+            item.source_payload,
+        )
         marked |= bool(part.honest_sign_category or part.honest_sign_categories)
     scans = (
         await session.execute(
@@ -322,7 +339,13 @@ async def packing_snapshot(session, shipment, link):
         for row in package.items:
             if row.shipment_item_id not in by_id:
                 raise ValueError("В коробке есть строка без соответствия Ozon")
-            contents[by_id[row.shipment_item_id]] += row.quantity
+            sku, payload = by_id[row.shipment_item_id]
+            if payload.get("kit_offer"):
+                # Комплект в Ozon — одна позиция: считаем по первой детали состава.
+                if payload.get("kit_primary"):
+                    contents[sku] += row.quantity // int(payload.get("kit_per_unit") or 1)
+            else:
+                contents[sku] += row.quantity
         if not contents:
             raise ValueError("Уберите пустые коробки")
         total.update(contents)
@@ -452,7 +475,46 @@ async def create_return(session, record, user_id, *, warehouse_id=None):
     )
     session.add(document)
     await session.flush()
+    kit_lines = [
+        (line, order_item)
+        for line, order_item in lines
+        if order_item.source_payload.get("ozon_sku") == str(sku)
+        and order_item.source_payload.get("kit_offer")
+    ]
+    for line, order_item in kit_lines:
+        # Возврат комплекта возвращает каждую деталь состава: комплектов × штук в комплекте.
+        need = remaining * int(order_item.source_payload.get("kit_per_unit") or 1)
+        used = await session.scalar(
+            select(func.coalesce(func.sum(ReturnItem.quantity), 0))
+            .join(ReturnFromCustomer, ReturnFromCustomer.id == ReturnItem.return_from_customer_id)
+            .where(
+                ReturnItem.shipment_item_id == line.id,
+                ReturnFromCustomer.status != ReturnDocumentStatus.REJECTED,
+            )
+        )
+        if line.quantity - used < need:
+            raise ValueError("Количество возврата превышает доступное по исходной реализации")
+        session.add(
+            ReturnItem(
+                return_from_customer_id=document.id,
+                shipment_item_id=line.id,
+                customer_order_item_id=order_item.id,
+                autopart_id=line.autopart_id,
+                quantity=need,
+                price=line.price,
+                vat_rate=line.vat_rate,
+                oem_number=line.customer_oem,
+                brand_name=line.customer_brand,
+                autopart_name=line.customer_name,
+            )
+        )
+    if kit_lines:
+        remaining = 0
     for line, order_item in lines:
+        if order_item.source_payload.get("kit_offer"):
+            continue
+        if remaining == 0:
+            break
         if order_item.source_payload.get("ozon_sku") != str(sku):
             continue
         consumed = await session.scalar(
