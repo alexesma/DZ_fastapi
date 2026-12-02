@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     )
     ozon_allow_fbs_assembly: bool = Field(False, validation_alias="OZON_ALLOW_FBS_ASSEMBLY")
     ozon_allow_stock_writes: bool = Field(False, validation_alias="OZON_ALLOW_STOCK_WRITES")
+    ozon_allow_product_writes: bool = Field(False, validation_alias="OZON_ALLOW_PRODUCT_WRITES")
     diadoc_client_id: str | None = Field(None, validation_alias="DIADOC_CLIENT_ID")
     diadoc_client_secret: str | None = Field(None, validation_alias="DIADOC_CLIENT_SECRET")
     diadoc_oauth_redirect_uri: str | None = Field(

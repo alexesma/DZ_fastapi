@@ -1130,3 +1130,98 @@ async def test_offers_are_mapped_by_brand_prefix_and_orders_carry_photos(
     assert product["images"] == ["https://cdn.example/a.jpg", "https://cdn.example/b.jpg"]
     assert body["offers"]["DRAGONZAPB1301150"]["brand"] == "DRAGONZAP"
     assert body["offers"]["DRAGONZAPB1301150"]["oem"] == "B1301150"
+
+
+async def test_new_product_is_built_from_nomenclature_and_sent_only_when_enabled(
+    async_client, ozon_mock, test_session, monkeypatch
+):
+    from dz_fastapi.models.autopart import AutoPart, Photo
+    from dz_fastapi.models.brand import Brand
+
+    toyota = Brand(name="TOYOTA")
+    test_session.add(toyota)
+    await test_session.flush()
+    part = AutoPart(
+        brand_id=toyota.id,
+        oem_number="9034112023",
+        name="Свеча",
+        retail_price=Decimal("990.00"),
+        width=40,
+        height=30,
+        length=120,
+        weight=0.25,
+    )
+    test_session.add(part)
+    await test_session.flush()
+    test_session.add(Photo(autopart_id=part.id, url="/uploads/a.jpg"))
+    await test_session.commit()
+    sent = []
+
+    def handler(path, data):
+        if path == "/v1/description-category/tree":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "description_category_id": 10,
+                            "category_name": "Автотовары",
+                            "children": [
+                                {"type_id": 77, "type_name": "Свечи зажигания"},
+                                {"type_id": 78, "type_name": "Фильтры", "disabled": True},
+                            ],
+                        }
+                    ]
+                },
+            )
+        if path == "/v3/product/import":
+            sent.append(data)
+            return httpx.Response(200, json={"result": {"task_id": 55}})
+        assert path == "/v1/product/import/info"
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "items": [
+                        {
+                            "offer_id": "TOYOTALEXUS9034112023",
+                            "status": "imported",
+                            "errors": [],
+                        }
+                    ]
+                }
+            },
+        )
+
+    ozon_mock(handler)
+    types = (await async_client.get("/ozon/catalog/types?q=свечи")).json()["items"]
+    assert types == [
+        {"category_id": 10, "type_id": 77, "name": "Свечи зажигания", "path": "Автотовары"}
+    ]
+    draft = (await async_client.get(f"/ozon/products/draft/{part.id}")).json()
+    assert draft["offer_id"] == "TOYOTALEXUS9034112023"
+    assert draft["images"] == ["https://dragonzap.online/uploads/a.jpg"]
+    body = {
+        "offer_id": draft["offer_id"],
+        "name": draft["name"],
+        "price": "990",
+        "vat_rate": "22",
+        "category_id": 10,
+        "type_id": 77,
+        "images": draft["images"],
+        "length": 120,
+        "width": 40,
+        "height": 30,
+        "weight_kg": 0.25,
+        "attributes": [{"id": 85, "values": [{"dictionary_value_id": 5, "value": "Toyota"}]}],
+    }
+    assert (await async_client.post("/ozon/products/create", json=body)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    assert (await async_client.post("/ozon/products/create", json=body)).json() == {"task_id": 55}
+    item = sent[0]["items"][0]
+    assert item["vat"] == "0.22"
+    assert item["weight"] == 250 and item["weight_unit"] == "g"
+    assert item["depth"] == 120 and item["dimension_unit"] == "mm"
+    assert item["attributes"][0]["values"] == [{"dictionary_value_id": 5, "value": "Toyota"}]
+    status = (await async_client.get("/ozon/products/import/55")).json()
+    assert status["items"][0]["status"] == "imported"

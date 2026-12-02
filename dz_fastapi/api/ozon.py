@@ -29,6 +29,7 @@ from dz_fastapi.models.partner import Customer
 from dz_fastapi.models.user import User
 from dz_fastapi.services.ozon_auto_stock import invalidate_stock_publication
 from dz_fastapi.services.ozon_automation import auto_fbs_ready
+from dz_fastapi.services.ozon_catalog import build_item, draft, find_types
 from dz_fastapi.services.ozon_fulfillment import (
     create_return,
     decimal_amount,
@@ -112,6 +113,7 @@ async def status():
         "auto_fbs_requested": settings.ozon_auto_fbs,
         "auto_fbs_ready": auto_fbs_ready(),
         "fbs_assembly": settings.ozon_allow_fbs_assembly,
+        "product_writes": settings.ozon_allow_product_writes,
     }
 
 
@@ -418,6 +420,117 @@ async def setup(
     return {
         "warehouses": [{"id": key, "name": name} for key, name in warehouses],
         "customers": [{"id": key, "name": name} for key, name in customers],
+    }
+
+
+class AttributeValue(BaseModel):
+    dictionary_value_id: int | None = None
+    value: str = Field(default="", max_length=500)
+
+
+class ProductAttribute(BaseModel):
+    id: int = Field(gt=0)
+    values: list[AttributeValue] = Field(min_length=1, max_length=50)
+
+
+class NewProduct(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    name: str = Field(min_length=1, max_length=500)
+    price: Decimal = Field(gt=0)
+    old_price: Decimal | None = Field(default=None, gt=0)
+    vat_rate: Decimal = Field(ge=0, le=100)
+    category_id: int = Field(gt=0)
+    type_id: int = Field(gt=0)
+    images: list[str] = Field(min_length=1, max_length=15)
+    length: int = Field(gt=0, le=1_000_000)
+    width: int = Field(gt=0, le=1_000_000)
+    height: int = Field(gt=0, le=1_000_000)
+    weight_kg: float = Field(gt=0, le=100_000)
+    attributes: list[ProductAttribute] = Field(max_length=100)
+
+
+@router.get("/catalog/types")
+async def catalog_types(q: str = Query("", max_length=100)):
+    account = account_id()
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            return {"items": await find_types(client, account, q)}
+
+
+@router.get("/catalog/attributes")
+async def catalog_attributes(category_id: int = Query(gt=0), type_id: int = Query(gt=0)):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.category_attributes(category_id, type_id)
+    return {
+        "items": [
+            {
+                key: row.get(key)
+                for key in (
+                    "id", "name", "description", "type", "is_required",
+                    "is_collection", "dictionary_id",
+                )
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.get("/catalog/values")
+async def catalog_values(
+    category_id: int = Query(gt=0),
+    type_id: int = Query(gt=0),
+    attribute_id: int = Query(gt=0),
+    q: str = Query("", max_length=100),
+):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.attribute_values(category_id, type_id, attribute_id, q)
+    return {"items": [{"id": row.get("id"), "value": row.get("value")} for row in rows]}
+
+
+@router.get("/products/draft/{autopart_id}")
+async def product_draft(autopart_id: int, session: AsyncSession = Depends(get_session)):
+    try:
+        return await draft(session, account_id(), autopart_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from None
+
+
+@router.post("/products/create")
+async def create_product(product: NewProduct):
+    if not settings.ozon_allow_product_writes:
+        raise HTTPException(403, "Создание товаров Ozon отключено на сервере.")
+    try:
+        item = build_item(product.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            return {"task_id": await client.import_products([item])}
+
+
+@router.get("/products/import/{task_id}")
+async def import_status(task_id: int):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.import_status(task_id)
+    return {
+        "items": [
+            {
+                "offer_id": row.get("offer_id"),
+                "product_id": row.get("product_id"),
+                "status": row.get("status"),
+                "errors": [
+                    {
+                        "code": err.get("code"),
+                        "message": err.get("description") or err.get("message"),
+                    }
+                    for err in row.get("errors") or []
+                ],
+            }
+            for row in rows
+        ]
     }
 
 

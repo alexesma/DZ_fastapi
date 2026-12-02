@@ -268,6 +268,48 @@ class OzonSeller:
                 raise OzonError("Ozon вернул пустую страницу финансового отчёта.")
         raise OzonError("Слишком много финансовых отчётов. Сократите период загрузки.")
 
+    async def category_tree(self) -> list[dict]:
+        response = await self.post("/v1/description-category/tree", {"language": "DEFAULT"})
+        return objects(response, "result")
+
+    async def category_attributes(self, category_id: int, type_id: int) -> list[dict]:
+        response = await self.post(
+            "/v1/description-category/attribute",
+            {"description_category_id": category_id, "type_id": type_id, "language": "DEFAULT"},
+        )
+        return objects(response, "result")
+
+    async def attribute_values(
+        self, category_id: int, type_id: int, attribute_id: int, query: str = ""
+    ) -> list[dict]:
+        body = {
+            "attribute_id": attribute_id,
+            "description_category_id": category_id,
+            "type_id": type_id,
+            "language": "DEFAULT",
+            "limit": 50,
+        }
+        if query:
+            response = await self.post(
+                "/v1/description-category/attribute/values/search", {**body, "value": query}
+            )
+        else:
+            response = await self.post(
+                "/v1/description-category/attribute/values", {**body, "last_value_id": 0}
+            )
+        return objects(response, "result")
+
+    async def import_products(self, items: list[dict]) -> int:
+        response = await self.post("/v3/product/import", {"items": items})
+        task_id = (response.get("result") or {}).get("task_id")
+        if not isinstance(task_id, int):
+            raise OzonError("Ozon не вернул номер задачи создания товара.")
+        return task_id
+
+    async def import_status(self, task_id: int) -> list[dict]:
+        response = await self.post("/v1/product/import/info", {"task_id": task_id})
+        return objects(response.get("result") or {}, "items")
+
     async def posting_detail(self, number: str) -> dict:
         response = await self.post(
             "/v3/posting/fbs/get",
