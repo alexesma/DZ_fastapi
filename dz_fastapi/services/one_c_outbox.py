@@ -477,7 +477,12 @@ async def build_return_snapshot(
                 "marking_codes": list(item.marking_codes or []),
                 "quantity": int(item.quantity or 0),
                 "price": _value(item.price),
-                "vat_rate": _value(item.vat_rate if item.vat_rate is not None else 22),
+                # Ставка 0 у нас означает «без НДС» (юрлицо Ozon), а не ставку 0%.
+                "vat_rate": (
+                    "none"
+                    if item.vat_rate is not None and Decimal(str(item.vat_rate)) == 0
+                    else _value(item.vat_rate if item.vat_rate is not None else 22)
+                ),
             }
             for item in (document.items or [])
             if int(item.quantity or 0) > 0

@@ -8,7 +8,6 @@ DRAGONZAP B1301150. Бренд узнаём по названиям брендо
 
 from __future__ import annotations
 
-from collections import Counter
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -21,7 +20,8 @@ from dz_fastapi.models.ozon import OzonOfferLink, OzonRecord
 from dz_fastapi.services.diadoc_shipment_import import BrandIndex, _brand_key, load_brand_index
 from dz_fastapi.services.ozon_seller import Dataset
 
-DEFAULT_VAT_RATE = Decimal("22.00")
+# Продажи на Ozon ведёт юрлицо без НДС: по умолчанию ставка 0 («без НДС»).
+DEFAULT_VAT_RATE = Decimal("0.00")
 # Как бренд записан в артикулах Ozon -> как он называется у нас. Toyota на Ozon
 # идёт как TOYOTALEXUS (так заведена почти вся номенклатура), а у нас бренд TOYOTA.
 OZON_BRAND_ALIASES = {"toyotalexus": "toyota"}
@@ -88,11 +88,6 @@ async def auto_map_offers(
             )
         )
     ).all()
-    linked_rates = (
-        await session.scalars(
-            select(OzonOfferLink.vat_rate).where(OzonOfferLink.account_id == account)
-        )
-    ).all()
     linked = set(
         (
             await session.scalars(
@@ -101,9 +96,7 @@ async def auto_map_offers(
         ).all()
     )
     if vat_rate is None:
-        vat_rate = (
-            Counter(linked_rates).most_common(1)[0][0] if linked_rates else DEFAULT_VAT_RATE
-        )
+        vat_rate = DEFAULT_VAT_RATE
     brands = await load_brand_index(session)
     mapped, unmatched = [], []
     for offer in offers:

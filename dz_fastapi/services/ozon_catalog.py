@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.models.autopart import AutoPart, Photo
 from dz_fastapi.models.brand import Brand
-from dz_fastapi.models.ozon import OzonOfferLink
 from dz_fastapi.services.ozon_offers import DEFAULT_VAT_RATE, offer_id_for
 from dz_fastapi.services.ozon_seller import OzonSeller
 
@@ -84,19 +83,13 @@ async def draft(session: AsyncSession, account: str, autopart_id: int) -> dict:
             select(Photo.url).where(Photo.autopart_id == part.id).order_by(Photo.id)
         )
     ).all()
-    rates = (
-        await session.scalars(
-            select(OzonOfferLink.vat_rate).where(OzonOfferLink.account_id == account)
-        )
-    ).all()
-    vat = max(set(rates), key=rates.count) if rates else DEFAULT_VAT_RATE
     return {
         "autopart_id": part.id,
         "brand": brand,
         "offer_id": offer_id_for(brand, part.oem_number),
         "name": f"{part.name} {brand} {part.oem_number}"[:500],
         "price": str(part.retail_price or ""),
-        "vat_rate": str(vat),
+        "vat_rate": str(DEFAULT_VAT_RATE),
         "width": part.width,
         "height": part.height,
         "length": part.length,
