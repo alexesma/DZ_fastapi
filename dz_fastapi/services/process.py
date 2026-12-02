@@ -3431,6 +3431,42 @@ def _pricelist_payload_fingerprint(
     return digest.hexdigest()[:16]
 
 
+def _short_send_error(text: str | None) -> str | None:
+    """Суть отказа почтового сервера без служебных деталей подключения."""
+    if not text:
+        return None
+    match = re.search(r"\((\d{3}),\s*b?['\"]([^'\"]+)['\"]\)", text)
+    if match:
+        return f"сервер ответил {match.group(1)}: {match.group(2)}"
+    return text.strip().splitlines()[-1][:300]
+
+
+async def _last_pricelist_send_error(
+    session: AsyncSession, customer_pricelist_id: int | None
+) -> str | None:
+    """Причина последнего отказа при отправке этого прайса (из журнала писем)."""
+    if customer_pricelist_id is None:
+        return None
+    try:
+        from dz_fastapi.models.email_send_log import EmailSendLog
+
+        text = (
+            await session.execute(
+                select(EmailSendLog.last_error)
+                .where(
+                    EmailSendLog.source == "pricelist",
+                    EmailSendLog.source_id == int(customer_pricelist_id),
+                    EmailSendLog.status == "failed",
+                )
+                .order_by(EmailSendLog.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    except Exception:  # noqa: BLE001 - причина нужна для текста, не для логики
+        return None
+    return _short_send_error(text)
+
+
 async def send_pricelist(
     session: AsyncSession,
     df_excel: pd.DataFrame | None,
@@ -3682,9 +3718,12 @@ async def send_pricelist(
                     recipients=relay_recipients,
                     error="Почтовый транспорт не подтвердил отправку",
                 )
+            reason = await _last_pricelist_send_error(session, customer_pricelist_id)
             raise RuntimeError(
                 "Почтовый транспорт не подтвердил отправку прайс-листа "
+                f"клиенту «{customer.name}» (конфигурация «{config.name}») "
                 f"с адреса {sender or 'не указан'}"
+                + (f". Причина: {reason}" if reason else "")
             )
         if customer_pricelist_id is not None:
             await record_customer_pricelist_delivery_channel(

@@ -44,6 +44,7 @@ from dz_fastapi.crud.settings import (
 from dz_fastapi.models.inventory import ReserveStatus, StockReserve
 from dz_fastapi.models.notification import AppNotification
 from dz_fastapi.models.partner import (
+    Customer,
     CustomerPriceList,
     CustomerPriceListConfig,
     PriceList,
@@ -2654,6 +2655,19 @@ async def check_email_relay_health_task(app: FastAPI):
                 )
 
 
+async def _pricelist_config_label(session, config_id: int) -> str:
+    """Человекочитаемое описание конфигурации прайса: клиент и название (без id)."""
+    try:
+        config = await session.get(CustomerPriceListConfig, config_id)
+        if config is None:
+            return "Конфигурация прайса не найдена"
+        customer = await session.get(Customer, config.customer_id)
+        client = f"Клиент «{customer.name}», " if customer else ""
+        return f"{client}конфигурация «{config.name}»"
+    except Exception:  # noqa: BLE001 - подпись не должна ломать уведомление
+        return f"Конфигурация прайса #{config_id}"
+
+
 async def send_scheduled_customer_pricelists_task(app: FastAPI):
     """
     Проверяет расписания customer pricelist configs и отправляет,
@@ -2822,11 +2836,15 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                                 stale_config.last_stale_blocked_at = now_moscow()
                                 notice_session.add(stale_config)
                             if notify:
+                                stale_label = await _pricelist_config_label(
+                                    notice_session, config_id
+                                )
                                 await create_admin_notifications(
                                     session=notice_session,
                                     title="Устаревший источник исключён из рассылки",
                                     message=(
-                                        f"Конфигурация #{config_id}. {details}. "
+                                        f"{stale_label}. "
+                                        f"{details}. "
                                         "Остальные актуальные источники продолжают рассылаться."
                                     ),
                                     level="warning",
@@ -2881,7 +2899,10 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                                 await _notify_scheduler_issue(
                                     err_session,
                                     subject="Рассылка прайса отложена",
-                                    text=f"Конфигурация #{config_id}. {exc}",
+                                    text=(
+                                        f"{await _pricelist_config_label(err_session, config_id)}. "
+                                        f"{exc}"
+                                    ),
                                 )
                     except Exception as notify_exc:
                         logger.error(
@@ -2904,9 +2925,9 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                             err_session,
                             subject="Ошибка регламента отправки прайсов клиентам",
                             text=(
-                                "Ошибка при автоматической отправке прайса "
-                                f"клиенту для config_id={config_id}.\n"
-                                f"Текст ошибки: {exc}"
+                                "Ошибка при автоматической отправке прайса. "
+                                f"{await _pricelist_config_label(err_session, config_id)}.\n"
+                                f"Причина: {exc}"
                             ),
                         )
                 except Exception as notify_exc:
