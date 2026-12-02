@@ -180,10 +180,6 @@ async def _pick_group_by_stock_or_name(
     return None
 
 
-ORDER_LOOKBACK_DAYS = 2
-ORDER_LOOKBACK_DAYS_AFTER_BREAK = 4
-
-
 def _is_non_working_day(day: date) -> bool:
     if day.weekday() >= 5:
         return True
@@ -195,14 +191,25 @@ def _is_non_working_day(day: date) -> bool:
         return False
 
 
+def previous_working_day(day: date) -> date:
+    """Ближайший рабочий день перед указанным (с учётом выходных и праздников)."""
+    current = day - timedelta(days=1)
+    for _ in range(14):
+        if not _is_non_working_day(current):
+            return current
+        current -= timedelta(days=1)
+    return day - timedelta(days=1)
+
+
 def order_lookback_days(moment: datetime) -> int:
-    """Глубина поиска заказов клиента: 2 дня, а после выходных и праздников — 4."""
+    """Глубина поиска заказов клиента в днях до даты реализации.
+
+    Окно начинается с предыдущего рабочего дня: со вторника по пятницу это вчера
+    и сегодня, в понедельник — пятница, суббота, воскресенье и понедельник; после
+    праздников — последний рабочий день перед ними.
+    """
     day = moment.date()
-    if day.weekday() == 0 or any(
-        _is_non_working_day(day - timedelta(days=offset)) for offset in (1, 2)
-    ):
-        return ORDER_LOOKBACK_DAYS_AFTER_BREAK
-    return ORDER_LOOKBACK_DAYS
+    return (day - previous_working_day(day)).days
 
 
 async def load_recent_order_parts(
@@ -939,7 +946,8 @@ async def shipment_item_orders(
 
     Сначала берётся прямая связь строки с позицией заказа. Если её нет (в
     реализации, загруженной из УПД, связи не бывает), ищем заказы того же
-    клиента с той же номенклатурой за последние 2 дня (4 после выходных).
+    клиента с той же номенклатурой с предыдущего рабочего дня (вчера и сегодня,
+    в понедельник с пятницы, после праздников с последнего рабочего дня).
     """
     items = list(shipment.items or [])
     if not items:

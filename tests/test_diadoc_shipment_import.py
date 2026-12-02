@@ -324,10 +324,12 @@ async def test_equal_names_prefer_own_brand_but_other_ties_stay_unmatched(test_s
 def test_order_lookback_is_two_days_and_four_after_weekend_or_holiday():
     from dz_fastapi.services.diadoc_shipment_import import order_lookback_days
 
-    assert order_lookback_days(datetime(2026, 12, 2, 12, 0)) == 2  # среда
-    assert order_lookback_days(datetime(2026, 12, 7, 12, 0)) == 4  # понедельник
-    assert order_lookback_days(datetime(2026, 12, 6, 12, 0)) == 4  # воскресенье
-    assert order_lookback_days(datetime(2026, 11, 5, 12, 0)) == 4  # после 4 ноября
+    assert order_lookback_days(datetime(2026, 12, 2, 12, 0)) == 1  # среда: вчера и сегодня
+    assert order_lookback_days(datetime(2026, 12, 4, 12, 0)) == 1  # пятница
+    assert order_lookback_days(datetime(2026, 12, 7, 12, 0)) == 3  # понедельник: с пятницы
+    assert order_lookback_days(datetime(2026, 12, 6, 12, 0)) == 2  # воскресенье
+    assert order_lookback_days(datetime(2026, 11, 5, 12, 0)) == 2  # после 4 ноября: со вторника
+    assert order_lookback_days(datetime(2027, 1, 11, 12, 0)) == 11  # после каникул: с 31 декабря
 
 
 @pytest.mark.asyncio
