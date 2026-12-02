@@ -457,7 +457,7 @@ async def import_shipment_from_outgoing_upd(
         ordered = await pick_order_line_for_article(
             session, order_lines, line.oem_number, int(line.quantity), linked_order_items
         )
-        if ordered is not None:
+        if ordered is not None and ordered["autopart_id"] is not None:
             autopart_id, match = ordered["autopart_id"], "order"
         else:
             autopart_id, match = await _find_autopart(
@@ -787,6 +787,8 @@ async def load_order_lines_by_article(
     Заказ клиента приходит до вечера и отгружается в тот же день целиком, так что
     артикул из УПД надёжнее всего искать среди его заказов: там уже определена
     фактическая номенклатура, даже если её артикул другой (замена, свой бренд).
+    Строки заказа без номенклатуры (заказ у поставщика) тоже берутся: по ним
+    находится поставщик для технического прихода.
     """
     if customer_id is None:
         return {}
@@ -810,7 +812,6 @@ async def load_order_lines_by_article(
                 CustomerOrder.customer_id == customer_id,
                 CustomerOrder.received_at >= since,
                 CustomerOrder.received_at < until,
-                CustomerOrderItem.autopart_id.is_not(None),
                 func.coalesce(CustomerOrderItem.ship_qty, 0) > 0,
             )
             .order_by(CustomerOrder.received_at, CustomerOrderItem.id)
@@ -821,12 +822,11 @@ async def load_order_lines_by_article(
         entry = {
             "item_id": int(item_id),
             "order_id": int(order_id),
-            "autopart_id": int(autopart_id),
+            "autopart_id": int(autopart_id) if autopart_id is not None else None,
             "ship_qty": int(ship_qty or 0),
             "received_at": received_at,
         }
-        for raw in {oem, actual_oem}:
-            key = preprocess_oem_number(str(raw)) if raw else None
+        for key in {preprocess_oem_number(str(raw)) for raw in (oem, actual_oem) if raw}:
             if key:
                 index.setdefault(key, []).append(entry)
     return index
@@ -1009,7 +1009,7 @@ async def rematch_review_lines(
         ordered = await pick_order_line_for_article(
             session, order_lines, line.get("article"), int(line.get("quantity") or 0), taken
         )
-        if ordered is not None:
+        if ordered is not None and ordered["autopart_id"] is not None:
             autopart_id, match = ordered["autopart_id"], "order"
             taken.add(ordered["item_id"])
         else:
@@ -1028,6 +1028,56 @@ async def rematch_review_lines(
         )
         matched += 1
     return matched
+
+
+async def relink_shipment_lines(
+    session: AsyncSession,
+    shipment: ShipmentDocument,
+    *,
+    brand_index: Optional[BrandIndex] = None,
+) -> int:
+    """Привязывает строки реализации без связи к позициям заказов клиента.
+
+    Артикул строки ищется среди свежих заказов клиента; номенклатура берётся из
+    заказа (фактическая замена, свой бренд), а при его отсутствии определяется по
+    обычным правилам. Строки с уже существующей связью не трогаем.
+    """
+    items = [i for i in (shipment.items or []) if i.customer_order_item_id is None]
+    if not items or shipment.customer_id is None or shipment.doc_date is None:
+        return 0
+    brand_index = brand_index or await load_brand_index(session)
+    order_parts = await load_recent_order_parts(session, shipment.customer_id, shipment.doc_date)
+    order_lines = await load_order_lines_by_article(
+        session, shipment.customer_id, shipment.doc_date
+    )
+    taken = {
+        int(i.customer_order_item_id)
+        for i in (shipment.items or [])
+        if i.customer_order_item_id is not None
+    }
+    linked = 0
+    for item in sorted(items, key=lambda i: i.id):
+        article = item.import_article or item.customer_oem
+        ordered = await pick_order_line_for_article(
+            session, order_lines, article, int(item.quantity or 0), taken
+        )
+        if ordered is None:
+            continue
+        autopart_id = ordered["autopart_id"]
+        if autopart_id is None:
+            autopart_id, _ = await _find_autopart(
+                session, article, item.customer_name, brand_index, order_parts
+            )
+        taken.add(ordered["item_id"])
+        item.customer_order_item_id = ordered["item_id"]
+        if autopart_id is not None:
+            if item.autopart_id != autopart_id:
+                item.reserve_id = None
+            item.autopart_id = int(autopart_id)
+            item.import_match = "order"
+        linked += 1
+    await session.flush()
+    return linked
 
 
 async def rematch_all_imported(session: AsyncSession, *, limit: int = 500) -> dict[str, int]:

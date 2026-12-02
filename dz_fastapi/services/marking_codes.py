@@ -575,6 +575,7 @@ async def allocate_marking_codes_for_shipment_allocation(
     allocation: ShipmentDocumentItemLotAllocation,
     shipment_document_id: int | None = None,
     shipment_document_item_id: int | None = None,
+    expected_codes: list[str] | None = None,
 ) -> list[str]:
     """Автоназначение: первые свободные коды партии на свободные места.
 
@@ -601,6 +602,11 @@ async def allocate_marking_codes_for_shipment_allocation(
             ProductMarkingCode.stock_lot_id == allocation.stock_lot_id,
             ProductMarkingCode.status == MarkingCodeStatus.IN_STOCK,
             ProductMarkingCode.id.notin_(scanned_elsewhere),
+            *(
+                (ProductMarkingCode.code.in_(expected_codes),)
+                if expected_codes is not None
+                else ()
+            ),
         )
         .order_by(ProductMarkingCode.id.asc())
         .limit(quantity)
@@ -609,6 +615,8 @@ async def allocate_marking_codes_for_shipment_allocation(
     )
     marking_rows = list(rows.scalars().all())
     codes = [str(row.code) for row in marking_rows]
+    if expected_codes is not None and set(codes) != set(expected_codes):
+        raise ValueError("Коды УПД отсутствуют в доступном остатке партии")
     if not codes:
         return []
     if len(codes) < quantity:

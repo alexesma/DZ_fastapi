@@ -91,14 +91,15 @@ async def build_shipment_snapshot(
     session: AsyncSession,
     shipment_id: int,
 ) -> dict[str, Any]:
+    from dz_fastapi.services.marking_codes import autoparts_marked_by_category
+
+    await session.flush()
     document = (
         await session.execute(
             select(ShipmentDocument)
             .where(ShipmentDocument.id == shipment_id)
+            .execution_options(populate_existing=True)
             .options(
-                selectinload(ShipmentDocument.items)
-                .selectinload(ShipmentDocumentItem.autopart)
-                .selectinload(AutoPart.brand),
                 selectinload(ShipmentDocument.items)
                 .selectinload(ShipmentDocumentItem.allocations)
                 .selectinload(ShipmentDocumentItemLotAllocation.stock_lot),
@@ -110,6 +111,14 @@ async def build_shipment_snapshot(
     if document is None:
         raise LookupError("Реализация не найдена")
     customer = document.customer
+    part_ids = {item.autopart_id for item in document.items if item.autopart_id}
+    marked = await autoparts_marked_by_category(session, part_ids)
+    parts = {
+        part.id: _item_autopart_payload(part)
+        for part in await session.scalars(
+            select(AutoPart).where(AutoPart.id.in_(part_ids)).options(selectinload(AutoPart.brand))
+        )
+    } if part_ids else {}
     return {
         "document_id": document.id,
         "document_number": document.doc_number or f"DZ-{document.id}",
@@ -149,7 +158,7 @@ async def build_shipment_snapshot(
         "items": [
             {
                 "item_id": item.id,
-                "physical": _item_autopart_payload(item.autopart),
+                "physical": parts.get(item.autopart_id) or _item_autopart_payload(None),
                 "customer_oem": item.customer_oem,
                 "customer_brand": item.customer_brand,
                 "customer_name": item.customer_name,
@@ -158,6 +167,13 @@ async def build_shipment_snapshot(
                 "vat_rate": _value(item.vat_rate),
                 "cost_price": _value(item.cost_price),
                 "cost_total": _value(item.cost_total),
+                "marking_required": item.autopart_id in marked,
+                "import_marking_codes": list(item.import_marking_codes or []),
+                "marking_codes": [
+                    code
+                    for allocation in item.allocations
+                    for code in allocation.marking_codes or []
+                ],
                 "allocations": [
                     {
                         "stock_lot_id": allocation.stock_lot_id,
@@ -577,6 +593,7 @@ async def enqueue_one_c_event(
     event_type: str,
     payload: dict[str, Any],
     ed_only: bool = False,
+    refresh_pending: bool = False,
 ) -> OneCExchangeEvent:
     # A business transition is immutable. Its snapshot may nevertheless gain
     # derived values after first enqueue (for example FIFO allocations after
@@ -603,9 +620,15 @@ async def enqueue_one_c_event(
             )
             .order_by(OneCExchangeEvent.id.desc())
             .limit(1)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if latest is not None and latest.event_type == event_type:
+        if refresh_pending and not event_can_be_rebuilt(latest):
+            raise ValueError("Событие уже передавалось в 1С")
+        if refresh_pending:
+            latest.payload = payload
+            latest.ed_last_error = None
         return latest
 
     transition_no = 1
@@ -654,8 +677,20 @@ async def enqueue_one_c_event(
     return event
 
 
+def event_can_be_rebuilt(event: OneCExchangeEvent) -> bool:
+    return (
+        event.status == OneCExchangeEventStatus.PENDING
+        and not event.attempt_count
+        and event.ed_message_no is None
+        and event.ed_sent_at is None
+        and event.ed_transport_confirmed_at is None
+        and event.ed_unf_received_at is None
+    )
+
+
 async def enqueue_shipment_event(
-    session: AsyncSession, shipment_id: int, event_type: str = EVENT_POSTED
+    session: AsyncSession, shipment_id: int, event_type: str = EVENT_POSTED,
+    *, refresh_pending: bool = False,
 ) -> OneCExchangeEvent:
     payload = await build_shipment_snapshot(session, shipment_id)
     return await enqueue_one_c_event(
@@ -664,6 +699,7 @@ async def enqueue_shipment_event(
         entity_id=shipment_id,
         event_type=event_type,
         payload=payload,
+        refresh_pending=refresh_pending,
     )
 
 

@@ -149,6 +149,7 @@ async def _create_exchange_documents(
         Decimal(str(item.packaging_cost or 0)) / Decimal(produced) if produced else Decimal(0)
     )
     writeoff = StockDocument(
+        source_production_wave_id=wave.id,
         doc_type=StockDocumentType.MANUAL_WRITEOFF,
         status=StockDocumentStatus.POSTED,
         document_date=document_date - timedelta(hours=2),
@@ -159,6 +160,7 @@ async def _create_exchange_documents(
         posted_at=now_moscow(),
     )
     receipt = StockDocument(
+        source_production_wave_id=wave.id,
         doc_type=StockDocumentType.MANUAL_RECEIPT,
         status=StockDocumentStatus.POSTED,
         document_date=document_date - timedelta(hours=1),
@@ -229,6 +231,7 @@ async def backflush_finished(
     reference: str,
     warehouse_id: Optional[int] = None,
     document_date: Optional[datetime] = None,
+    source_shipment_item_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Выпускает до ``quantity`` готового товара; возвращает партии готового для списания.
 
@@ -265,6 +268,7 @@ async def backflush_finished(
     else:
         warehouse = await ensure_default_warehouse(session)
     wave = ProductionWave(
+        source_shipment_item_id=source_shipment_item_id,
         warehouse_id=warehouse.id,
         status=ProductionWaveStatus.IN_PROGRESS,
         source=ProductionWaveSource.SCHEDULED,

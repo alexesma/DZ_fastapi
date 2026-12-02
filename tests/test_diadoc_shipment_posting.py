@@ -28,6 +28,12 @@ from dz_fastapi.services.diadoc_shipment_posting import (
 from dz_fastapi.services.inventory_stock import reconcile_stock_absolute
 
 
+def _unmarked_upd() -> str:
+    from tests.test_diadoc_shipment_import import UPD
+
+    return UPD.replace("<НомСредИдентТов>010460123456789021ABC123</НомСредИдентТов>", "")
+
+
 async def _world(test_session, *, stock: int, wanted: int):
     brand = Brand(name="TOYOTA")
     warehouse = Warehouse(name="Основной склад")
@@ -159,6 +165,134 @@ async def test_reapply_rewrites_stock_without_double_write_off(test_session):
     result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
     assert result["skipped"] == [shipment.id]
     assert await _stock(test_session, part) == 2
+
+
+@pytest.mark.asyncio
+async def test_reapply_relinks_lines_to_customer_orders_and_their_nomenclature(test_session):
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+
+    part, shipment, item = await _world(test_session, stock=0, wanted=2)
+    item.customer_oem = "P1"
+    cell = (await test_session.execute(select(StorageLocation))).scalars().first()
+    actual = AutoPart(brand_id=part.brand_id, oem_number="DZ-ACTUAL", name="Фактическая")
+    test_session.add(actual)
+    await test_session.flush()
+    await reconcile_stock_absolute(
+        test_session,
+        autopart_id=actual.id,
+        storage_location_id=cell.id,
+        target_quantity=5,
+        unit_cost=Decimal("10"),
+    )
+    order = CustomerOrder(
+        customer_id=shipment.customer_id,
+        received_at=datetime(2026, 12, 2, 9, 0, tzinfo=MOSCOW_TZ),
+    )
+    test_session.add(order)
+    await test_session.flush()
+    order_item = CustomerOrderItem(
+        order_id=order.id, oem="P1", brand="TOYOTA", requested_qty=2, ship_qty=2,
+        autopart_id=actual.id,
+    )
+    test_session.add(order_item)
+    await test_session.commit()
+    first = await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+    assert first["covered"] == 2  # по старой привязке товара нет: технический приход
+
+    day = shipment.doc_date.date()
+    result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
+    await test_session.commit()
+
+    assert result["relinked"] == 1
+    assert result["technical_retired"] == 1
+    assert result["covered"] == 0 and result["shortage"] == 0
+    await test_session.refresh(item)
+    assert item.customer_order_item_id == order_item.id
+    assert item.autopart_id == actual.id
+    assert await _stock(test_session, actual) == 3
+    assert await _stock(test_session, part) == 0  # технический приход снят
+    event = (await test_session.scalars(
+        select(OneCExchangeEvent).where(OneCExchangeEvent.entity_type == "shipment")
+    )).one()
+    assert event.payload["items"][0]["physical"]["autopart_id"] == actual.id
+
+
+@pytest.mark.asyncio
+async def test_reapply_skips_shipment_already_in_unf_package(test_session):
+    part, shipment, _ = await _world(test_session, stock=5, wanted=3)
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    event = (await test_session.scalars(select(OneCExchangeEvent))).one()
+    event.ed_message_no = 21
+    await test_session.commit()
+    day = shipment.doc_date.date()
+
+    result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
+
+    assert result["skip_reasons"] == {shipment.id: "already_sent_to_one_c"}
+    assert await _stock(test_session, part) == 2
+    assert event.ed_message_no == 21
+
+
+@pytest.mark.asyncio
+async def test_empty_reapply_preserves_unrelated_technical_receipt(test_session):
+    from dz_fastapi.services.technical_receipts import add_technical_receipt_lines
+
+    part, shipment, item = await _world(test_session, stock=0, wanted=2)
+    day = shipment.doc_date.date()
+    [(receipt, _, _)] = await add_technical_receipt_lines(test_session, item, 2, day)
+    await test_session.commit()
+
+    result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
+
+    assert result["technical_retired"] == 0
+    assert await _stock(test_session, part) == 2
+    assert receipt.replaced_at is None
+
+
+@pytest.mark.asyncio
+async def test_imported_marking_waits_for_exact_codes_and_rebuilds_xml(test_session):
+    from xml.etree import ElementTree as ET
+
+    from dz_fastapi.models.inventory import MarkingCodeStatus, ProductMarkingCode, StockLot
+    from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, object_xml
+
+    part, shipment, item = await _world(test_session, stock=2, wanted=1)
+    expected = "010460123456789021ABCDEFGHIJKLM"
+    other = "010460123456789021NOPQRSTUVWXYZ"
+    item.import_marking_codes = [expected]
+    lot = (await test_session.scalars(select(StockLot))).one()
+    wrong_code = ProductMarkingCode(
+        code=other, autopart_id=part.id, stock_lot_id=lot.id, status=MarkingCodeStatus.IN_STOCK
+    )
+    test_session.add(wrong_code)
+    await test_session.commit()
+
+    result = await apply_imported_shipment_stock(test_session, shipment.id)
+    event = (await test_session.scalars(select(OneCExchangeEvent))).one()
+    company = {"short_name": "Драгонзап", "inn": "1234567890", "kpp": "123456789"}
+    assert result["shortage"] == 1
+    assert result["covered"] == 0
+    assert await _stock(test_session, part) == 2
+    payload = {**event.payload, "warehouse": {"name": "Основной склад"}}
+    with pytest.raises(ValueError, match="Число КИ"):
+        object_xml("Документ.РеализацияТоваровУслуг", payload, company)
+
+    matching_code = ProductMarkingCode(
+        code=expected, autopart_id=part.id, stock_lot_id=lot.id, status=MarkingCodeStatus.IN_STOCK
+    )
+    test_session.add(matching_code)
+    await test_session.commit()
+
+    retry = await retry_shortages(test_session, shipment_id=shipment.id)
+    assert retry == {"items": 1, "written": 1}
+    assert await _stock(test_session, part) == 1
+    assert matching_code.status == MarkingCodeStatus.SHIPPED
+    assert wrong_code.status == MarkingCodeStatus.IN_STOCK
+    assert event.payload["items"][0]["marking_codes"] == [expected]
+    payload = {**event.payload, "warehouse": {"name": "Основной склад"}}
+    document = ET.fromstring(object_xml("Документ.РеализацияТоваровУслуг", payload, company))
+    assert [code.text for code in document.findall(f".//{{{DATA_NS}}}Штрихкод")] == [expected]
 
 
 @pytest.mark.asyncio
@@ -347,7 +481,6 @@ async def test_real_receipt_replaces_technical_one_partly(test_session):
 @pytest.mark.asyncio
 async def test_import_applies_stock_only_from_the_start_date(test_session, tmp_path):
     from dz_fastapi.services.diadoc_shipment_import import import_shipment_from_outgoing_upd
-    from tests.test_diadoc_shipment_import import UPD
 
     brand = Brand(name="TESTBRAND")
     warehouse = Warehouse(name="Основной склад")
@@ -366,7 +499,7 @@ async def test_import_applies_stock_only_from_the_start_date(test_session, tmp_p
         unit_cost=Decimal("100"),
     )
     path = tmp_path / "upd.xml"
-    path.write_text(UPD, encoding="utf-8")
+    path.write_text(_unmarked_upd(), encoding="utf-8")
 
     def outgoing(number):
         return DiadocOutgoingDocument(
@@ -422,7 +555,6 @@ async def test_import_links_order_item_and_releases_its_reserve(test_session, tm
     from dz_fastapi.models.inventory import ReserveStatus, StockReserve
     from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
     from dz_fastapi.services.diadoc_shipment_import import import_shipment_from_outgoing_upd
-    from tests.test_diadoc_shipment_import import UPD
 
     brand = Brand(name="TESTBRAND")
     warehouse = Warehouse(name="Основной склад")
@@ -463,7 +595,7 @@ async def test_import_links_order_item_and_releases_its_reserve(test_session, tm
         customer_order_item_id=order_item.id,
     )
     path = tmp_path / "upd.xml"
-    path.write_text(UPD, encoding="utf-8")
+    path.write_text(_unmarked_upd(), encoding="utf-8")
     outgoing = DiadocOutgoingDocument(
         environment="staging",
         from_box_id_guid="box-1",
@@ -644,3 +776,27 @@ async def test_without_link_recent_supplier_orders_of_the_same_part_are_used(tes
 
     lines = await _receipt_lines(test_session)
     assert [name for name, _ in lines] == ["Поставщик В"]
+
+
+@pytest.mark.asyncio
+async def test_supplier_attribution_excludes_future_orders_and_caps_quantity(test_session):
+    from dz_fastapi.models.partner import SupplierOrder
+    from dz_fastapi.services.technical_receipts import UNDEFINED_PROVIDER_NAME
+
+    part, shipment, _ = await _world(test_session, stock=0, wanted=3)
+    customer = await test_session.get(Customer, shipment.customer_id)
+    await _supplier_orders(
+        test_session, part, customer, linked=False,
+        quantities=[("Текущий", 1, "40.00"), ("Будущий", 10, "80.00")],
+    )
+    future = (await test_session.scalars(
+        select(SupplierOrder).order_by(SupplierOrder.id.desc()).limit(1)
+    )).one()
+    future.sent_at = datetime(2026, 12, 3, 10, 0, tzinfo=MOSCOW_TZ)
+    await test_session.commit()
+
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    lines = await _receipt_lines(test_session)
+    assert [(name, [line[0] for line in entries]) for name, entries in lines] == [
+        ("Текущий", [1]), (UNDEFINED_PROVIDER_NAME, [2]),
+    ]

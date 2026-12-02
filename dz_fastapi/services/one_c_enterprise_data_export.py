@@ -30,7 +30,7 @@ SUPPORTED_OBJECTS = frozenset(
         "Документ.ВозвратТоваровОтПокупателя",
         "Документ.ВозвратТоваровПоставщику",
         "Документ.ОприходованиеТоваров",
-        "Документ.СписаниеТоваров",
+        "Документ.СписаниеЗапасов",
     }
 )
 
@@ -242,11 +242,16 @@ def _supplier_settlements(
     _currency_key(_add(data, "ВалютаВзаиморасчетов"))
 
 
-def _unit(parent: ET.Element) -> None:
+def _unit(parent: ET.Element, item: dict[str, Any]) -> None:
+    product = item.get("physical") or item.get("autopart") or item
+    package_in_cm = (
+        str(product.get("brand") or "").upper() == "DRAGONZAP"
+        and product.get("oem") == "DZPACKAGE"
+    )
     unit = _add(parent, "ЕдиницаИзмерения")
     classifier = _add(unit, "ДанныеКлассификатора")
-    _add(classifier, "Код", "796")
-    _add(classifier, "Наименование", "шт")
+    _add(classifier, "Код", "004" if package_in_cm else "796")
+    _add(classifier, "Наименование", "см" if package_in_cm else "шт")
 
 
 def _vat(parent: ET.Element, rate: Any = "22") -> None:
@@ -358,7 +363,7 @@ def _goods_row(
     product = _add(row, "ДанныеНоменклатуры")
     _product_key(_add(product, "Номенклатура"), item)
     if require_unit:
-        _unit(row)
+        _unit(row, item)
     quantity = item.get("quantity")
     if quantity is None:
         quantity = item.get("requested_qty")
@@ -379,7 +384,7 @@ def _goods_row(
     )
 
 
-def _return_rows(node: ET.Element, items: list[dict], document_identity: str) -> None:
+def _marked_goods_rows(node: ET.Element, items: list[dict], document_identity: str) -> None:
     goods = _add(node, "Товары")
     markings = None
     seen = set()
@@ -388,11 +393,15 @@ def _return_rows(node: ET.Element, items: list[dict], document_identity: str) ->
         if codes:
             item = {**item, "row_index": number}
         _goods_row(goods, item, require_unit=True, document_identity=document_identity)
-        if not codes:
+        if not codes and not item.get("marking_required") and not item.get("import_marking_codes"):
             continue
-        codes = return_unit_codes(codes, Decimal(str(item["quantity"])))
+        codes = return_unit_codes(codes or [], item["quantity"])
+        if item.get("import_marking_codes") and set(codes) != set(
+            return_unit_codes(item["import_marking_codes"], item["quantity"])
+        ):
+            raise ValueError("Коды складского списания отличаются от кодов УПД")
         if seen.intersection(codes):
-            raise ValueError("КИ повторяется в разных строках возврата")
+            raise ValueError("КИ повторяется в разных строках документа")
         seen.update(codes)
         if markings is None:
             markings = _add(node, "МаркировкиУпаковок")
@@ -434,7 +443,7 @@ def serialize_object(
     if object_type == "Справочник.Номенклатура":
         _product_key(_add(node, "КлючевыеСвойства"), payload)
         _add(node, "ТипНоменклатуры", "Товар")
-        _unit(node)
+        _unit(node, payload)
         return node
 
     if company is None:
@@ -447,7 +456,7 @@ def serialize_object(
         "Документ.ВозвратТоваровОтПокупателя": "customer-return",
         "Документ.ВозвратТоваровПоставщику": "supplier-return",
         "Документ.ОприходованиеТоваров": "stock-receipt",
-        "Документ.СписаниеТоваров": "stock-writeoff",
+        "Документ.СписаниеЗапасов": "stock-writeoff",
     }[object_type]
     document_identity = f"{kind}:{payload['document_id']}"
     _document_key(node, payload, company, kind)
@@ -485,9 +494,7 @@ def serialize_object(
         _customer_settlements(node, payload["customer"], company)
         if payload.get("customer_order"):
             _customer_order_key(node, payload["customer_order"], company)
-        rows = _add(node, "Товары")
-        for item in payload.get("items") or []:
-            _goods_row(rows, item, require_unit=True, document_identity=document_identity)
+        _marked_goods_rows(node, payload.get("items") or [], document_identity)
     elif object_type == "Документ.ПоступлениеТоваровУслуг":
         key = node.find(_tag("КлючевыеСвойства"))
         _incoming_document(key, payload)
@@ -515,7 +522,7 @@ def serialize_object(
         _add(node, "СуммаВключаетНДС", "true")
         _warehouse(node, payload.get("warehouse"))
         _counterparty_key(_add(node, "Контрагент"), payload["customer"], "customer")
-        _return_rows(node, payload.get("items") or [], document_identity)
+        _marked_goods_rows(node, payload.get("items") or [], document_identity)
     elif object_type == "Документ.ВозвратТоваровПоставщику":
         key = node.find(_tag("КлючевыеСвойства"))
         _counterparty_key(_add(key, "Контрагент"), payload["provider"], "provider")
@@ -524,14 +531,17 @@ def serialize_object(
         _add(node, "СуммаВключаетНДС", "true")
         _warehouse(node, payload.get("warehouse"))
         _supplier_settlements(node, payload["provider"], company)
-        _return_rows(node, payload.get("items") or [], document_identity)
-    elif object_type == "Документ.ОприходованиеТоваров":
-        # Состав сверен со схемой EnterpriseData 1.22 и реальным документом УНФ:
-        # ВидОперации обязателен, Комментария и НДС в строке нет, а Сумма и
-        # ТипЗапасов в строке обязательны.
+        _marked_goods_rows(node, payload.get("items") or [], document_identity)
+    elif object_type in {"Документ.ОприходованиеТоваров", "Документ.СписаниеЗапасов"}:
+        is_writeoff = object_type == "Документ.СписаниеЗапасов"
         key = node.find(_tag("КлючевыеСвойства"))
-        _add(key, "ВидОперации", "ОприходованиеСобственныхТоваров")
+        _add(
+            key, "ВидОперации",
+            "СписаниеСобственныхТоваров" if is_writeoff else "ОприходованиеСобственныхТоваров",
+        )
         _warehouse(node, payload.get("warehouse"))
+        if is_writeoff:
+            _optional(node, "Основание", payload.get("reason"))
         lines = []
         for item in payload.get("items") or []:
             quantity = Decimal(str(item.get("quantity") or 0))
@@ -543,27 +553,11 @@ def serialize_object(
             row = _add(rows, "Строка")
             product = _add(row, "ДанныеНоменклатуры")
             _product_key(_add(product, "Номенклатура"), item)
-            _unit(row)
+            _unit(row, item)
             _add(row, "Количество", _decimal(quantity))
             _add(row, "Сумма", _decimal(amount))
             _add(row, "Цена", _decimal(price))
             _add(row, "ТипЗапасов", "СобственныеТовары")
-    elif object_type == "Документ.СписаниеТоваров":
-        _warehouse(node, payload.get("warehouse"))
-        _optional(node, "Комментарий", payload.get("reason"))
-        rows = _add(node, "Товары")
-        for item in payload.get("items") or []:
-            normalized = {
-                **item,
-                "price": item.get("cost_price"),
-                "vat_rate": "22",
-            }
-            _goods_row(
-                rows,
-                normalized,
-                require_unit=True,
-                document_identity=document_identity,
-            )
     _source_number(node, payload["document_number"])
     return node
 
@@ -631,7 +625,7 @@ def _event_object_type(
         object_type = (
             "Документ.ОприходованиеТоваров"
             if doc_type == "manual_receipt"
-            else "Документ.СписаниеТоваров" if doc_type == "manual_writeoff" else None
+            else "Документ.СписаниеЗапасов" if doc_type == "manual_writeoff" else None
         )
     if object_type is None:
         raise ValueError(f"Выгрузка EnterpriseData для {entity_type} пока не реализована")

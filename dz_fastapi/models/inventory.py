@@ -683,6 +683,12 @@ class ProductionWave(Base):
     __tablename__ = "productionwave"
 
     number = Column(String(64), nullable=True, unique=True, index=True)
+    source_shipment_item_id = Column(
+        Integer,
+        ForeignKey("shipmentdocumentitem.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     warehouse_id = Column(
         Integer,
         ForeignKey("warehouse.id", ondelete="RESTRICT"),
@@ -1668,6 +1674,13 @@ class StockDocument(Base):
     """
 
     __tablename__ = "stockdocument"
+
+    source_production_wave_id = Column(
+        Integer,
+        ForeignKey("productionwave.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
 
     doc_type = Column(
         SAEnum(

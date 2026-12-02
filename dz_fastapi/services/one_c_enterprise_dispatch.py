@@ -66,6 +66,7 @@ from dz_fastapi.services.one_c_outbox import (
     build_stock_document_snapshot,
     build_supplier_order_snapshot,
     enqueue_one_c_event,
+    event_can_be_rebuilt,
 )
 
 logger = logging.getLogger("dz_fastapi")
@@ -292,6 +293,12 @@ async def _shipment_payload(
 ) -> dict:
     """Реализация с текущим договором клиента и ссылкой на его заказ в УНФ."""
     payload = dict(event.payload)
+    if shipment.source_diadoc_document_id is not None:
+        if shipment.import_review:
+            raise ValueError("В реализации есть несопоставленные строки УПД")
+        # Старые pending-события не содержат фактических кодов из складских списаний.
+        if event_can_be_rebuilt(event):
+            payload = await build_shipment_snapshot(session, shipment.id)
     if shipment.number_assigned_at is not None:
         payload["accounting_number"] = shipment.doc_number
     party = dict(payload.get("customer") or {})
@@ -670,14 +677,18 @@ async def _ensure_configured_events(
     return created
 
 
-async def dispatch_next(
-    session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
-) -> dict[str, Any]:
-    """Send one bounded message, after reconciling any prior FTP confirmation."""
+async def lock_enterprise_dispatch(session: AsyncSession) -> None:
     if session.get_bind().dialect.name == "postgresql":
         await session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": _DISPATCH_LOCK_KEY}
         )
+
+
+async def dispatch_next(
+    session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
+) -> dict[str, Any]:
+    """Send one bounded message, after reconciling any prior FTP confirmation."""
+    await lock_enterprise_dispatch(session)
     transport = await asyncio.to_thread(get_exchange_status)
     # При замене непрочитанного сообщения его старый файл не сверяем с очередью:
     # иначе события заново привяжутся к устаревшему файлу и пересборки не будет.
@@ -738,6 +749,7 @@ async def dispatch_next(
                     OneCExchangeEvent.id,
                 )
                 .limit(_MAX_CANDIDATE_SCAN)
+                .with_for_update(of=OneCExchangeEvent, skip_locked=True)
             )
         )
         .scalars()

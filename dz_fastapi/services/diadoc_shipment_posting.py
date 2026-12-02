@@ -21,7 +21,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.autopart import StorageLocation
 from dz_fastapi.models.inventory import (
+    LotSourceType,
+    MarkingCodeStatus,
+    ProductionWave,
+    ProductMarkingCode,
     ReserveStatus,
     ShipmentDocument,
     ShipmentDocumentItem,
@@ -31,8 +36,11 @@ from dz_fastapi.models.inventory import (
     StockReserve,
     SyncStatus,
 )
+from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.partner import SupplierReceiptItem
 from dz_fastapi.models.settings import DiadocIntegrationSettings
+from dz_fastapi.services.marking_code_parse import return_unit_codes
+from dz_fastapi.services.marking_codes import autoparts_marked_by_category
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -192,6 +200,74 @@ async def _load(session: AsyncSession, shipment_id: int) -> Optional[ShipmentDoc
     ).scalar_one_or_none()
 
 
+async def _consume_upd_marking(
+    session: AsyncSession, doc: ShipmentDocument, item: ShipmentDocumentItem
+) -> int:
+    """Списывает все экземпляры строки из партий кодов УПД одной транзакцией."""
+    from dz_fastapi.services.inventory_stock import _consume_shipment_item
+
+    doc_id, item_id = doc.id, item.id
+    quantity = int(item.quantity or 0)
+    preferred = item.preferred_lot_id
+    try:
+        async with session.begin_nested():
+            codes = return_unit_codes(item.import_marking_codes or [], quantity)
+            lot_filters = []
+            if doc.warehouse_id:
+                lot_filters.append(StorageLocation.warehouse_id == doc.warehouse_id)
+            if item.storage_location_id:
+                lot_filters.append(StockLot.storage_location_id == item.storage_location_id)
+            rows = (
+                await session.execute(
+                    select(ProductMarkingCode.code, StockLot)
+                    .join(StockLot, StockLot.id == ProductMarkingCode.stock_lot_id)
+                    .outerjoin(StorageLocation, StorageLocation.id == StockLot.storage_location_id)
+                    .outerjoin(
+                        SupplierReceiptItem,
+                        SupplierReceiptItem.id == StockLot.source_receipt_item_id,
+                    )
+                    .where(
+                        ProductMarkingCode.code.in_(codes),
+                        ProductMarkingCode.status == MarkingCodeStatus.IN_STOCK,
+                        ProductMarkingCode.autopart_id == item.autopart_id,
+                        StockLot.autopart_id == item.autopart_id,
+                        or_(
+                            SupplierReceiptItem.customer_order_item_id.is_(None),
+                            SupplierReceiptItem.customer_order_item_id
+                            == item.customer_order_item_id,
+                        ),
+                        *lot_filters,
+                    )
+                    .order_by(StockLot.id, ProductMarkingCode.code)
+                    .with_for_update(of=StockLot)
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+            if len(rows) != len(codes):
+                raise ValueError("В остатке нет всех кодов из УПД для этой номенклатуры и склада")
+            by_lot: dict[int, list[str]] = {}
+            for code, lot in rows:
+                by_lot.setdefault(lot.id, []).append(code)
+            await _link_reserve(session, item)
+            costs = []
+            for lot_id, lot_codes in by_lot.items():
+                item.preferred_lot_id = lot_id
+                await _consume_shipment_item(
+                    session, doc, item, auto_fifo_codes=False,
+                    consume_quantity=len(lot_codes), expected_marking_codes=lot_codes,
+                )
+                costs.append(item.cost_total)
+            item.preferred_lot_id = preferred
+            item.cost_total = sum(costs, Decimal(0)) if all(c is not None for c in costs) else None
+            if item.cost_total is not None and quantity:
+                item.cost_price = (item.cost_total / quantity).quantize(Decimal("0.0001"))
+    except ValueError as exc:
+        await session.refresh(item)
+        logger.warning("Imported shipment %s item %s marking: %s", doc_id, item_id, exc)
+        return 0
+    return quantity
+
+
 async def _refresh_notes(session: AsyncSession, doc: ShipmentDocument) -> None:
     """Строка про недостачу в примечании накладной (считается по строкам в базе)."""
     await session.flush()
@@ -278,6 +354,8 @@ async def _produce_finished(
                 quantity=shortage,
                 reference=f"УПД {doc.doc_number or doc.id} (реализация #{doc.id})",
                 document_date=doc.doc_date,
+                warehouse_id=doc.warehouse_id,
+                source_shipment_item_id=item.id,
             )
             for lot_id, quantity in result["lots"]:
                 ok = await _consume_more(
@@ -337,7 +415,8 @@ async def _cover_with_technical_receipt(
 
 
 async def apply_imported_shipment_stock(
-    session: AsyncSession, shipment_id: int, *, enqueue: bool = True
+    session: AsyncSession, shipment_id: int, *, enqueue: bool = True,
+    refresh_pending: bool = False,
 ) -> dict[str, Any]:
     """Списывает остатки по импортной реализации и ставит её в очередь обмена с УНФ.
 
@@ -356,11 +435,18 @@ async def apply_imported_shipment_stock(
         return {"applied": False, "reason": "already_applied"}
 
     auto_fifo_codes = await shipment_codes_auto_fifo(session)
+    marked = await autoparts_marked_by_category(session, [i.autopart_id for i in doc.items])
     written = 0
     covered = 0
     shortage = 0
     for item in doc.items:
         wanted = int(item.quantity or 0)
+        if item.import_marking_codes or item.autopart_id in marked:
+            done = await _consume_upd_marking(session, doc, item)
+            item.shortage_quantity = wanted - done
+            written += done
+            shortage += wanted - done
+            continue
         done = await _consume_item(
             session, doc, item, wanted=wanted, auto_fifo_codes=auto_fifo_codes
         )
@@ -388,7 +474,7 @@ async def apply_imported_shipment_stock(
     await _refresh_notes(session, doc)
     await session.flush()
     if enqueue:
-        await enqueue_shipment_event(session, doc.id)
+        await enqueue_shipment_event(session, doc.id, refresh_pending=refresh_pending)
     return {"applied": True, "written": written, "covered": covered, "shortage": shortage}
 
 
@@ -398,6 +484,20 @@ async def unapply_imported_shipment_stock(
     """Возвращает на склад списанное по импортной реализации (для перепроведения)."""
     from dz_fastapi.services.inventory_stock import _restore_shipment_item_stock
 
+    lot_ids = {
+        lot_id
+        for item in shipment.items
+        for lot_id in (item.lot_id, *(a.stock_lot_id for a in item.allocations))
+        if lot_id
+    }
+    if lot_ids:
+        await session.execute(
+            select(StockLot)
+            .where(StockLot.id.in_(lot_ids))
+            .order_by(StockLot.id)
+            .with_for_update(of=StockLot)
+            .execution_options(populate_existing=True)
+        )
     for item in shipment.items:
         consumed = int(item.quantity or 0) - int(item.shortage_quantity or 0)
         await _restore_shipment_item_stock(
@@ -417,6 +517,65 @@ async def unapply_imported_shipment_stock(
     await session.flush()
 
 
+async def _retire_untouched_technical_receipts(
+    session: AsyncSession, *, returned_lots: dict[int, set[int]]
+) -> int:
+    """Снимает технические приходы периода, партии которых после возврата остатков не тронуты."""
+    from dz_fastapi.models.partner import SupplierReceipt
+    from dz_fastapi.services.inventory_stock import receive_stock
+
+    if not returned_lots:
+        return 0
+    receipts = (
+        (
+            await session.execute(
+                select(SupplierReceipt)
+                .where(
+                    SupplierReceipt.is_technical.is_(True),
+                    SupplierReceipt.replaced_at.is_(None),
+                    SupplierReceipt.id.in_(returned_lots),
+                    SupplierReceipt.posted_at.is_(None),
+                )
+                .options(selectinload(SupplierReceipt.items))
+                .order_by(SupplierReceipt.id)
+                .with_for_update(of=SupplierReceipt)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    retired = 0
+    for receipt in receipts:
+        lots = (
+            (
+                await session.execute(
+                    select(StockLot)
+                    .where(StockLot.source_receipt_id == receipt.id)
+                    .order_by(StockLot.id)
+                    .with_for_update(of=StockLot)
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if (
+            not lots
+            or {lot.id for lot in lots} != returned_lots[receipt.id]
+            or {lot.source_receipt_item_id for lot in lots} != {line.id for line in receipt.items}
+            or any(int(lot.remaining_quantity) != int(lot.initial_quantity) for lot in lots)
+        ):
+            continue
+        await receive_stock(session, receipt=receipt, reverse=True)
+        receipt.replaced_at = now_moscow()
+        receipt.comment = (
+            (receipt.comment or "") + "\nСнят при перепроведении реализаций."
+        ).strip()
+        await session.flush()
+        retired += 1
+    return retired
+
+
 async def reapply_imported_shipments(
     session: AsyncSession,
     *,
@@ -429,7 +588,10 @@ async def reapply_imported_shipments(
     по порядку дат: выпуск по факту, технические приходы по поставщикам и события
     для УНФ собираются заново. Документы, уже ушедшие в УНФ, не трогаем.
     """
-    from sqlalchemy import func
+    from dz_fastapi.services.diadoc_shipment_import import relink_shipment_lines
+    from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+
+    await lock_enterprise_dispatch(session)
 
     rows = (
         (
@@ -451,35 +613,105 @@ async def reapply_imported_shipments(
     result: dict[str, Any] = {
         "documents": [],
         "skipped": [],
+        "skip_reasons": {},
         "written": 0,
         "covered": 0,
         "shortage": 0,
     }
     todo: list[int] = []
+    relinked = 0
+    returned_lots: dict[int, set[int]] = {}
     for shipment_id in rows:
         shipment = await _load(session, shipment_id)
         if shipment is None or shipment.sync_status == SyncStatus.SYNCED:
             result["skipped"].append(shipment_id)
+            result["skip_reasons"][shipment_id] = "already_synced_or_missing"
             continue
+        reason = await shipment_reapply_blocker(session, shipment)
+        if reason:
+            result["skipped"].append(shipment_id)
+            result["skip_reasons"][shipment_id] = reason
+            continue
+        for item in shipment.items:
+            for allocation in item.allocations:
+                lot = allocation.stock_lot
+                if lot is not None and lot.source_receipt_id is not None:
+                    returned_lots.setdefault(lot.source_receipt_id, set()).add(lot.id)
         await unapply_imported_shipment_stock(session, shipment)
+        relinked += await relink_shipment_lines(session, shipment)
         todo.append(shipment_id)
+    result["relinked"] = relinked
+    result["technical_retired"] = await _retire_untouched_technical_receipts(
+        session, returned_lots=returned_lots
+    )
     for shipment_id in todo:
-        applied = await apply_imported_shipment_stock(session, shipment_id)
+        applied = await apply_imported_shipment_stock(session, shipment_id, refresh_pending=True)
         result["documents"].append(shipment_id)
         for key in ("written", "covered", "shortage"):
             result[key] += int(applied.get(key, 0))
     return result
 
 
+async def shipment_reapply_blocker(
+    session: AsyncSession, shipment: ShipmentDocument, *, check_production: bool = True
+) -> Optional[str]:
+    from dz_fastapi.services.one_c_outbox import ENTITY_SHIPMENT, event_can_be_rebuilt
+
+    if shipment.sync_status == SyncStatus.SYNCED:
+        return "already_synced"
+    events = (
+        await session.scalars(
+            select(OneCExchangeEvent)
+            .where(
+                OneCExchangeEvent.entity_type == ENTITY_SHIPMENT,
+                OneCExchangeEvent.entity_id == shipment.id,
+            )
+            .order_by(OneCExchangeEvent.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if any(not event_can_be_rebuilt(event) for event in events):
+        return "already_sent_to_one_c"
+    if not check_production:
+        return None
+    wave_id = await session.scalar(
+        select(ProductionWave.id)
+        .join(
+            ShipmentDocumentItem,
+            ShipmentDocumentItem.id == ProductionWave.source_shipment_item_id,
+        )
+        .where(ShipmentDocumentItem.document_id == shipment.id)
+        .limit(1)
+    )
+    if wave_id is not None:
+        return "production_correction_required"
+    for item in shipment.items:
+        for allocation in item.allocations:
+            lot = allocation.stock_lot
+            if lot is not None and lot.source_type == LotSourceType.PRODUCTION:
+                return "production_correction_required"
+    return None
+
+
 async def apply_item_stock(
     session: AsyncSession, shipment: ShipmentDocument, item: ShipmentDocumentItem
 ) -> int:
     """Списывает строку, добавленную после проведения (ручная привязка позиции)."""
+    from dz_fastapi.services.one_c_outbox import enqueue_shipment_event
     from dz_fastapi.services.shipment_marking_scan import shipment_codes_auto_fifo
 
     if shipment.stock_applied_at is None:
         return 0
+    if await shipment_reapply_blocker(session, shipment, check_production=False):
+        raise ValueError("Реализация уже передавалась в 1С. Оформите корректировку.")
     wanted = int(item.quantity or 0)
+    if item.import_marking_codes or await autoparts_marked_by_category(session, [item.autopart_id]):
+        done = await _consume_upd_marking(session, shipment, item)
+        item.shortage_quantity = wanted - done
+        await _refresh_notes(session, shipment)
+        await enqueue_shipment_event(session, shipment.id, refresh_pending=True)
+        return done
     done = await _consume_item(
         session,
         shipment,
@@ -502,6 +734,7 @@ async def apply_item_stock(
     item.shortage_quantity = missing - extra
     await _refresh_notes(session, shipment)
     await session.flush()
+    await enqueue_shipment_event(session, shipment.id, refresh_pending=True)
     return done + extra
 
 
@@ -509,10 +742,11 @@ async def retry_shortages(
     session: AsyncSession, *, shipment_id: Optional[int] = None, limit: int = 500
 ) -> dict[str, int]:
     """Дописывает списание по строкам с недостачей, если товар уже пришёл."""
+    from dz_fastapi.services.one_c_outbox import enqueue_shipment_event
     from dz_fastapi.services.shipment_marking_scan import shipment_codes_auto_fifo
 
     query = (
-        select(ShipmentDocumentItem.id)
+        select(ShipmentDocumentItem.id, ShipmentDocument.id)
         .join(ShipmentDocument, ShipmentDocument.id == ShipmentDocumentItem.document_id)
         .where(
             ShipmentDocument.stock_applied_at.is_not(None),
@@ -523,20 +757,30 @@ async def retry_shortages(
     )
     if shipment_id is not None:
         query = query.where(ShipmentDocumentItem.document_id == shipment_id)
-    item_ids = (await session.execute(query)).scalars().all()
+    item_ids = (await session.execute(query)).all()
     auto_fifo_codes = await shipment_codes_auto_fifo(session)
     items_done = 0
     written = 0
-    for item_id in item_ids:
-        item = (
-            await session.execute(
-                select(ShipmentDocumentItem)
-                .where(ShipmentDocumentItem.id == item_id)
-                .options(selectinload(ShipmentDocumentItem.allocations))
-                .with_for_update(of=ShipmentDocumentItem)
-            )
-        ).scalar_one()
-        doc = await _load(session, item.document_id)
+    for item_id, doc_id in item_ids:
+        doc = await _load(session, doc_id)
+        if doc is None or await shipment_reapply_blocker(session, doc, check_production=False):
+            continue
+        item = next((line for line in doc.items if line.id == item_id), None)
+        if item is None or not item.shortage_quantity:
+            continue
+        if item.import_marking_codes or await autoparts_marked_by_category(
+            session, [item.autopart_id]
+        ):
+            if int(item.shortage_quantity) != int(item.quantity):
+                continue
+            done = await _consume_upd_marking(session, doc, item)
+            if done:
+                item.shortage_quantity = 0
+                await _refresh_notes(session, doc)
+                await enqueue_shipment_event(session, doc.id, refresh_pending=True)
+                items_done += 1
+                written += done
+            continue
         take = min(int(item.shortage_quantity), await free_quantity(session, item.autopart_id))
         if take <= 0:
             continue
@@ -547,6 +791,7 @@ async def retry_shortages(
             continue
         item.shortage_quantity = int(item.shortage_quantity) - take
         await _refresh_notes(session, doc)
+        await enqueue_shipment_event(session, doc.id, refresh_pending=True)
         items_done += 1
         written += take
     await session.flush()

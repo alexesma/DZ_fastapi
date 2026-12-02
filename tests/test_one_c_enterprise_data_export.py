@@ -385,3 +385,21 @@ def test_marked_return_rejects_incomplete_unit_list():
 
     with pytest.raises(ValueError, match="Число КИ"):
         object_xml("Документ.ВозвратТоваровПоставщику", document, COMPANY)
+
+
+def test_writeoff_package_uses_centimeters_in_catalogue_and_document():
+    package = {**ITEM["autopart"], "brand": "DRAGONZAP", "oem": "DZPACKAGE"}
+    document = {
+        **DOCUMENT,
+        "document_type": "manual_writeoff",
+        "items": [{**ITEM, "autopart": package, "quantity": 60, "cost_price": "0.05"}],
+    }
+
+    catalogue, writeoff = event_body_objects("stock_document", "posted", document, COMPANY)
+    assert writeoff.tag == f"{{{DATA_NS}}}Документ.СписаниеЗапасов"
+    assert _value(writeoff, "КлючевыеСвойства/ВидОперации") == "СписаниеСобственныхТоваров"
+    assert _value(writeoff, "Товары/Строка/ТипЗапасов") == "СобственныеТовары"
+    unit = "ЕдиницаИзмерения/ДанныеКлассификатора/Код"
+    assert _value(catalogue, unit) == "004"
+    assert _value(writeoff, f"Товары/Строка/{unit}") == "004"
+    assert _value(writeoff, "Товары/Строка/Количество") == "60"

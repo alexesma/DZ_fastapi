@@ -1970,6 +1970,12 @@ async def unpost_stock_document(
     if doc.status != StockDocumentStatus.POSTED:
         raise ValueError(f"Документ не проведён (текущий статус: {doc.status})")
 
+    if doc.source_production_wave_id is not None or (
+        (doc.document_number or "").startswith("DZ-PROD-")
+        and (doc.reason or "").startswith("Выпуск DragonZap:")
+    ):
+        raise ValueError("Документ создан автовыпуском. Требуется корректировка выпуска.")
+
     if doc.doc_type == StockDocumentType.MANUAL_WRITEOFF:
         raise ValueError(
             "Распроведение списания не поддерживается автоматически. "
@@ -2492,6 +2498,7 @@ async def _consume_shipment_item(
     *,
     auto_fifo_codes: bool,
     consume_quantity: Optional[int] = None,
+    expected_marking_codes: list[str] | None = None,
 ) -> dict:
     """Резерв, списание FIFO и себестоимость одной строки реализации.
 
@@ -2608,13 +2615,24 @@ async def _consume_shipment_item(
 
     # Коды маркировки: сначала отсканированные при сборке, затем — если
     # автоназначение не выключено — первые свободные из партии.
-    await assign_scanned_codes(
-        session,
-        document_id=doc.id,
-        item=item,
-        allocations=item_allocations,
-    )
-    if auto_fifo_codes:
+    if expected_marking_codes is not None:
+        if len(item_allocations) != 1 or len(expected_marking_codes) != qty:
+            raise ValueError("Не удалось списать коды УПД из указанной партии")
+        await allocate_marking_codes_for_shipment_allocation(
+            session,
+            allocation=item_allocations[0],
+            shipment_document_id=doc.id,
+            shipment_document_item_id=item.id,
+            expected_codes=expected_marking_codes,
+        )
+    else:
+        await assign_scanned_codes(
+            session,
+            document_id=doc.id,
+            item=item,
+            allocations=item_allocations,
+        )
+    if auto_fifo_codes and expected_marking_codes is None:
         for allocation in item_allocations:
             await allocate_marking_codes_for_shipment_allocation(
                 session,

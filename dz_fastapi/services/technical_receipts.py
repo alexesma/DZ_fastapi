@@ -20,7 +20,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -102,28 +102,38 @@ async def resolve_supply_sources(
 
     Сначала заказы поставщикам, привязанные к строке заказа клиента, затем свежие
     заказы той же номенклатуры. Количество делится по поставщикам в порядке
-    отправки заказов; остаток сверх заказанного уходит первому из них. Если
+    отправки заказов; остаток сверх заказанного остаётся неопределённым. Если
     заказов поставщикам нет, поставщик берётся из строки заказа клиента, иначе
     «Неопределённый».
     """
+    tz = now_moscow().tzinfo
+    end_of_day = datetime.combine(day + timedelta(days=1), time.min, tzinfo=tz)
     base = (
         select(SupplierOrderItem, SupplierOrder)
         .join(SupplierOrder, SupplierOrder.id == SupplierOrderItem.supplier_order_id)
         .where(
             SupplierOrder.status == SUPPLIER_ORDER_STATUS.SENT,
             SupplierOrderItem.auto_refused_at.is_(None),
+            SupplierOrder.sent_at < end_of_day,
         )
         .order_by(SupplierOrder.sent_at, SupplierOrderItem.id)
+        .with_for_update(of=SupplierOrderItem)
     )
     rows: list[Any] = []
-    if item.customer_order_item_id:
+    if item.customer_order_item_id and item.autopart_id:
         rows = (
             await session.execute(
-                base.where(SupplierOrderItem.customer_order_item_id == item.customer_order_item_id)
+                base.where(
+                    SupplierOrderItem.customer_order_item_id == item.customer_order_item_id,
+                    or_(
+                        SupplierOrderItem.autopart_id == item.autopart_id,
+                        SupplierOrderItem.autopart_id.is_(None),
+                    ),
+                )
             )
         ).all()
     if not rows and item.autopart_id:
-        since = datetime.combine(day, time.min, tzinfo=now_moscow().tzinfo) - timedelta(
+        since = datetime.combine(day, time.min, tzinfo=tz) - timedelta(
             days=MATCH_WINDOW_DAYS
         )
         rows = (
@@ -136,10 +146,28 @@ async def resolve_supply_sources(
         ).all()
     sources: list[dict[str, Any]] = []
     left = int(quantity)
+    attributed = {}
+    if rows:
+        attribution = await session.execute(
+            select(
+                SupplierReceiptItem.supplier_order_item_id,
+                func.sum(SupplierReceiptItem.received_quantity),
+            )
+            .join(SupplierReceipt, SupplierReceipt.id == SupplierReceiptItem.receipt_id)
+            .where(
+                SupplierReceipt.is_technical.is_(True),
+                SupplierReceipt.replaced_at.is_(None),
+                SupplierReceiptItem.supplier_order_item_id.in_([line.id for line, _ in rows]),
+            )
+            .group_by(SupplierReceiptItem.supplier_order_item_id)
+        )
+        attributed = dict(attribution.all())
     for order_item, order in rows:
         confirmed = order_item.confirmed_quantity
         planned = int(order_item.quantity or 0) if confirmed is None else int(confirmed)
-        outstanding = planned - int(order_item.received_quantity or 0)
+        outstanding = (
+            planned - int(order_item.received_quantity or 0) - int(attributed.get(order_item.id, 0))
+        )
         if outstanding <= 0 or left <= 0:
             continue
         take = min(left, outstanding)
@@ -154,22 +182,20 @@ async def resolve_supply_sources(
             }
         )
         left -= take
-    if sources and left > 0:
-        sources[0]["quantity"] += left
-        left = 0
-    if sources:
+    if left <= 0:
         return sources
     price, supplier_id = await purchase_price(session, item)
-    provider_id = supplier_id or (await get_undefined_provider(session)).id
-    return [
+    provider_id = (None if rows else supplier_id) or (await get_undefined_provider(session)).id
+    sources.append(
         {
             "provider_id": int(provider_id),
-            "quantity": int(quantity),
+            "quantity": left,
             "price": price,
             "supplier_order_id": None,
             "supplier_order_item_id": None,
         }
-    ]
+    )
+    return sources
 
 
 async def _open_receipt(
@@ -255,6 +281,7 @@ async def reconcile_technical_receipts(
     """Настоящее поступление замещает технические приходы (полностью или частично)."""
     from dz_fastapi.services.diadoc_shipment_posting import (
         apply_imported_shipment_stock,
+        shipment_reapply_blocker,
         unapply_imported_shipment_stock,
     )
     from dz_fastapi.services.inventory_stock import receive_stock
@@ -350,11 +377,19 @@ async def reconcile_technical_receipts(
                             ShipmentDocumentItem.allocations
                         )
                     )
+                    .with_for_update(of=ShipmentDocument)
                     .execution_options(populate_existing=True)
                 )
             ).scalar_one()
             shipments.append(shipment)
-        if any(s.source_diadoc_document_id is None for s in shipments):
+        for shipment in shipments:
+            if shipment.source_diadoc_document_id is None or await shipment_reapply_blocker(
+                session, shipment
+            ):
+                break
+        else:
+            shipment = None
+        if shipment is not None:
             # Партии разобрали не импортные реализации: перепроводить их мы не вправе.
             result["skipped"] += 1
             continue
@@ -367,7 +402,7 @@ async def reconcile_technical_receipts(
         if any(int(lot.remaining_quantity) != int(lot.initial_quantity) for lot in lots):
             # Часть партии ушла другим документом: безопаснее вернуть всё как было.
             for shipment in shipments:
-                await apply_imported_shipment_stock(session, shipment.id, enqueue=False)
+                await apply_imported_shipment_stock(session, shipment.id, refresh_pending=True)
             result["skipped"] += 1
             continue
         await receive_stock(session, receipt=tech, reverse=True)
@@ -395,7 +430,7 @@ async def reconcile_technical_receipts(
             result["replaced"] += 1
         await session.flush()
         for shipment in shipments:
-            await apply_imported_shipment_stock(session, shipment.id, enqueue=False)
+            await apply_imported_shipment_stock(session, shipment.id, refresh_pending=True)
     return result
 
 

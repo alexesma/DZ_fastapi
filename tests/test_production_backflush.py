@@ -21,7 +21,10 @@ from dz_fastapi.models.inventory import (
     Warehouse,
 )
 from dz_fastapi.models.partner import Customer
-from dz_fastapi.services.diadoc_shipment_posting import apply_imported_shipment_stock
+from dz_fastapi.services.diadoc_shipment_posting import (
+    apply_imported_shipment_stock,
+    reapply_imported_shipments,
+)
 from dz_fastapi.services.inventory_stock import _apply_stock_delta, _create_stock_lot
 from dz_fastapi.services.production_backflush import ensure_consumables, get_production_settings
 from dz_fastapi.services.production_groups import sync_production_groups
@@ -175,6 +178,11 @@ async def test_shipment_without_finished_stock_triggers_production_with_package_
     assert item.cost_price == Decimal("13.5000")
     assert item.cost_total == Decimal("40.50")
     assert item.shortage_quantity == 0
+    day = shipment.doc_date.date()
+    reapply = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
+    assert reapply["skip_reasons"] == {shipment.id: "production_correction_required"}
+    assert await _stock(test_session, material.id) == 7
+    assert await _stock(test_session, finished.id) == 0
 
 
 @pytest.mark.asyncio
