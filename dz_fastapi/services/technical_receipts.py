@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -33,8 +33,11 @@ from dz_fastapi.models.inventory import (
     StockLot,
 )
 from dz_fastapi.models.partner import (
+    SUPPLIER_ORDER_STATUS,
     CustomerOrderItem,
     Provider,
+    SupplierOrder,
+    SupplierOrderItem,
     SupplierReceipt,
     SupplierReceiptItem,
 )
@@ -92,6 +95,83 @@ async def purchase_price(
     return fallback.get(int(item.autopart_id)) or Decimal("1.00"), supplier_id
 
 
+async def resolve_supply_sources(
+    session: AsyncSession, item: ShipmentDocumentItem, quantity: int, day: date
+) -> list[dict[str, Any]]:
+    """Кто должен был привезти недостающее: поставщики из наших заказов поставщикам.
+
+    Сначала заказы поставщикам, привязанные к строке заказа клиента, затем свежие
+    заказы той же номенклатуры. Количество делится по поставщикам в порядке
+    отправки заказов; остаток сверх заказанного уходит первому из них. Если
+    заказов поставщикам нет, поставщик берётся из строки заказа клиента, иначе
+    «Неопределённый».
+    """
+    base = (
+        select(SupplierOrderItem, SupplierOrder)
+        .join(SupplierOrder, SupplierOrder.id == SupplierOrderItem.supplier_order_id)
+        .where(
+            SupplierOrder.status == SUPPLIER_ORDER_STATUS.SENT,
+            SupplierOrderItem.auto_refused_at.is_(None),
+        )
+        .order_by(SupplierOrder.sent_at, SupplierOrderItem.id)
+    )
+    rows: list[Any] = []
+    if item.customer_order_item_id:
+        rows = (
+            await session.execute(
+                base.where(SupplierOrderItem.customer_order_item_id == item.customer_order_item_id)
+            )
+        ).all()
+    if not rows and item.autopart_id:
+        since = datetime.combine(day, time.min, tzinfo=now_moscow().tzinfo) - timedelta(
+            days=MATCH_WINDOW_DAYS
+        )
+        rows = (
+            await session.execute(
+                base.where(
+                    SupplierOrderItem.autopart_id == item.autopart_id,
+                    SupplierOrder.sent_at >= since,
+                )
+            )
+        ).all()
+    sources: list[dict[str, Any]] = []
+    left = int(quantity)
+    for order_item, order in rows:
+        confirmed = order_item.confirmed_quantity
+        planned = int(order_item.quantity or 0) if confirmed is None else int(confirmed)
+        outstanding = planned - int(order_item.received_quantity or 0)
+        if outstanding <= 0 or left <= 0:
+            continue
+        take = min(left, outstanding)
+        price = order_item.response_price or order_item.price
+        sources.append(
+            {
+                "provider_id": int(order.provider_id),
+                "quantity": take,
+                "price": Decimal(str(price)) if price else None,
+                "supplier_order_id": int(order.id),
+                "supplier_order_item_id": int(order_item.id),
+            }
+        )
+        left -= take
+    if sources and left > 0:
+        sources[0]["quantity"] += left
+        left = 0
+    if sources:
+        return sources
+    price, supplier_id = await purchase_price(session, item)
+    provider_id = supplier_id or (await get_undefined_provider(session)).id
+    return [
+        {
+            "provider_id": int(provider_id),
+            "quantity": int(quantity),
+            "price": price,
+            "supplier_order_id": None,
+            "supplier_order_item_id": None,
+        }
+    ]
+
+
 async def _open_receipt(
     session: AsyncSession, provider_id: int, day: date
 ) -> Optional[SupplierReceipt]:
@@ -111,54 +191,62 @@ async def _open_receipt(
     ).scalar_one_or_none()
 
 
-async def add_technical_receipt_line(
+async def add_technical_receipt_lines(
     session: AsyncSession, item: ShipmentDocumentItem, quantity: int, day: date
-) -> tuple[SupplierReceipt, int]:
-    """Дописывает строку в технический приход дня и оприходует её: (приход, id партии)."""
+) -> list[tuple[SupplierReceipt, int, int]]:
+    """Дописывает строки в технические приходы дня по поставщикам и оприходует их.
+
+    Возвращает список (приход, id партии, количество) по одному на поставщика.
+    """
     from dz_fastapi.services.inventory_stock import receive_stock
 
-    price, supplier_id = await purchase_price(session, item)
-    provider_id = supplier_id or (await get_undefined_provider(session)).id
-    receipt = await _open_receipt(session, provider_id, day)
-    if receipt is None:
-        receipt = SupplierReceipt(
-            provider_id=provider_id,
-            document_number=f"ТЕХ-{day:%Y%m%d}-{provider_id}",
-            document_date=day,
-            comment=(
-                "Технический приход под реализации из УПД: товар ещё не оприходован "
-                "настоящим поступлением. Заменяется им автоматически."
-            ),
-            is_technical=True,
-            posted_at=None,
-            items=[],
-        )
-        session.add(receipt)
-        await session.flush()
+    fallback_price, _ = await purchase_price(session, item)
     part = await session.get(AutoPart, item.autopart_id)
-    line = SupplierReceiptItem(
-        receipt_id=receipt.id,
-        autopart_id=item.autopart_id,
-        customer_order_item_id=None,
-        oem_number=getattr(part, "oem_number", None),
-        autopart_name=getattr(part, "name", None),
-        ordered_quantity=quantity,
-        received_quantity=quantity,
-        price=price,
-        gtd_code=item.import_gtd_number,
-        country_code=item.import_country_code,
-        country_name=item.import_country_name,
-    )
-    session.add(line)
-    await session.flush()
-    receipt.items.append(line)
-    await receive_stock(session, receipt=receipt, reverse=False)
-    lot_id = (
-        await session.execute(
-            select(StockLot.id).where(StockLot.source_receipt_item_id == line.id).limit(1)
+    result: list[tuple[SupplierReceipt, int, int]] = []
+    for source in await resolve_supply_sources(session, item, quantity, day):
+        provider_id = source["provider_id"]
+        receipt = await _open_receipt(session, provider_id, day)
+        if receipt is None:
+            receipt = SupplierReceipt(
+                provider_id=provider_id,
+                document_number=f"ТЕХ-{day:%Y%m%d}-{provider_id}",
+                document_date=day,
+                comment=(
+                    "Технический приход под реализации из УПД: товар ещё не оприходован "
+                    "настоящим поступлением. Заменяется им автоматически."
+                ),
+                is_technical=True,
+                posted_at=None,
+                items=[],
+            )
+            session.add(receipt)
+            await session.flush()
+        line = SupplierReceiptItem(
+            receipt_id=receipt.id,
+            autopart_id=item.autopart_id,
+            supplier_order_id=source["supplier_order_id"],
+            supplier_order_item_id=source["supplier_order_item_id"],
+            customer_order_item_id=item.customer_order_item_id,
+            oem_number=getattr(part, "oem_number", None),
+            autopart_name=getattr(part, "name", None),
+            ordered_quantity=source["quantity"],
+            received_quantity=source["quantity"],
+            price=source["price"] or fallback_price,
+            gtd_code=item.import_gtd_number,
+            country_code=item.import_country_code,
+            country_name=item.import_country_name,
         )
-    ).scalar_one()
-    return receipt, int(lot_id)
+        session.add(line)
+        await session.flush()
+        receipt.items.append(line)
+        await receive_stock(session, receipt=receipt, reverse=False)
+        lot_id = (
+            await session.execute(
+                select(StockLot.id).where(StockLot.source_receipt_item_id == line.id).limit(1)
+            )
+        ).scalar_one()
+        result.append((receipt, int(lot_id), int(source["quantity"])))
+    return result
 
 
 async def reconcile_technical_receipts(
@@ -314,8 +402,9 @@ async def reconcile_technical_receipts(
 __all__ = [
     "MATCH_WINDOW_DAYS",
     "UNDEFINED_PROVIDER_NAME",
-    "add_technical_receipt_line",
+    "add_technical_receipt_lines",
     "get_undefined_provider",
     "purchase_price",
     "reconcile_technical_receipts",
+    "resolve_supply_sources",
 ]

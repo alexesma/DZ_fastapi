@@ -264,31 +264,33 @@ async def _cover_with_technical_receipt(
     already: int,
     auto_fifo_codes: bool,
 ) -> int:
-    """Недостающее оприходуется техническим приходом дня и списывается из него."""
-    from dz_fastapi.services.technical_receipts import add_technical_receipt_line
+    """Недостающее оприходуется техническими приходами дня (по поставщикам) и списывается."""
+    from dz_fastapi.services.technical_receipts import add_technical_receipt_lines
 
     if shortage <= 0 or not item.autopart_id or doc.doc_date is None:
         return 0
+    covered = 0
     try:
         async with session.begin_nested():
-            _, lot_id = await add_technical_receipt_line(
+            for _receipt, lot_id, quantity in await add_technical_receipt_lines(
                 session, item, shortage, doc.doc_date.date()
-            )
-            ok = await _consume_more(
-                session,
-                doc,
-                item,
-                shortage,
-                already=already,
-                auto_fifo_codes=auto_fifo_codes,
-                lot_id=lot_id,
-            )
-            if not ok:
-                raise ValueError("не удалось списать из технического прихода")
+            ):
+                ok = await _consume_more(
+                    session,
+                    doc,
+                    item,
+                    quantity,
+                    already=already + covered,
+                    auto_fifo_codes=auto_fifo_codes,
+                    lot_id=lot_id,
+                )
+                if not ok:
+                    raise ValueError("не удалось списать из технического прихода")
+                covered += quantity
     except Exception:  # noqa: BLE001 - остаётся запись о недостаче
         logger.exception("Technical receipt failed for shipment %s item %s", doc.id, item.id)
         return 0
-    return shortage
+    return covered
 
 
 async def apply_imported_shipment_stock(

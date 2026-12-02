@@ -142,7 +142,7 @@ async def test_shortage_is_recorded_and_written_off_later(test_session, monkeypa
     async def failing(*_args, **_kwargs):
         raise RuntimeError("нет цены")
 
-    monkeypatch.setattr(technical_receipts, "add_technical_receipt_line", failing)
+    monkeypatch.setattr(technical_receipts, "add_technical_receipt_lines", failing)
     part, shipment, item = await _world(test_session, stock=1, wanted=4)
 
     result = await apply_imported_shipment_stock(test_session, shipment.id)
@@ -476,3 +476,145 @@ async def test_import_links_order_item_and_releases_its_reserve(test_session, tm
     await test_session.refresh(reserve)
     assert reserve.status == ReserveStatus.RELEASED
     assert await _stock(test_session, part) == 2
+
+
+async def _supplier_orders(test_session, part, customer, *, linked, quantities):
+    """Заказы поставщикам (отправлены) по этой номенклатуре: [(поставщик, количество, цена)]."""
+    from dz_fastapi.models.partner import (
+        SUPPLIER_ORDER_STATUS,
+        CustomerOrder,
+        CustomerOrderItem,
+        Provider,
+        SupplierOrder,
+        SupplierOrderItem,
+    )
+
+    order = CustomerOrder(
+        customer_id=customer.id, received_at=datetime(2026, 12, 2, 9, 0, tzinfo=MOSCOW_TZ)
+    )
+    test_session.add(order)
+    await test_session.flush()
+    order_item = CustomerOrderItem(
+        order_id=order.id, oem="P1", brand="TOYOTA", requested_qty=4, ship_qty=4,
+        autopart_id=part.id,
+    )
+    test_session.add(order_item)
+    await test_session.flush()
+    providers = []
+    for index, (name, quantity, price) in enumerate(quantities):
+        provider = Provider(name=name)
+        test_session.add(provider)
+        await test_session.flush()
+        supplier_order = SupplierOrder(
+            provider_id=provider.id,
+            status=SUPPLIER_ORDER_STATUS.SENT,
+            sent_at=datetime(2026, 12, 2, 10 + index, 0, tzinfo=MOSCOW_TZ),
+        )
+        test_session.add(supplier_order)
+        await test_session.flush()
+        test_session.add(
+            SupplierOrderItem(
+                supplier_order_id=supplier_order.id,
+                customer_order_item_id=order_item.id if linked else None,
+                autopart_id=part.id,
+                quantity=quantity,
+                price=Decimal(price),
+                response_price=Decimal(price),
+            )
+        )
+        providers.append(provider)
+    await test_session.flush()
+    return order_item, providers
+
+
+async def _receipt_lines(test_session):
+    from sqlalchemy.orm import selectinload
+
+    from dz_fastapi.models.partner import SupplierReceipt
+
+    receipts = (
+        (
+            await test_session.execute(
+                select(SupplierReceipt)
+                .where(SupplierReceipt.is_technical.is_(True))
+                .options(
+                    selectinload(SupplierReceipt.items), selectinload(SupplierReceipt.provider)
+                )
+                .order_by(SupplierReceipt.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        (
+            r.provider.name,
+            [(i.received_quantity, i.price, i.supplier_order_item_id) for i in r.items],
+        )
+        for r in receipts
+    ]
+
+
+@pytest.mark.asyncio
+async def test_technical_receipt_goes_to_the_supplier_of_the_customer_order_item(test_session):
+    part, shipment, item = await _world(test_session, stock=0, wanted=3)
+    customer = await test_session.get(Customer, shipment.customer_id)
+    order_item, (supplier,) = await _supplier_orders(
+        test_session, part, customer, linked=True, quantities=[("Поставщик А", 3, "55.00")]
+    )
+    item.customer_order_item_id = order_item.id
+    await test_session.commit()
+
+    result = await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+
+    assert result == {"applied": True, "written": 0, "covered": 3, "shortage": 0}
+    lines = await _receipt_lines(test_session)
+    assert [name for name, _ in lines] == ["Поставщик А"]
+    assert lines[0][1][0][:2] == (3, Decimal("55.00"))
+    assert lines[0][1][0][2] is not None  # привязана к строке заказа поставщику
+    await test_session.refresh(item)
+    assert item.cost_total == Decimal("165.00")  # 3 × 55 по заказу поставщику
+
+
+@pytest.mark.asyncio
+async def test_missing_quantity_is_split_between_suppliers_in_order_of_sending(test_session):
+    part, shipment, item = await _world(test_session, stock=0, wanted=3)
+    customer = await test_session.get(Customer, shipment.customer_id)
+    order_item, _ = await _supplier_orders(
+        test_session,
+        part,
+        customer,
+        linked=True,
+        quantities=[("Поставщик А", 2, "40.00"), ("Поставщик Б", 5, "60.00")],
+    )
+    item.customer_order_item_id = order_item.id
+    await test_session.commit()
+
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+
+    lines = await _receipt_lines(test_session)
+    assert [(name, [(q, p) for q, p, _ in items]) for name, items in lines] == [
+        ("Поставщик А", [(2, Decimal("40.00"))]),
+        ("Поставщик Б", [(1, Decimal("60.00"))]),
+    ]
+    await test_session.refresh(item)
+    assert item.shortage_quantity == 0
+    assert item.cost_total == Decimal("140.00")  # 2×40 + 1×60
+
+
+@pytest.mark.asyncio
+async def test_without_link_recent_supplier_orders_of_the_same_part_are_used(test_session):
+    part, shipment, item = await _world(test_session, stock=0, wanted=2)
+    customer = await test_session.get(Customer, shipment.customer_id)
+    await _supplier_orders(
+        test_session, part, customer, linked=False, quantities=[("Поставщик В", 2, "70.00")]
+    )
+    await test_session.commit()
+
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+
+    lines = await _receipt_lines(test_session)
+    assert [name for name, _ in lines] == ["Поставщик В"]
