@@ -10,6 +10,7 @@ import httpx
 OZON_URL = "https://api-seller.ozon.ru"
 MOSCOW = ZoneInfo("Europe/Moscow")
 PAGE_SIZE = 200
+FBS_PAGE_SIZE = 100  # /v4/posting/fbs/list принимает limit только 1..100
 MAX_PAGES = 100
 
 
@@ -93,6 +94,7 @@ class OzonSeller:
     async def postings(self, dataset: Dataset, since: str, to: str) -> list[dict]:
         body = {"dir": "DESC", "filter": {"since": since, "to": to}, "limit": PAGE_SIZE}
         if dataset == Dataset.FBS:
+            body["limit"] = FBS_PAGE_SIZE
             return await self.paginate("/v4/posting/fbs/list", body, "postings", "cursor")
 
         rows = []
