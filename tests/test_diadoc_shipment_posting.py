@@ -848,3 +848,93 @@ async def test_one_upd_line_can_cover_several_order_lines(test_session):
     picked = await pick_order_line_for_article(test_session, index, "X1", 3, taken)
     assert picked["item_id"] == 10
     assert taken == {11}
+
+
+async def _short_world_with_order(test_session, *, order_status: str):
+    from dz_fastapi.models.partner import (
+        CUSTOMER_ORDER_ITEM_STATUS,
+        CustomerOrder,
+        CustomerOrderItem,
+    )
+
+    part, shipment, item = await _world(test_session, stock=0, wanted=2)
+    order = CustomerOrder(
+        customer_id=shipment.customer_id,
+        received_at=datetime(2026, 12, 2, 9, 0, tzinfo=MOSCOW_TZ),
+    )
+    test_session.add(order)
+    await test_session.flush()
+    order_item = CustomerOrderItem(
+        order_id=order.id,
+        oem="P1",
+        brand="TOYOTA",
+        requested_qty=2,
+        ship_qty=2,
+        autopart_id=part.id,
+        status=CUSTOMER_ORDER_ITEM_STATUS[order_status],
+    )
+    test_session.add(order_item)
+    await test_session.flush()
+    item.customer_order_item_id = order_item.id
+    await test_session.commit()
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+    return part, shipment
+
+
+@pytest.mark.asyncio
+async def test_own_stock_item_without_balance_goes_to_unrecorded_provider(test_session):
+    from dz_fastapi.models.partner import Provider
+    from dz_fastapi.services.technical_receipts import UNRECORDED_PROVIDER_NAME
+
+    await _short_world_with_order(test_session, order_status="OWN_STOCK")
+
+    receipts = await _technical_receipts(test_session)
+    assert len(receipts) == 1
+    provider = await test_session.get(Provider, receipts[0].provider_id)
+    assert provider.name == UNRECORDED_PROVIDER_NAME
+
+
+@pytest.mark.asyncio
+async def test_technical_receipt_converts_to_real_one_with_provider_vat(test_session):
+    from types import SimpleNamespace
+
+    from dz_fastapi.models.partner import TYPE_PRICES, Provider
+    from dz_fastapi.services.one_c_outbox import build_receipt_snapshot
+    from dz_fastapi.services.technical_receipts import convert_technical_receipt
+
+    part, _shipment = await _short_world_with_order(test_session, order_status="OWN_STOCK")
+    technical = (await _technical_receipts(test_session))[0]
+    stock_before = await _stock(test_session, part)
+
+    with pytest.raises(ValueError, match="настоящего поставщика"):
+        await convert_technical_receipt(
+            test_session, receipt_id=technical.id, user=SimpleNamespace(id=None)
+        )
+
+    # Тип цен определяет НДС поставщика: розница и наличные — без НДС.
+    no_vat = Provider(name="ИП Без НДС", is_vat_payer=False, type_prices=TYPE_PRICES.RETAIL)
+    payer = Provider(name="ООО С НДС", is_vat_payer=True, type_prices=TYPE_PRICES.WHOLESALE)
+    test_session.add_all([no_vat, payer])
+    await test_session.commit()
+
+    receipt = await convert_technical_receipt(
+        test_session,
+        receipt_id=technical.id,
+        user=SimpleNamespace(id=None),
+        provider_id=no_vat.id,
+        document_number="РЕАЛ-1",
+    )
+
+    assert receipt.is_technical is False
+    assert receipt.posted_at is not None
+    assert receipt.provider_id == no_vat.id
+    assert receipt.document_number == "РЕАЛ-1"
+    assert await _stock(test_session, part) == stock_before  # остатки не удвоились
+    snapshot = await build_receipt_snapshot(test_session, receipt.id)
+    assert {row["vat_rate"] for row in snapshot["items"]} == {"none"}
+
+    receipt.provider_id = payer.id
+    await test_session.commit()
+    snapshot = await build_receipt_snapshot(test_session, receipt.id)
+    assert {row["vat_rate"] for row in snapshot["items"]} == {"22"}

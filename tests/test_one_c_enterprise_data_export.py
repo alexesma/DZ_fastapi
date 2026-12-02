@@ -403,3 +403,22 @@ def test_writeoff_package_uses_centimeters_in_catalogue_and_document():
     assert _value(catalogue, unit) == "004"
     assert _value(writeoff, f"Товары/Строка/{unit}") == "004"
     assert _value(writeoff, "Товары/Строка/Количество") == "60"
+
+
+def test_vat_none_is_exported_as_not_taxable():
+    from xml.etree import ElementTree as ET
+
+    from dz_fastapi.services.one_c_enterprise_data_export import _vat
+
+    def fields(rate):
+        parent = ET.Element("Строка")
+        _vat(parent, rate)
+        return {node.tag.rsplit("}", 1)[-1]: node.text for node in list(parent)[0]}
+
+    assert fields("none") == {
+        "РасчетнаяСтавка": "false",
+        "НеОблагается": "true",
+        "ВидСтавки": "Общая",
+    }
+    assert fields("22")["Ставка"] == "22"
+    assert fields("22")["НеОблагается"] == "false"

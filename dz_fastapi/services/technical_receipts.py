@@ -45,6 +45,7 @@ from dz_fastapi.models.partner import (
 logger = logging.getLogger("dz_fastapi")
 
 UNDEFINED_PROVIDER_NAME = "Неопределённый (технический приход)"
+UNRECORDED_PROVIDER_NAME = "Склад: не оприходовано"
 MATCH_WINDOW_DAYS = 4
 
 
@@ -61,6 +62,42 @@ async def get_undefined_provider(session: AsyncSession) -> Provider:
         session.add(provider)
         await session.flush()
     return provider
+
+
+async def get_unrecorded_provider(session: AsyncSession) -> Provider:
+    """Условный поставщик для позиций «Наш склад», которых нет на балансе.
+
+    Деталь физически стоит на складе (так указано в заказе клиента), но в
+    системе по ней нет остатка: её не оприходовали. Это вопрос инвентаризации,
+    а не поиска поставщика.
+    """
+    provider = (
+        await session.execute(select(Provider).where(Provider.name == UNRECORDED_PROVIDER_NAME))
+    ).scalar_one_or_none()
+    if provider is None:
+        provider = Provider(
+            name=UNRECORDED_PROVIDER_NAME,
+            comment="Служебный поставщик: товар со склада, не оприходованный в системе",
+        )
+        session.add(provider)
+        await session.flush()
+    return provider
+
+
+async def service_provider_ids(session: AsyncSession) -> set[int]:
+    """Служебные поставщики технических приходов."""
+    return {
+        int(pid)
+        for pid in (
+            await session.execute(
+                select(Provider.id).where(
+                    Provider.name.in_([UNDEFINED_PROVIDER_NAME, UNRECORDED_PROVIDER_NAME])
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
 
 
 async def purchase_price(
@@ -185,7 +222,20 @@ async def resolve_supply_sources(
     if left <= 0:
         return sources
     price, supplier_id = await purchase_price(session, item)
-    provider_id = (None if rows else supplier_id) or (await get_undefined_provider(session)).id
+    provider_id = None if rows else supplier_id
+    if not provider_id:
+        order_item = (
+            await session.get(CustomerOrderItem, item.customer_order_item_id)
+            if item.customer_order_item_id
+            else None
+        )
+        own_stock = order_item is not None and getattr(order_item.status, "name", "") == "OWN_STOCK"
+        provider = (
+            await get_unrecorded_provider(session)
+            if own_stock
+            else await get_undefined_provider(session)
+        )
+        provider_id = provider.id
     sources.append(
         {
             "provider_id": int(provider_id),
@@ -290,7 +340,8 @@ async def reconcile_technical_receipts(
     if real.is_technical or real.posted_at is None:
         return result
     day = real.document_date or now_moscow().date()
-    undefined_id = (await get_undefined_provider(session)).id
+    await get_undefined_provider(session)
+    undefined_ids = await service_provider_ids(session)
     real_items = (
         (
             await session.execute(
@@ -319,7 +370,7 @@ async def reconcile_technical_receipts(
                     SupplierReceipt.document_date <= day + timedelta(days=1),
                     or_(
                         SupplierReceipt.provider_id == real.provider_id,
-                        SupplierReceipt.provider_id == undefined_id,
+                        SupplierReceipt.provider_id.in_(undefined_ids),
                     ),
                 )
                 .options(selectinload(SupplierReceipt.items))
@@ -437,12 +488,70 @@ async def reconcile_technical_receipts(
     return result
 
 
+async def convert_technical_receipt(
+    session: AsyncSession,
+    *,
+    receipt_id: int,
+    user: Any,
+    provider_id: Optional[int] = None,
+    document_number: Optional[str] = None,
+    document_date: Optional[date] = None,
+) -> SupplierReceipt:
+    """Превращает технический приход в настоящее проведённое поступление.
+
+    Остатки по нему уже оприходованы и частично списаны реализациями, поэтому
+    повторно они не двигаются: документ получает настоящего поставщика, номер,
+    проводится и уходит в УНФ. НДС определяется по поставщику.
+    """
+    from dz_fastapi.services.supplier_workflow import post_supplier_receipt
+
+    receipt = (
+        await session.execute(
+            select(SupplierReceipt)
+            .where(SupplierReceipt.id == receipt_id)
+            .options(selectinload(SupplierReceipt.items))
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if receipt is None:
+        raise LookupError("Документ поступления не найден")
+    if not receipt.is_technical or receipt.replaced_at is not None:
+        raise ValueError("Это не действующий технический приход")
+    if not receipt.items:
+        raise ValueError("В техническом приходе нет строк")
+    service_ids = await service_provider_ids(session)
+    target_id = int(provider_id or receipt.provider_id)
+    if target_id in service_ids:
+        raise ValueError("Выберите настоящего поставщика: служебный не подходит для поступления")
+    if provider_id is not None:
+        if await session.get(Provider, target_id) is None:
+            raise LookupError("Поставщик не найден")
+        receipt.provider_id = target_id
+    receipt.is_technical = False
+    if document_number:
+        receipt.document_number = str(document_number).strip()[:128]
+    if document_date is not None:
+        receipt.document_date = document_date
+    receipt.comment = (
+        (receipt.comment or "").split("Технический приход под реализации")[0].strip()
+        + "\nПреобразован из технического прихода."
+    ).strip()
+    await session.flush()
+    return await post_supplier_receipt(
+        session, receipt_id=receipt.id, user=user, from_technical=True
+    )
+
+
 __all__ = [
     "MATCH_WINDOW_DAYS",
     "UNDEFINED_PROVIDER_NAME",
+    "UNRECORDED_PROVIDER_NAME",
     "add_technical_receipt_lines",
+    "convert_technical_receipt",
     "get_undefined_provider",
+    "get_unrecorded_provider",
     "purchase_price",
     "reconcile_technical_receipts",
     "resolve_supply_sources",
+    "service_provider_ids",
 ]

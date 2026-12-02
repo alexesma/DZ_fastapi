@@ -257,6 +257,12 @@ def _unit(parent: ET.Element, item: dict[str, Any]) -> None:
 def _vat(parent: ET.Element, rate: Any = "22") -> None:
     if rate is None:
         return
+    if str(rate).strip().lower() in {"none", "no_vat", "без ндс"}:
+        vat = _add(parent, "СтавкаНДС")
+        _add(vat, "РасчетнаяСтавка", "false")
+        _add(vat, "НеОблагается", "true")
+        _add(vat, "ВидСтавки", "Общая")
+        return
     vat = _add(parent, "СтавкаНДС")
     _add(vat, "Ставка", _decimal(rate))
     _add(vat, "РасчетнаяСтавка", "false")

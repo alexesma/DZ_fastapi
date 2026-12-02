@@ -7,6 +7,7 @@ from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -2648,6 +2649,99 @@ async def create_supplier_receipt_endpoint(
         receipt.id,
     )
     return SupplierReceiptResponse.model_validate(serialize_supplier_receipt(receipt))
+
+
+class ConvertTechnicalReceiptRequest(BaseModel):
+    provider_id: Optional[int] = None
+    document_number: Optional[str] = None
+    document_date: Optional[date] = None
+
+
+@router.post(
+    "/supplier-receipts/{receipt_id}/convert-technical",
+    response_model=SupplierReceiptResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Преобразовать технический приход в настоящее поступление",
+)
+async def convert_technical_receipt_endpoint(
+    receipt_id: int,
+    payload: ConvertTechnicalReceiptRequest,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(require_admin),
+):
+    from dz_fastapi.services.technical_receipts import convert_technical_receipt
+
+    try:
+        receipt = await convert_technical_receipt(
+            session,
+            receipt_id=receipt_id,
+            user=current_user,
+            provider_id=payload.provider_id,
+            document_number=payload.document_number,
+            document_date=payload.document_date,
+        )
+    except LookupError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    detail = await get_supplier_receipt_detail(session=session, receipt_id=receipt.id)
+    return SupplierReceiptResponse.model_validate(serialize_supplier_receipt(detail))
+
+
+@router.get(
+    "/supplier-receipts-technical/unrecorded",
+    summary="Позиции «Наш склад», которых нет на балансе (технический приход)",
+)
+async def list_unrecorded_stock_endpoint(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(require_admin),
+):
+    from sqlalchemy import select as sa_select
+
+    from dz_fastapi.models.autopart import AutoPart
+    from dz_fastapi.models.brand import Brand
+    from dz_fastapi.models.partner import Provider, SupplierReceipt, SupplierReceiptItem
+    from dz_fastapi.services.technical_receipts import UNRECORDED_PROVIDER_NAME
+
+    rows = (
+        await session.execute(
+            sa_select(
+                SupplierReceipt.id,
+                SupplierReceipt.document_date,
+                SupplierReceiptItem.id,
+                SupplierReceiptItem.autopart_id,
+                SupplierReceiptItem.oem_number,
+                SupplierReceiptItem.received_quantity,
+                SupplierReceiptItem.price,
+                Brand.name,
+            )
+            .join(SupplierReceiptItem, SupplierReceiptItem.receipt_id == SupplierReceipt.id)
+            .join(Provider, Provider.id == SupplierReceipt.provider_id)
+            .outerjoin(AutoPart, AutoPart.id == SupplierReceiptItem.autopart_id)
+            .outerjoin(Brand, Brand.id == AutoPart.brand_id)
+            .where(
+                Provider.name == UNRECORDED_PROVIDER_NAME,
+                SupplierReceipt.is_technical.is_(True),
+                SupplierReceipt.replaced_at.is_(None),
+            )
+            .order_by(SupplierReceipt.document_date.desc(), SupplierReceiptItem.id)
+        )
+    ).all()
+    return [
+        {
+            "receipt_id": int(receipt_id),
+            "document_date": day,
+            "item_id": int(item_id),
+            "autopart_id": autopart_id,
+            "oem": oem,
+            "brand": brand,
+            "quantity": int(quantity or 0),
+            "price": price,
+        }
+        for receipt_id, day, item_id, autopart_id, oem, quantity, price, brand in rows
+    ]
 
 
 @router.post(

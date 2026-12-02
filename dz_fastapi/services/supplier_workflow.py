@@ -995,6 +995,7 @@ async def post_supplier_receipt(
     *,
     receipt_id: int,
     user: User,
+    from_technical: bool = False,
 ) -> SupplierReceipt:
     stmt = (
         select(SupplierReceipt)
@@ -1086,16 +1087,22 @@ async def post_supplier_receipt(
                 if item.order_item_id is not None
             },
         )
-        await apply_receipt_to_stock_by_id(session, receipt_id=receipt.id, check_marking=True)
-        await ensure_cross_docking_labels(
-            session,
-            receipt_id=receipt.id,
-            user_id=user.id,
-        )
+        if not from_technical:
+            # Преобразованный технический приход уже оприходован и частично
+            # списан реализациями: остатки и метки не трогаем.
+            await apply_receipt_to_stock_by_id(
+                session, receipt_id=receipt.id, check_marking=True
+            )
+            await ensure_cross_docking_labels(
+                session,
+                receipt_id=receipt.id,
+                user_id=user.id,
+            )
         from dz_fastapi.services.one_c_outbox import enqueue_receipt_event
 
         await enqueue_receipt_event(session, receipt.id)
-        await _reconcile_technical_receipts(session, receipt)
+        if not from_technical:
+            await _reconcile_technical_receipts(session, receipt)
         await session.commit()
 
     refresh_stmt = (

@@ -265,6 +265,11 @@ async def build_receipt_snapshot(
     ).scalar_one_or_none()
     if receipt is None:
         raise LookupError("Поступление не найдено")
+    from dz_fastapi.services.supplier_workflow import _provider_is_vat_payer
+
+    # Поставщик без НДС (упрощённая система налогообложения и т.п.): строки
+    # поступления уходят в УНФ «без НДС», а не со ставкой 22%.
+    receipt_vat_rate = "22" if _provider_is_vat_payer(receipt.provider) else "none"
     return {
         "document_id": receipt.id,
         "document_number": receipt.document_number,
@@ -296,6 +301,7 @@ async def build_receipt_snapshot(
                 "quantity": int(item.received_quantity or 0),
                 "price": _value(item.price),
                 "total_price_with_vat": _value(item.total_price_with_vat),
+                "vat_rate": receipt_vat_rate,
                 "gtd_number": item.gtd_code,
                 "country_code": item.country_code,
                 "country_name": item.country_name,
