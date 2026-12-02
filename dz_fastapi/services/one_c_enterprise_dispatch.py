@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from sqlalchemy import and_, case, exists, func, select, text
+from sqlalchemy import and_, case, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -67,6 +67,10 @@ from dz_fastapi.services.one_c_outbox import (
     build_supplier_order_snapshot,
     enqueue_one_c_event,
     event_can_be_rebuilt,
+)
+from dz_fastapi.services.one_c_production_dependencies import (
+    outstanding_production_dependencies,
+    production_wait_reason,
 )
 
 logger = logging.getLogger("dz_fastapi")
@@ -684,6 +688,18 @@ async def lock_enterprise_dispatch(session: AsyncSession) -> None:
         )
 
 
+def enabled_enterprise_entities(config: OneCEnterpriseConfig) -> list[str]:
+    configured = (
+        (config.send_receipts, (ENTITY_RECEIPT,)),
+        (config.send_shipments, (ENTITY_SHIPMENT,)),
+        (config.send_customer_orders, (ENTITY_CUSTOMER_ORDER,)),
+        (config.send_supplier_orders, (ENTITY_SUPPLIER_ORDER,)),
+        (config.send_returns, (ENTITY_CUSTOMER_RETURN, ENTITY_SUPPLIER_RETURN)),
+        (config.send_stock_documents, (ENTITY_STOCK_DOCUMENT,)),
+    )
+    return [entity for enabled, entities in configured if enabled for entity in entities]
+
+
 async def dispatch_next(
     session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
 ) -> dict[str, Any]:
@@ -713,24 +729,19 @@ async def dispatch_next(
     if transport["pending_body"] and not replace_unread:
         result["note"] = "Ожидаем чтения предыдущего сообщения УНФ"
         return result
-    entity_types = []
-    if config.send_receipts:
-        entity_types.append(ENTITY_RECEIPT)
-    if config.send_shipments:
-        entity_types.append(ENTITY_SHIPMENT)
-    if config.send_customer_orders:
-        entity_types.append(ENTITY_CUSTOMER_ORDER)
-    if config.send_supplier_orders:
-        entity_types.append(ENTITY_SUPPLIER_ORDER)
-    if config.send_returns:
-        entity_types.extend((ENTITY_CUSTOMER_RETURN, ENTITY_SUPPLIER_RETURN))
-    if config.send_stock_documents:
-        entity_types.append(ENTITY_STOCK_DOCUMENT)
+    entity_types = enabled_enterprise_entities(config)
     if not entity_types:
         result["note"] = "Не выбран ни один тип документа"
         return result
 
     batch_size = min(max(config.batch_size or 1, 1), _MAX_BATCH_SIZE)
+    dependencies = outstanding_production_dependencies()
+    waiting_for_production = exists(
+        select(1).where(
+            dependencies.c.entity_type == OneCExchangeEvent.entity_type,
+            dependencies.c.entity_id == OneCExchangeEvent.entity_id,
+        )
+    )
     candidates = (
         (
             await session.execute(
@@ -742,6 +753,7 @@ async def dispatch_next(
                     OneCExchangeEvent.ed_message_no.is_(None),
                     OneCExchangeEvent.ed_last_error.is_(None),
                     OneCExchangeEvent.ed_excluded_at.is_(None),
+                    or_(OneCExchangeEvent.event_type != EVENT_POSTED, ~waiting_for_production),
                 )
                 .order_by(
                     OneCExchangeEvent.payload["document_date"].as_string(),
@@ -756,7 +768,22 @@ async def dispatch_next(
         .all()
     )
     if not candidates:
-        result["note"] = "Документов для отправки нет"
+        blocked = await session.scalar(
+            select(OneCExchangeEvent.id)
+            .where(
+                OneCExchangeEvent.id >= (config.first_event_id or 1),
+                OneCExchangeEvent.entity_type.in_(entity_types),
+                OneCExchangeEvent.event_type == EVENT_POSTED,
+                OneCExchangeEvent.ed_message_no.is_(None),
+                OneCExchangeEvent.ed_excluded_at.is_(None),
+                waiting_for_production,
+            )
+            .limit(1)
+        )
+        result["note"] = (
+            "Ожидается подтверждение проведения документов выпуска в УНФ"
+            if blocked else "Документов для отправки нет"
+        )
         return result
     try:
         company = await _company(session)
@@ -1410,11 +1437,14 @@ async def resend_unread_event(
     документ уходит новым сообщением с очередным номером: УНФ обновит его
     по тому же идентификатору (например, после исправления цен).
     """
+    await lock_enterprise_dispatch(session)
     event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
     if event is None:
         raise LookupError("Событие не найдено")
     if event.ed_message_no is None:
         raise ValueError("Событие ещё не отправлялось")
+    if reason := await production_wait_reason(session, event):
+        raise ValueError(reason)
     transport = await asyncio.to_thread(get_exchange_status)
     confirmed = int(event.ed_message_no) <= int(transport.get("peer_confirmed_our_no") or 0)
     if confirmed and not as_new_message:

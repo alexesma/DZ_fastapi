@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -20,7 +20,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from dz_fastapi.core.time import now_moscow
+from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
 from dz_fastapi.models.autopart import StorageLocation
 from dz_fastapi.models.inventory import (
     LotSourceType,
@@ -519,13 +519,13 @@ async def unapply_imported_shipment_stock(
 
 async def _retire_untouched_technical_receipts(
     session: AsyncSession, *, returned_lots: dict[int, set[int]]
-) -> int:
+) -> list[int]:
     """Снимает технические приходы периода, партии которых после возврата остатков не тронуты."""
     from dz_fastapi.models.partner import SupplierReceipt
     from dz_fastapi.services.inventory_stock import receive_stock
 
     if not returned_lots:
-        return 0
+        return []
     receipts = (
         (
             await session.execute(
@@ -544,7 +544,7 @@ async def _retire_untouched_technical_receipts(
         .scalars()
         .all()
     )
-    retired = 0
+    retired = []
     for receipt in receipts:
         lots = (
             (
@@ -559,6 +559,9 @@ async def _retire_untouched_technical_receipts(
             .scalars()
             .all()
         )
+        # Refreshing the lots can expire this relationship on the receipt
+        # already in the identity map. Load it explicitly before using it.
+        await session.refresh(receipt, attribute_names=["items"])
         if (
             not lots
             or {lot.id for lot in lots} != returned_lots[receipt.id]
@@ -572,8 +575,37 @@ async def _retire_untouched_technical_receipts(
             (receipt.comment or "") + "\nСнят при перепроведении реализаций."
         ).strip()
         await session.flush()
-        retired += 1
+        retired.append(receipt.id)
     return retired
+
+
+def _reapply_item_snapshot(item: ShipmentDocumentItem) -> dict[str, Any]:
+    return {
+        "autopart_id": item.autopart_id,
+        "customer_order_item_id": item.customer_order_item_id,
+        "cost_total": str(item.cost_total) if item.cost_total is not None else None,
+        "shortage": int(item.shortage_quantity or 0),
+        "lots": sorted(
+            ({"id": allocation.stock_lot_id, "quantity": allocation.quantity}
+             for allocation in item.allocations),
+            key=lambda allocation: (allocation["id"] or 0, allocation["quantity"]),
+        ),
+    }
+
+
+async def preview_imported_shipment_reapply(
+    session: AsyncSession, *, date_from: date, date_to: date,
+    after_shipment_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Run the same recalculation in a savepoint and roll it back, including outbox writes."""
+    savepoint = await session.begin_nested()
+    try:
+        return await reapply_imported_shipments(
+            session, date_from=date_from, date_to=date_to, preview=True,
+            after_shipment_id=after_shipment_id,
+        )
+    finally:
+        await savepoint.rollback()
 
 
 async def reapply_imported_shipments(
@@ -581,6 +613,9 @@ async def reapply_imported_shipments(
     *,
     date_from: date,
     date_to: date,
+    preview: bool = False,
+    shipment_ids: Optional[list[int]] = None,
+    after_shipment_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Перепроводит импортные реализации за период по текущим правилам.
 
@@ -593,23 +628,36 @@ async def reapply_imported_shipments(
 
     await lock_enterprise_dispatch(session)
 
-    rows = (
-        (
-            await session.execute(
-                select(ShipmentDocument.id)
-                .where(
-                    ShipmentDocument.status == ShipmentDocumentStatus.IMPORTED,
-                    ShipmentDocument.source_diadoc_document_id.is_not(None),
-                    ShipmentDocument.stock_applied_at.is_not(None),
-                    func.date(ShipmentDocument.doc_date) >= date_from,
-                    func.date(ShipmentDocument.doc_date) <= date_to,
-                )
-                .order_by(ShipmentDocument.doc_date, ShipmentDocument.id)
-            )
+    query = (
+        select(ShipmentDocument.id)
+        .where(
+            ShipmentDocument.status == ShipmentDocumentStatus.IMPORTED,
+            ShipmentDocument.source_diadoc_document_id.is_not(None),
+            ShipmentDocument.stock_applied_at.is_not(None),
+            ShipmentDocument.doc_date >= datetime.combine(date_from, time.min, tzinfo=MOSCOW_TZ),
+            ShipmentDocument.doc_date <= datetime.combine(date_to, time.max, tzinfo=MOSCOW_TZ),
         )
-        .scalars()
-        .all()
+        .order_by(ShipmentDocument.doc_date, ShipmentDocument.id)
     )
+    if shipment_ids is not None:
+        query = query.where(ShipmentDocument.id.in_(shipment_ids))
+    if preview and after_shipment_id is not None:
+        last_date = await session.scalar(
+            select(ShipmentDocument.doc_date).where(ShipmentDocument.id == after_shipment_id)
+        )
+        if last_date is None:
+            raise ValueError("Последняя реализация предыдущей страницы недоступна")
+        query = query.where(or_(
+            ShipmentDocument.doc_date > last_date,
+            and_(
+                ShipmentDocument.doc_date == last_date,
+                ShipmentDocument.id > after_shipment_id,
+            ),
+        ))
+    rows = (await session.scalars(query.limit(51) if preview else query)).all()
+    next_shipment_id = rows[49] if preview and len(rows) > 50 else None
+    if preview:
+        rows = rows[:50]
     result: dict[str, Any] = {
         "documents": [],
         "skipped": [],
@@ -618,8 +666,14 @@ async def reapply_imported_shipments(
         "covered": 0,
         "shortage": 0,
     }
+    if shipment_ids is not None:
+        missing = sorted(set(shipment_ids) - set(rows))
+        result["skipped"].extend(missing)
+        result["skip_reasons"].update(dict.fromkeys(missing, "already_synced_or_missing"))
     todo: list[int] = []
     relinked = 0
+    before: dict[int, dict[int, dict]] = {}
+    changes: list[dict] = []
     returned_lots: dict[int, set[int]] = {}
     for shipment_id in rows:
         shipment = await _load(session, shipment_id)
@@ -632,6 +686,8 @@ async def reapply_imported_shipments(
             result["skipped"].append(shipment_id)
             result["skip_reasons"][shipment_id] = reason
             continue
+        if preview:
+            before[shipment_id] = {i.id: _reapply_item_snapshot(i) for i in shipment.items}
         for item in shipment.items:
             for allocation in item.allocations:
                 lot = allocation.stock_lot
@@ -641,14 +697,33 @@ async def reapply_imported_shipments(
         relinked += await relink_shipment_lines(session, shipment)
         todo.append(shipment_id)
     result["relinked"] = relinked
-    result["technical_retired"] = await _retire_untouched_technical_receipts(
+    retired = await _retire_untouched_technical_receipts(
         session, returned_lots=returned_lots
     )
+    result["technical_retired"] = len(retired)
+    result["technical_receipt_ids"] = retired
     for shipment_id in todo:
         applied = await apply_imported_shipment_stock(session, shipment_id, refresh_pending=True)
         result["documents"].append(shipment_id)
         for key in ("written", "covered", "shortage"):
             result[key] += int(applied.get(key, 0))
+        if preview:
+            shipment = await _load(session, shipment_id)
+            for item in shipment.items:
+                previous = before[shipment_id][item.id]
+                current = _reapply_item_snapshot(item)
+                if current != previous:
+                    changes.append({
+                        "shipment_id": shipment_id,
+                        "shipment_number": shipment.doc_number,
+                        "item_id": item.id,
+                        "article": item.import_article or item.customer_oem,
+                        "before": previous,
+                        "after": current,
+                    })
+    if preview:
+        result["changes"] = changes
+        result["next_shipment_id"] = next_shipment_id
     return result
 
 

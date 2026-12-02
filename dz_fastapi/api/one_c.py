@@ -70,6 +70,7 @@ from dz_fastapi.services.one_c_enterprise_dispatch import (
     current_event_payload,
     dispatch_next,
     history_audit,
+    lock_enterprise_dispatch,
     quarantine_history_problems,
     reconcile_transport,
     set_config,
@@ -87,6 +88,7 @@ from dz_fastapi.services.one_c_exchange import (
     list_shipments_for_1c,
     reset_shipments_sync_status,
 )
+from dz_fastapi.services.one_c_operator_queue import IssueKind, list_operator_issues
 from dz_fastapi.services.one_c_outbox import (
     CHANNEL_COMMERCEML,
     CHANNEL_JSON,
@@ -106,6 +108,7 @@ from dz_fastapi.services.one_c_outbox import (
     serialize_one_c_batch,
     serialize_one_c_event,
 )
+from dz_fastapi.services.one_c_production_dependencies import production_wait_reason
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -380,6 +383,17 @@ async def enterprise_data_auto_status(
         "transport": transport,
         "health": await exchange_health(session, transport),
     }
+
+
+@router.get("/enterprise-data/operator-issues", summary="Расхождения для оператора УНФ")
+async def enterprise_data_operator_issues(
+    kind: IssueKind,
+    limit: int = Query(default=30, ge=1, le=100),
+    before_id: int | None = Query(default=None, gt=0),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await list_operator_issues(session, kind=kind, limit=limit, before_id=before_id)
 
 
 @router.get(
@@ -857,9 +871,12 @@ async def enterprise_data_send(
 ):
     """Ручная пробная отправка: статус события не меняется, автоматического
     подтверждения нет — результат проверяется в УНФ."""
-    event = await session.get(OneCExchangeEvent, event_id)
+    await lock_enterprise_dispatch(session)
+    event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
     if event is None:
         raise HTTPException(status_code=404, detail="Событие обмена не найдено")
+    if reason := await production_wait_reason(session, event):
+        raise HTTPException(status_code=409, detail=reason)
     if event.entity_type == ENTITY_RECEIPT:
         receipt = await session.get(SupplierReceipt, event.entity_id)
         if receipt is None or receipt.posted_at is None:

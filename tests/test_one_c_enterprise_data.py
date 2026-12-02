@@ -383,6 +383,7 @@ def test_repeated_handshake_keeps_response_number(tmp_path):
     _write_incoming(tmp_path)
     first = process_exchange_directory(str(tmp_path))
     first_xml = read_message_file(str(tmp_path / first["response_file"]))
+    last_activity = load_state(str(tmp_path))["last_peer_activity_at"]
 
     _write_incoming(tmp_path)
     repeated = process_exchange_directory(str(tmp_path))
@@ -390,6 +391,7 @@ def test_repeated_handshake_keeps_response_number(tmp_path):
     assert repeated["response_file"] == first["response_file"]
     assert "повтор" in repeated["note"].lower()
     assert load_state(str(tmp_path))["sent_no"] == 1
+    assert get_exchange_status(str(tmp_path))["last_peer_activity_at"] == last_activity
     assert read_message_file(str(tmp_path / first["response_file"])) == first_xml
     assert not (tmp_path / "Message_НФ_ДЗ.zip").exists()
 

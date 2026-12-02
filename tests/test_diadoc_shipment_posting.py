@@ -22,6 +22,7 @@ from dz_fastapi.models.settings import DiadocIntegrationSettings
 from dz_fastapi.services.diadoc_shipment_posting import (
     apply_imported_shipment_stock,
     exchangeable_shipment,
+    preview_imported_shipment_reapply,
     reapply_imported_shipments,
     retry_shortages,
 )
@@ -201,6 +202,18 @@ async def test_reapply_relinks_lines_to_customer_orders_and_their_nomenclature(t
     assert first["covered"] == 2  # по старой привязке товара нет: технический приход
 
     day = shipment.doc_date.date()
+    preview = await preview_imported_shipment_reapply(test_session, date_from=day, date_to=day)
+    assert preview["technical_retired"] == 1
+    assert preview["changes"][0]["before"]["autopart_id"] == part.id
+    assert preview["changes"][0]["after"]["autopart_id"] == actual.id
+    await test_session.refresh(item)
+    assert item.autopart_id == part.id
+    assert await _stock(test_session, actual) == 5
+    event_before = (await test_session.scalars(
+        select(OneCExchangeEvent).where(OneCExchangeEvent.entity_type == "shipment")
+    )).one()
+    assert event_before.payload["items"][0]["physical"]["autopart_id"] == part.id
+
     result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
     await test_session.commit()
 
@@ -256,6 +269,7 @@ async def test_imported_marking_waits_for_exact_codes_and_rebuilds_xml(test_sess
 
     from dz_fastapi.models.inventory import MarkingCodeStatus, ProductMarkingCode, StockLot
     from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, object_xml
+    from dz_fastapi.services.one_c_operator_queue import list_operator_issues
 
     part, shipment, item = await _world(test_session, stock=2, wanted=1)
     expected = "010460123456789021ABCDEFGHIJKLM"
@@ -274,6 +288,10 @@ async def test_imported_marking_waits_for_exact_codes_and_rebuilds_xml(test_sess
     assert result["shortage"] == 1
     assert result["covered"] == 0
     assert await _stock(test_session, part) == 2
+    marking = await list_operator_issues(test_session, kind="marking", limit=10, before_id=None)
+    assert [(row["document_id"], row["shortage"]) for row in marking["items"]] == [
+        (shipment.id, 1)
+    ]
     payload = {**event.payload, "warehouse": {"name": "Основной склад"}}
     with pytest.raises(ValueError, match="Число КИ"):
         object_xml("Документ.РеализацияТоваровУслуг", payload, company)
@@ -290,6 +308,8 @@ async def test_imported_marking_waits_for_exact_codes_and_rebuilds_xml(test_sess
     assert matching_code.status == MarkingCodeStatus.SHIPPED
     assert wrong_code.status == MarkingCodeStatus.IN_STOCK
     assert event.payload["items"][0]["marking_codes"] == [expected]
+    marking = await list_operator_issues(test_session, kind="marking", limit=10, before_id=None)
+    assert marking["items"] == []
     payload = {**event.payload, "warehouse": {"name": "Основной склад"}}
     document = ET.fromstring(object_xml("Документ.РеализацияТоваровУслуг", payload, company))
     assert [code.text for code in document.findall(f".//{{{DATA_NS}}}Штрихкод")] == [expected]
@@ -781,6 +801,7 @@ async def test_without_link_recent_supplier_orders_of_the_same_part_are_used(tes
 @pytest.mark.asyncio
 async def test_supplier_attribution_excludes_future_orders_and_caps_quantity(test_session):
     from dz_fastapi.models.partner import SupplierOrder
+    from dz_fastapi.services.one_c_operator_queue import list_operator_issues
     from dz_fastapi.services.technical_receipts import UNDEFINED_PROVIDER_NAME
 
     part, shipment, _ = await _world(test_session, stock=0, wanted=3)
@@ -800,3 +821,7 @@ async def test_supplier_attribution_excludes_future_orders_and_caps_quantity(tes
     assert [(name, [line[0] for line in entries]) for name, entries in lines] == [
         ("Текущий", [1]), (UNDEFINED_PROVIDER_NAME, [2]),
     ]
+    page = await list_operator_issues(test_session, kind="supplier", limit=1, before_id=None)
+    assert len(page["items"]) == 1
+    assert page["items"][0]["quantity"] == 2
+    assert page["next_before_id"] is None

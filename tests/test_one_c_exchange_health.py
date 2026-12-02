@@ -32,7 +32,7 @@ def _transport(pending_minutes=None, incoming_minutes=None):
 
 
 async def _enable(session, enabled=True):
-    session.add(OneCEnterpriseConfig(id=1, enabled=enabled))
+    session.add(OneCEnterpriseConfig(id=1, enabled=enabled, send_shipments=True))
     await session.flush()
 
 
@@ -87,6 +87,30 @@ async def test_disabled_exchange_is_never_stalled(test_session):
     await test_session.flush()
     health = await exchange_health(test_session, _transport(pending_minutes=500))
     assert health["stalled"] is False
+
+
+@pytest.mark.asyncio
+async def test_health_reports_peer_ack_and_awaited_posting_separately(test_session):
+    await _enable(test_session)
+    now = now_moscow()
+    ack = (now - timedelta(minutes=45)).isoformat()
+    peer = (now - timedelta(minutes=2)).isoformat()
+    event = _event(11)
+    event.ed_message_no = 3
+    event.ed_transport_confirmed_at = now - timedelta(minutes=45)
+    test_session.add(event)
+    await test_session.flush()
+    transport = {
+        **_transport(pending_minutes=31, incoming_minutes=55),
+        "last_confirmed_body": {"transport_confirmed_at": ack},
+        "last_peer_activity_at": peer,
+    }
+    health = await exchange_health(test_session, transport)
+    assert health["last_peer_activity_at"] == peer
+    assert health["last_transport_confirmed_at"] == ack
+    assert health["oldest_package_minutes"] == 55
+    assert health["awaiting_posting_count"] == 1
+    assert health["stalled"] is True
 
 
 @pytest.mark.asyncio

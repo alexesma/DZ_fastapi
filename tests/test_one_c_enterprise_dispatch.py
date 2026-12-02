@@ -100,6 +100,66 @@ async def test_auto_dispatch_waits_for_read_and_does_not_mark_event_succeeded(
 
 
 @pytest.mark.asyncio
+async def test_production_chain_requires_posting_confirmation_in_order(test_session, monkeypatch):
+    from dz_fastapi.models.inventory import StockDocument, StockDocumentType
+    from dz_fastapi.models.one_c import OneCEnterpriseConfig
+    from dz_fastapi.services.diadoc_shipment_posting import apply_imported_shipment_stock
+    from dz_fastapi.services.one_c_production_dependencies import production_wait_reason
+    from tests.test_production_backflush import _world
+
+    _, _, _, shipment, _ = await _world(test_session, material_qty=10, wanted=3)
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    stock_ids = {row.doc_type: row.id for row in await test_session.scalars(select(StockDocument))}
+    events = {
+        (row.entity_type, row.entity_id): row
+        for row in await test_session.scalars(select(OneCExchangeEvent))
+    }
+    writeoff = events["stock_document", stock_ids[StockDocumentType.MANUAL_WRITEOFF]]
+    receipt = events["stock_document", stock_ids[StockDocumentType.MANUAL_RECEIPT]]
+    sale = events["shipment", shipment.id]
+    test_session.add(OneCEnterpriseConfig(
+        enabled=True, send_receipts=False, send_stock_documents=True, send_shipments=True,
+        batch_size=10,
+    ))
+    await test_session.commit()
+    transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
+
+    async def payload(_session, event):
+        return event.payload
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", lambda *_a, **_kw: {"message_no": 1})
+
+    first = await dispatch.dispatch_next(test_session)
+    assert first["sent_event_ids"] == [writeoff.id]
+    assert "списания сырья" in await production_wait_reason(test_session, receipt)
+    writeoff.ed_transport_confirmed_at = now_moscow()
+    writeoff.ed_unf_received_at = now_moscow()
+    writeoff.ed_unf_posted = False
+    await test_session.flush()
+    second = await dispatch.dispatch_next(test_session)
+    assert second["sent_event_ids"] == []
+    assert "проведения" in second["note"]
+
+    writeoff.ed_unf_posted = True
+    await test_session.flush()
+    third = await dispatch.dispatch_next(test_session)
+    assert third["sent_event_ids"] == [receipt.id]
+    assert "оприходования" in await production_wait_reason(test_session, sale)
+    receipt.ed_unf_received_at = now_moscow()
+    receipt.ed_unf_posted = True
+    await test_session.flush()
+    fourth = await dispatch.dispatch_next(test_session)
+    assert fourth["sent_event_ids"] == [sale.id]
+
+
+@pytest.mark.asyncio
 async def test_batch_dispatch_deduplicates_references_and_recovers_all_events(
     test_session,
     monkeypatch,

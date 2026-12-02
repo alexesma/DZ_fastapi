@@ -331,13 +331,15 @@ async def reconcile_technical_receipts(
     )
     for tech in techs:
         matches: dict[int, int] = {}
+        available_after_match = available.copy()
         for line in tech.items:
             if not line.autopart_id:
                 continue
-            take = min(int(line.received_quantity or 0), available.get(int(line.autopart_id), 0))
+            part_id = int(line.autopart_id)
+            take = min(int(line.received_quantity or 0), available_after_match.get(part_id, 0))
             if take > 0:
                 matches[int(line.id)] = take
-                available[int(line.autopart_id)] -= take
+                available_after_match[part_id] -= take
         if not matches:
             continue
         lots = (
@@ -382,15 +384,15 @@ async def reconcile_technical_receipts(
                 )
             ).scalar_one()
             shipments.append(shipment)
+        blocked = False
         for shipment in shipments:
             if shipment.source_diadoc_document_id is None or await shipment_reapply_blocker(
                 session, shipment
             ):
+                blocked = True
                 break
-        else:
-            shipment = None
-        if shipment is not None:
-            # Партии разобрали не импортные реализации: перепроводить их мы не вправе.
+        if blocked:
+            # Ранее переданные документы и связанные выпуски требуют корректировки.
             result["skipped"] += 1
             continue
         for shipment in shipments:
@@ -419,6 +421,7 @@ async def reconcile_technical_receipts(
         await session.flush()
         result["matched"] += sum(matches.values())
         result["receipts"] += 1
+        available = available_after_match
         await session.refresh(tech, attribute_names=["items"])
         if tech.items:
             await receive_stock(session, receipt=tech, reverse=False)
