@@ -102,6 +102,14 @@ from dz_fastapi.models.one_c import (  # noqa
     OneCExchangeEvent,
 )
 from dz_fastapi.models.order_status_mapping import ExternalStatusMapping, ExternalStatusUnmapped
+from dz_fastapi.models.ozon import (  # noqa
+    OzonFulfillment,
+    OzonOfferLink,
+    OzonPackagePosting,
+    OzonPayoutLink,
+    OzonRecord,
+    OzonReturnLink,
+)
 from dz_fastapi.models.partner import (
     Client,
     Customer,

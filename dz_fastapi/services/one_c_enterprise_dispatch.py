@@ -450,6 +450,10 @@ async def _current_payload(
             ReturnDocumentStatus.CONFIRMED,
         }:
             raise ValueError("Возврат ещё не отгружен/принят")
+        if (event.entity_type == ENTITY_CUSTOMER_RETURN
+                and document.source_kind == "ozon_fbs"
+                and document.status != ReturnDocumentStatus.CONFIRMED):
+            raise ValueError("Возврат Ozon ещё не принят на склад")
         return event.payload
     if event.entity_type == ENTITY_STOCK_DOCUMENT:
         document = await session.get(StockDocument, event.entity_id)
@@ -459,6 +463,16 @@ async def _current_payload(
             raise ValueError("Складской документ больше не проведён")
         return event.payload
     raise ValueError("Тип документа не поддерживается EnterpriseData")
+
+
+def _ready_customer_return():
+    return or_(
+        ReturnFromCustomer.status == ReturnDocumentStatus.CONFIRMED,
+        and_(
+            ReturnFromCustomer.status == ReturnDocumentStatus.SHIPPED,
+            ReturnFromCustomer.source_kind.is_distinct_from("ozon_fbs"),
+        ),
+    )
 
 
 async def current_event_payload(
@@ -518,7 +532,7 @@ async def _ensure_configured_events(
                     ReturnFromCustomer,
                     ENTITY_CUSTOMER_RETURN,
                     ReturnFromCustomer.doc_date,
-                    ReturnFromCustomer.status.in_(ready_return),
+                    _ready_customer_return(),
                     lambda current_session, document_id: build_return_snapshot(
                         current_session, return_id=document_id, to_supplier=False
                     ),
@@ -938,9 +952,7 @@ async def history_audit(session: AsyncSession) -> dict[str, Any]:
             ReturnFromCustomer,
             entity_type=ENTITY_CUSTOMER_RETURN,
             date_field=ReturnFromCustomer.doc_date,
-            ready_filter=ReturnFromCustomer.status.in_(
-                (ReturnDocumentStatus.SHIPPED, ReturnDocumentStatus.CONFIRMED)
-            ),
+            ready_filter=_ready_customer_return(),
         ),
         "supplier_returns": await _document_stats(
             ReturnToSupplier,
@@ -1361,12 +1373,7 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
             ReturnFromCustomer,
             ENTITY_CUSTOMER_RETURN,
             ReturnFromCustomer.doc_date,
-            ReturnFromCustomer.status.in_(
-                (
-                    ReturnDocumentStatus.SHIPPED,
-                    ReturnDocumentStatus.CONFIRMED,
-                )
-            ),
+            _ready_customer_return(),
             lambda current_session, document_id: build_return_snapshot(
                 current_session, return_id=document_id, to_supplier=False
             ),

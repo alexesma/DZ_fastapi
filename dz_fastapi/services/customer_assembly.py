@@ -643,6 +643,15 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
             select(CustomerOrder.id).where(CustomerOrder.id == order.id)
             .with_for_update()
         )
+        ozon_warehouse_id = None
+        if order.external_source == "ozon":
+            from dz_fastapi.models.ozon import OzonFulfillment
+
+            ozon_warehouse_id = await session.scalar(
+                select(OzonFulfillment.warehouse_id).where(OzonFulfillment.order_id == order.id)
+            )
+            if ozon_warehouse_id is None:
+                raise ValueError("У заказа Ozon не указан склад")
         existing = (await session.execute(
             select(func.coalesce(func.sum(CustomerOrderPickLabel.quantity), 0)).where(
                 CustomerOrderPickLabel.stock_order_item_id == row.id,
@@ -683,6 +692,8 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
         )).all()
         capacities = []
         for _, location in location_rows:
+            if ozon_warehouse_id is not None and location.warehouse_id != ozon_warehouse_id:
+                continue
             if storage_location_id is not None and location.id != storage_location_id:
                 continue
             capacity = await _own_location_capacity(session, row.autopart_id, location.id)
@@ -735,7 +746,10 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
     return results
 
 
-async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
+async def create_realization_draft(
+    session: AsyncSession, order_ids: list[int], *,
+    warehouse_id: int | None = None, vat_by_item: dict[int, Decimal] | None = None,
+):
     if not order_ids or len(order_ids) > 100:
         raise ValueError("Выберите от 1 до 100 заказов клиента")
     selected_ids = sorted(set(order_ids))
@@ -744,6 +758,10 @@ async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
     )).scalars().all()
     if len(locked) != len(selected_ids) or any(row.deleted_at is not None for row in locked):
         raise ValueError("Один из заказов не найден")
+    if any(row.external_source == "ozon" for row in locked) and (
+        len(locked) != 1 or warehouse_id is None or vat_by_item is None
+    ):
+        raise ValueError("Создайте реализацию по этому отправлению в разделе Ozon Seller")
     customers = {row.customer_id for row in locked}
     if len(customers) != 1:
         raise ValueError("В один документ можно объединить только заказы одного клиента")
@@ -751,7 +769,15 @@ async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
     warehouses = (await session.execute(
         select(Warehouse).where(Warehouse.is_active.is_(True)).order_by(Warehouse.id)
     )).scalars().all()
-    warehouse = warehouses[0] if len(warehouses) == 1 else await ensure_default_warehouse(session)
+    if warehouse_id is None:
+        warehouse = (
+            warehouses[0] if len(warehouses) == 1 else await ensure_default_warehouse(session)
+        )
+    else:
+        warehouse = next((row for row in warehouses if row.id == warehouse_id), None)
+        if warehouse is None:
+            raise ValueError("Выбранный склад недоступен")
+    location_ids = {location.id for location in warehouse.locations} if warehouse_id else set()
     doc = ShipmentDocument(
         customer_id=next(iter(customers)),
         customer_order_id=selected_ids[0] if len(selected_ids) == 1 else None,
@@ -768,6 +794,8 @@ async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
         for item in order["items"]:
             remaining = int(item["ready"])
             for source in item["sources"]:
+                if warehouse_id is not None and source["location_id"] not in location_ids:
+                    continue
                 qty = min(remaining, int(source["free"]))
                 if qty <= 0:
                     continue
@@ -777,7 +805,8 @@ async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
                     customer_order_item_id=item["id"],
                     customer_oem=item["oem"], customer_brand=item["brand"],
                     customer_name=item["name"], quantity=qty,
-                    price=Decimal(str(item["price"])), vat_rate=Decimal("22.00"),
+                    price=Decimal(str(item["price"])),
+                    vat_rate=vat_by_item[item["id"]] if vat_by_item else Decimal("22.00"),
                     storage_location_id=source["location_id"],
                     reserve_id=source["reserve_id"],
                     preferred_lot_id=source["lot_id"],

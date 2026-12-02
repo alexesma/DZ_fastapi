@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
+from dz_fastapi.core.config import settings
 from dz_fastapi.core.constants import (
     CONFIG_DATA_CUSTOMER,
     CONFIG_DATA_PROVIDER,
@@ -103,6 +104,9 @@ from dz_fastapi.services.order_timing import (
     get_overdue_supplier_responses,
     is_in_any_order_window,
 )
+from dz_fastapi.services.ozon_automation import run_ozon_fbs_task, run_ozon_stock_task
+from dz_fastapi.services.ozon_carriage import run_ozon_carriage_task
+from dz_fastapi.services.ozon_sync import sync_ozon_finance_task, sync_ozon_orders_task
 from dz_fastapi.services.partssoft_exchange import process_product_outbox, sync_partssoft_documents
 from dz_fastapi.services.partssoft_order_reconciliation import (
     sync_partssoft_orders,
@@ -1447,6 +1451,39 @@ def start_scheduler(app: FastAPI):
         minute=0,
         replace_existing=True,
     )
+
+    if settings.ozon_auto_sync:
+        scheduler.add_job(
+            sync_ozon_orders_task,
+            "interval",
+            args=[app],
+            id="ozon_orders_and_returns",
+            minutes=15,
+            replace_existing=True,
+        )
+
+    if settings.ozon_auto_fbs:
+        scheduler.add_job(
+            run_ozon_fbs_task, "interval", args=[app], id="ozon_fbs_workflow",
+            minutes=1, replace_existing=True, max_instances=1,
+        )
+
+    if settings.ozon_auto_fbs and settings.ozon_auto_stock_offers:
+        scheduler.add_job(
+            run_ozon_stock_task, "interval", args=[app], id="ozon_publish_stock",
+            minutes=5, replace_existing=True, max_instances=1,
+        )
+    if settings.ozon_auto_finance:
+        scheduler.add_job(
+            sync_ozon_finance_task, "cron", args=[app], id="ozon_refresh_finance",
+            hour=5, minute=17, replace_existing=True, max_instances=1,
+        )
+
+    if settings.ozon_auto_fbs and settings.ozon_carriage_time:
+        scheduler.add_job(
+            run_ozon_carriage_task, "interval", args=[app], id="ozon_create_carriage",
+            minutes=5, replace_existing=True, max_instances=1,
+        )
 
     scheduler.start()
     logger.info("Scheduler started.")

@@ -2685,6 +2685,9 @@ async def post_shipment_document(
         raise ValueError(f"Накладная {doc_id} не найдена")
     if doc.status != ShipmentDocumentStatus.DRAFT:
         raise ValueError(f"Накладная уже в статусе «{doc.status}» — провести нельзя")
+    from dz_fastapi.services.ozon_fulfillment import assert_ozon_post_allowed
+
+    is_ozon = await assert_ozon_post_allowed(session, doc)
     if doc.assembly_managed:
         from dz_fastapi.services.customer_assembly import validate_assembly_packing
         await validate_assembly_packing(session, doc)
@@ -2697,7 +2700,7 @@ async def post_shipment_document(
     movements_created = 0
     reserves_released = 0
     lot_ids: list[int] = []
-    auto_fifo_codes = await shipment_codes_auto_fifo(session)
+    auto_fifo_codes = not is_ozon and await shipment_codes_auto_fifo(session)
 
     for item in doc.items:
         stats = await _consume_shipment_item(
@@ -2843,6 +2846,13 @@ async def unpost_shipment_document(
         raise ValueError(f"Накладная {doc_id} не найдена")
     if doc.status != ShipmentDocumentStatus.POSTED:
         raise ValueError(f"Накладная в статусе «{doc.status}» — отменить нельзя")
+
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc.id,
+    )):
+        raise ValueError("Оформите возврат или корректировку по отгрузке Ozon")
 
     from dz_fastapi.models.shipment_correction import ShipmentCorrection, ShipmentCorrectionStatus
 

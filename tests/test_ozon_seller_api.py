@@ -1,0 +1,1047 @@
+import json
+from datetime import date, datetime
+from decimal import Decimal
+
+import httpx
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import func, select
+
+from dz_fastapi.core.config import settings
+from dz_fastapi.main import app
+from dz_fastapi.models.finance import BankStatement, BankTransaction, BankTxnDirection
+from dz_fastapi.models.inventory import (
+    MarkingCodeStatus,
+    ProductMarkingCode,
+    ReserveStatus,
+    ShipmentDocument,
+    StockByLocation,
+    StockLot,
+    StockReserve,
+    Warehouse,
+)
+from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
+from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
+from dz_fastapi.models.user import User
+from dz_fastapi.services.ozon_automation import run_ozon_fbs_task, run_ozon_stock_task
+from dz_fastapi.services.ozon_carriage import process_carriage
+from dz_fastapi.services.ozon_seller import MOSCOW, finance_entries
+from dz_fastapi.services.ozon_sync import sync_ozon_orders_task
+
+
+@pytest.fixture
+def ozon_mock(monkeypatch):
+    handler = None
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(settings, "ozon_client_id", "123")
+    monkeypatch.setattr(settings, "ozon_api_key", SecretStr("test-api-key"))
+    monkeypatch.setattr(settings, "ozon_allow_stock_writes", False)
+
+    def send(request):
+        assert request.url.host == "api-seller.ozon.ru"
+        assert request.headers["Client-Id"] == settings.ozon_client_id
+        assert request.headers["Api-Key"] == "test-api-key"
+        return handler(request.url.path, json.loads(request.content))
+
+    def configure(func):
+        nonlocal handler
+        handler = func
+
+    def fake_client(**kwargs):
+        return original_client(transport=httpx.MockTransport(send), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_client)
+    return configure
+
+
+async def test_fbs_sync_is_idempotent_and_account_scoped(async_client, ozon_mock, monkeypatch):
+    called = []
+    first_status = "awaiting_packaging"
+
+    def handler(path, data):
+        assert path == "/v4/posting/fbs/list"
+        called.append(data.get("cursor"))
+        if data.get("cursor"):
+            assert data["cursor"] == "next"
+            return httpx.Response(
+                200,
+                json={
+                    "postings": [{"posting_number": "002", "status": "delivered"}],
+                    "has_next": False,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "postings": [
+                    {
+                        "posting_number": "001",
+                        "status": first_status,
+                        "customer": {"name": "hidden"},
+                        "products": [{"sku": 100, "offer_id": "DZ-01", "quantity": 2}],
+                    }
+                ],
+                "has_next": True,
+                "cursor": "next",
+            },
+        )
+
+    ozon_mock(handler)
+    endpoint = "/ozon/sync/fbs"
+    assert (await async_client.post(endpoint, json={})).json()["count"] == 2
+    first_status = "delivering"
+    assert (await async_client.post(endpoint, json={})).status_code == 200
+    assert called == [None, "next", None, "next"]
+    rows = (await async_client.get("/ozon/records/fbs?status=delivering")).json()
+    assert rows["total"] == 1
+    assert rows["items"][0]["id"] == "001"
+    assert "customer" not in rows["items"][0]["data"]
+    monkeypatch.setattr(settings, "ozon_client_id", "321")
+    assert (await async_client.get("/ozon/records/fbs")).json()["total"] == 0
+
+
+async def test_broken_pagination_writes_no_orders(async_client, ozon_mock):
+    ozon_mock(
+        lambda *_: httpx.Response(
+            200,
+            json={
+                "postings": [{"posting_number": "001"}],
+                "cursor": "repeat",
+                "has_next": True,
+            },
+        )
+    )
+    assert (await async_client.post("/ozon/sync/fbs", json={})).status_code == 502
+    assert (await async_client.get("/ozon/records/fbs")).json()["total"] == 0
+
+
+async def test_stock_write_requires_flag_and_audits_confirmation(
+    async_client,
+    ozon_mock,
+    monkeypatch,
+):
+    change = {"offer_id": "P", "warehouse_id": "123456789012345678", "stock": 0}
+    assert (await async_client.post("/ozon/stock", json=change)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_stock_writes", True)
+    assert (await async_client.post("/ozon/stock", json=change)).status_code == 422
+    confirmed = False
+
+    def handler(path, body):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P", "product_id": 42}]})
+        if path == "/v2/warehouse/list":
+            return httpx.Response(
+                200,
+                json={
+                    "warehouses": [
+                        {"warehouse_id": int(change["warehouse_id"]), "name": "Main"},
+                    ],
+                    "has_next": False,
+                },
+            )
+        assert path == "/v2/products/stocks"
+        assert body == {"stocks": [{**change, "warehouse_id": int(change["warehouse_id"])}]}
+        return httpx.Response(200, json={"result": [{"updated": confirmed}]})
+
+    ozon_mock(handler)
+    for dataset in ("products", "warehouses"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (await async_client.post("/ozon/stock", json=change)).status_code == 502
+    confirmed = True
+    assert (await async_client.post("/ozon/stock", json=change)).json() == {"updated": True}
+    rows = (await async_client.get("/ozon/records/stock")).json()["items"]
+    assert [row["status"] for row in rows] == ["updated", "unconfirmed"]
+
+
+@pytest.mark.no_auth_override
+async def test_ozon_requires_authentication(async_client):
+    assert (await async_client.get("/ozon/status")).status_code == 401
+
+
+def test_finance_entries_keep_currency_and_exact_amount():
+    rows = finance_entries(
+        [
+            {
+                "posting": {
+                    "posting_number": "001",
+                    "products": [
+                        {
+                            "sku": 42,
+                            "commission": {"seller_price": {"amount": "10.10", "currency": "RUB"}},
+                            "delivery": {"services": [{"type_id": 12, "accrued": "-0.012"}]},
+                        }
+                    ],
+                }
+            },
+            {"non_item_fee": {"type_id": 999, "accrued": "0"}},
+        ],
+        {"12": "Логистика"},
+    )
+    assert [row["amount"] for row in rows] == [
+        {"amount": "10.10", "currency": "RUB"},
+        "-0.012",
+        "0",
+    ]
+    assert rows[1]["label"] == "Логистика"
+    assert rows[1]["posting_number"] == "001"
+    assert "999" in rows[2]["label"]
+
+
+async def test_returns_use_last_id_and_keep_status(async_client, ozon_mock):
+    def handler(path, data):
+        assert path == "/v1/returns/list"
+        assert set(data["filter"]["visual_status_change_moment"]) == {"time_from", "time_to"}
+        if not data.get("last_id"):
+            return httpx.Response(
+                200,
+                json={
+                    "returns": [{"id": 73, "posting_number": "FBS-1"}],
+                    "has_next": True,
+                },
+            )
+        assert data["last_id"] == 73
+        return httpx.Response(
+            200,
+            json={
+                "returns": [{"id": 74, "visual": {"status": {"display_name": "В пути"}}}],
+                "has_next": False,
+            },
+        )
+
+    ozon_mock(handler)
+    result = await async_client.post("/ozon/sync/returns", json={})
+    assert result.json()["count"] == 2
+    rows = (await async_client.get("/ozon/records/returns?status=В%20пути")).json()["items"]
+    assert [row["id"] for row in rows] == ["74"]
+
+
+async def test_cash_flow_reads_separate_pages_and_links_payments(async_client, ozon_mock):
+    def handler(path, data):
+        assert path == "/v1/finance/cash-flow-statement/list"
+        assert data["page_size"] == 1
+        period = {"id": data["page"], "begin": "2026-01-01", "end": "2026-01-15"}
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "page_count": 2,
+                    "cash_flows": [{"period": period, "orders_amount": 2351.22}],
+                    "details": {
+                        "period": period,
+                        "payments": [{"payment": 0, "currency_code": "RUB"}],
+                    },
+                }
+            },
+        )
+
+    ozon_mock(handler)
+    result = await async_client.post("/ozon/sync/cash-flow", json={})
+    assert result.json()["count"] == 2
+    rows = (await async_client.get("/ozon/records/cash-flow")).json()["items"]
+    assert rows[0]["data"]["orders_amount"] == "2351.22"
+    assert rows[0]["data"]["payments"] == [{"payment": 0, "currency_code": "RUB"}]
+
+
+async def test_auto_sync_continues_when_one_order_scheme_fails(async_client, ozon_mock):
+    def handler(path, data):
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(403, json={"message": "no access"})
+        if path == "/v3/posting/fbo/list":
+            assert data["offset"] == 0
+            return httpx.Response(
+                200,
+                json={
+                    "result": [{"posting_number": "FBO-1", "status": "delivered"}],
+                },
+            )
+        assert path == "/v1/returns/list"
+        return httpx.Response(200, json={"returns": [{"id": 5}], "has_next": False})
+
+    ozon_mock(handler)
+    await sync_ozon_orders_task(app)
+    assert (await async_client.get("/ozon/records/fbs")).json()["total"] == 0
+    assert (await async_client.get("/ozon/records/fbo")).json()["total"] == 1
+    assert (await async_client.get("/ozon/records/returns")).json()["total"] == 1
+
+
+@pytest.mark.parametrize(
+    ("with_mark", "cancelled", "automatic"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],
+)
+async def test_fbs_order_full_local_handoff(
+    with_mark,
+    cancelled,
+    automatic,
+    async_client,
+    ozon_mock,
+    monkeypatch,
+    test_session,
+    created_customers,
+    created_autopart,
+    created_storage,
+):
+    test_session.add(User(id=1, email="ozon-test@example.com", password_hash="test"))
+    warehouse = Warehouse(name="FBS test")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(
+        StockByLocation(
+            autopart_id=created_autopart.id,
+            storage_location_id=created_storage.id,
+            quantity=2,
+        )
+    )
+    ki = "010460000000001721BOXSCAN000001"
+    full = ki + "\x1d91abcd\x1d92EncodedTail"
+    if with_mark:
+        lot = StockLot(
+            autopart_id=created_autopart.id,
+            storage_location_id=created_storage.id,
+            initial_quantity=2,
+            remaining_quantity=2,
+        )
+        test_session.add(lot)
+        await test_session.flush()
+        test_session.add(
+            ProductMarkingCode(
+                code=ki,
+                status=MarkingCodeStatus.IN_STOCK,
+                autopart_id=created_autopart.id,
+                stock_lot_id=lot.id,
+                storage_location_id=created_storage.id,
+                warehouse_id=warehouse.id,
+            )
+        )
+    await test_session.commit()
+    if automatic:
+        for name, value in {
+            "ozon_auto_sync": True,
+            "ozon_auto_fbs": True,
+            "ozon_remote_warehouse_id": 111,
+            "ozon_fbs_customer_id": created_customers[0].id,
+            "ozon_fbs_warehouse_id": warehouse.id,
+        }.items():
+            monkeypatch.setattr(settings, name, value)
+    status = "awaiting_packaging"
+    products = [
+        {"offer_id": "P", "sku": 99, "quantity": 1, "price": "120.00", "currency_code": "RUB"}
+    ]
+
+    transferred_marks = []
+    marks_accepted = False
+    mismatch = False
+
+    def handler(path, data):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        posting = {
+            "posting_number": "FBS-1",
+            "status": status,
+            "products": products,
+            "tpl_integration_type": "ozon",
+            "delivery_method": {"warehouse_id": 111},
+        }
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(200, json={"postings": [posting], "has_next": False})
+        if path == "/v3/posting/fbs/get":
+            if with_mark:
+                posting["requirements"] = {"products_requiring_mandatory_mark": ["99"]}
+                if transferred_marks and status == "delivering":
+                    posting["product_exemplars"] = {"products": transferred_marks}
+                    if mismatch:
+                        posting["product_exemplars"] = {"products": []}
+            return httpx.Response(200, json={"result": posting})
+        if path == "/v6/fbs/posting/product/exemplar/create-or-get":
+            return httpx.Response(
+                200,
+                json={
+                    "posting_number": "FBS-1",
+                    "products": [
+                        {
+                            "product_id": 99,
+                            "is_mandatory_mark_needed": True,
+                            "exemplars": [{"exemplar_id": 20}],
+                        },
+                    ],
+                },
+            )
+        if path == "/v6/fbs/posting/product/exemplar/set":
+            transferred_marks.extend(data["products"])
+            assert data["products"] == [
+                {
+                    "product_id": 99,
+                    "exemplars": [
+                        {
+                            "exemplar_id": 20,
+                            "marks": [{"mark": full, "mark_type": "mandatory_mark"}],
+                        },
+                    ],
+                }
+            ]
+            return httpx.Response(200, json={})
+        if path == "/v5/fbs/posting/product/exemplar/status":
+            return httpx.Response(
+                200,
+                json={
+                    "posting_number": "FBS-1",
+                    "products": transferred_marks,
+                    "status": "ship_available" if marks_accepted else "validation_in_process",
+                },
+            )
+        if path == "/v2/posting/fbs/package-label":
+            assert data == {"posting_number": ["FBS-1"]}
+            return httpx.Response(200, content=b"%PDF-label")
+        if path == "/v1/returns/list":
+            return httpx.Response(
+                200,
+                json={
+                    "returns": [
+                        {
+                            "id": 20,
+                            "posting_number": "FBS-1",
+                            "schema": "Fbs",
+                            "product": {"sku": 99, "quantity": 1},
+                        }
+                    ],
+                    "has_next": False,
+                },
+            )
+        assert path == "/v4/posting/fbs/ship"
+        assert data["packages"] == [{"products": [{"product_id": 99, "quantity": 1}]}]
+        return httpx.Response(200, json={"result": ["FBS-1"]})
+
+    ozon_mock(handler)
+    for dataset in ("fbs", "products"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (
+        await async_client.put(
+            "/ozon/offers/P",
+            json={
+                "autopart_id": created_autopart.id,
+                "vat_rate": "22.00",
+            },
+        )
+    ).status_code == 200
+    root = "/ozon/fbs/FBS-1"
+    if automatic:
+        await run_ozon_fbs_task(app)
+        rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+        assert rows[0]["workflow"]["order_id"]
+    params = {"customer_id": created_customers[0].id, "warehouse_id": warehouse.id}
+    loaded = await async_client.post(f"{root}/import", json=params)
+    assert loaded.status_code == 200, loaded.text
+    order_id = loaded.json()["order_id"]
+    assert (await async_client.post(f"{root}/import", json=params)).json()["order_id"] == order_id
+    stock_item_id = await test_session.scalar(
+        select(StockOrderItem.id)
+        .join(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
+        .where(CustomerOrderItem.order_id == order_id)
+    )
+    assembly = "/customer-orders/assembly"
+    printed = await async_client.post(
+        f"{assembly}/own-labels/print",
+        json={"stock_item_ids": [stock_item_id]},
+    )
+    assert printed.status_code == 200, printed.text
+    if automatic:
+        await run_ozon_fbs_task(app)
+        rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+        assert rows[0]["workflow"]["shipment_id"]
+    draft = await async_client.post(f"{root}/draft")
+    assert draft.status_code == 200, draft.text
+    shipment_id = draft.json()["shipment_id"]
+    boxes = f"{assembly}/realizations/{shipment_id}/boxes"
+    box = await async_client.post(boxes)
+    assert box.status_code == 201, box.text
+    box_url = f"{boxes}/{box.json()['id']}"
+    scanned = await async_client.post(f"{box_url}/scan", json={"code": created_autopart.barcode})
+    assert scanned.status_code == 200, scanned.text
+    if with_mark:
+        marked = await async_client.post(f"{box_url}/scan", json={"code": full})
+        assert marked.status_code == 200, marked.text
+    assert (await async_client.post(f"{box_url}/seal")).status_code == 200
+    if cancelled:
+        assert (await async_client.post(f"{root}/cancel-local")).status_code == 409
+        status = "cancelled"
+        assert (await async_client.post(f"{root}/cancel-local")).json()["state"] == "cancelled"
+        assert await test_session.scalar(select(StockReserve.status)) == ReserveStatus.RELEASED
+        assert await test_session.scalar(select(StockByLocation.quantity)) == 2
+        return
+    generic_post = await async_client.post(f"/inventory/shipments/{shipment_id}/post/")
+    assert generic_post.status_code == 400
+    assert (await async_client.post(f"{root}/assemble")).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_fbs_assembly", True)
+    if automatic:
+        await run_ozon_fbs_task(app)
+        rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+        assert rows[0]["workflow"]["state"] == "marks_pending"
+        marks_accepted = True
+        await run_ozon_fbs_task(app)
+        rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+        assert rows[0]["workflow"]["state"] == "pending"
+    else:
+        if with_mark:
+            upload = await async_client.post(f"{root}/assemble")
+            assert upload.status_code == 200, upload.text
+            assert upload.json()["state"] == "marks_pending"
+            assert (await async_client.post(f"{root}/assemble")).status_code == 409
+            marks_accepted = True
+        assembled = await async_client.post(f"{root}/assemble")
+        assert assembled.status_code == 200, assembled.text
+        assert assembled.json()["state"] == "pending"
+    assert (await async_client.post(f"{root}/assemble")).status_code == 409
+    assert (await async_client.post(f"{root}/confirm")).status_code == 409
+    status = "delivering"
+    assert (await async_client.get(f"{root}/label")).content == b"%PDF-label"
+    if with_mark:
+        mismatch = True
+        assert (await async_client.post(f"{root}/confirm")).status_code == 409
+        mismatch = False
+    if automatic:
+        await run_ozon_fbs_task(app)
+        rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+        assert rows[0]["workflow"]["state"] == "handoff"
+    done = await async_client.post(f"{root}/confirm")
+    assert done.status_code == 200, done.text
+    assert done.json()["state"] == "handoff"
+    assert (await async_client.post(f"{root}/confirm")).json()["state"] == "handoff"
+    assert await test_session.scalar(select(StockByLocation.quantity)) == 1
+    assert (await async_client.post("/ozon/sync/returns", json={})).status_code == 200
+    if automatic:
+        await run_ozon_fbs_task(app)
+        rows = (await async_client.get("/ozon/records/returns")).json()["items"]
+        assert rows[0]["workflow"]["return_id"]
+    returned = await async_client.post("/ozon/returns/20/draft")
+    assert returned.status_code == 200, returned.text
+    assert (await async_client.post("/ozon/returns/20/draft")).json() == returned.json()
+    assert await test_session.scalar(select(StockByLocation.quantity)) == 1
+    return_url = f"/inventory/customer-returns/{returned.json()['return_id']}"
+    for action in ("approve", "ship"):
+        response = await async_client.post(f"{return_url}/{action}/")
+        assert response.status_code == 200, response.text
+    return_doc = (await async_client.get(f"{return_url}/")).json()
+    scans = {str(return_doc["items"][0]["id"]): [full]} if with_mark else {}
+    received = await async_client.post(f"{return_url}/confirm/", json=scans)
+    assert received.status_code == 200, received.text
+    assert await test_session.scalar(select(func.sum(StockByLocation.quantity))) == 2
+
+
+async def test_payout_link_checks_bank_payment_and_report_changes(
+    async_client,
+    ozon_mock,
+    test_session,
+):
+    test_session.add(User(id=1, email="ozon-payout@example.com", password_hash="test"))
+    day = date(2026, 1, 15)
+    statement = BankStatement(period_from=day, period_to=day)
+    txn = BankTransaction(
+        statement=statement,
+        value_date=day,
+        currency="RUB",
+        amount=Decimal("101.14"),
+        direction=BankTxnDirection.INCOMING,
+        counterparty_inn="1234567890",
+    )
+    test_session.add(txn)
+    await test_session.commit()
+    amount = "101.14"
+
+    def handler(path, data):
+        assert path == "/v1/finance/cash-flow-statement/list"
+        period = {"id": 13, "begin": "2026-01-01", "end": "2026-01-15"}
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "page_count": 1,
+                    "cash_flows": [{"period": period}],
+                    "details": {
+                        "period": period,
+                        "payments": [{"payment": amount, "currency_code": "RUB"}],
+                    },
+                }
+            },
+        )
+
+    ozon_mock(handler)
+    assert (await async_client.post("/ozon/sync/cash-flow", json={})).status_code == 200
+    root = "/ozon/payout/13/0"
+    assert (await async_client.get(f"{root}/candidates?payer_inn=1234567890")).json()[0][
+        "id"
+    ] == txn.id
+    assert (
+        await async_client.post(
+            f"{root}/match",
+            json={
+                "transaction_id": txn.id,
+                "payer_inn": "1234567891",
+            },
+        )
+    ).status_code == 409
+    params = {"transaction_id": txn.id, "payer_inn": "1234567890"}
+    for _ in range(2):
+        assert (await async_client.post(f"{root}/match", json=params)).status_code == 200
+    assert (await async_client.get(f"{root}/candidates?payer_inn=1234567890")).json() == []
+    amount = "102.01"
+    assert (await async_client.post("/ozon/sync/cash-flow", json={})).status_code == 200
+    assert (await async_client.post(f"{root}/match", json=params)).status_code == 409
+    rows = (await async_client.get("/ozon/records/cash-flow")).json()["items"]
+    assert rows[0]["workflow"]["0"]["changed"] is True
+
+
+async def test_auto_fbs_import_requires_matching_remote_warehouse(
+    async_client,
+    ozon_mock,
+    monkeypatch,
+    test_session,
+    created_customers,
+    created_autopart,
+):
+    warehouse = Warehouse(name="FBS auto")
+    test_session.add(warehouse)
+    await test_session.commit()
+    monkeypatch.setattr(settings, "ozon_auto_sync", True)
+    monkeypatch.setattr(settings, "ozon_auto_fbs", True)
+    monkeypatch.setattr(settings, "ozon_remote_warehouse_id", 111)
+    monkeypatch.setattr(settings, "ozon_fbs_customer_id", created_customers[0].id)
+    monkeypatch.setattr(settings, "ozon_fbs_warehouse_id", warehouse.id)
+    data = {
+        "posting_number": "AUTO-FBS",
+        "tpl_integration_type": "ozon",
+        "status": "awaiting_packaging",
+        "products": [
+            {"offer_id": "P", "sku": 99, "quantity": 1, "price": "120", "currency_code": "RUB"}
+        ],
+    }
+    warehouse_id = 222
+
+    def handler(path, payload):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(200, json={"postings": [data], "has_next": False})
+        assert path == "/v3/posting/fbs/get"
+        assert payload["posting_number"] == "AUTO-FBS"
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    **data,
+                    "delivery_method": {"warehouse_id": warehouse_id},
+                }
+            },
+        )
+
+    ozon_mock(handler)
+    for dataset in ("fbs", "products"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (
+        await async_client.put(
+            "/ozon/offers/P",
+            json={
+                "autopart_id": created_autopart.id,
+                "vat_rate": "22.00",
+            },
+        )
+    ).status_code == 200
+    await run_ozon_fbs_task(app)
+    item = (await async_client.get("/ozon/records/fbs")).json()["items"][0]
+    assert item["workflow"] is None
+    assert "другому складу" in item["workflow_error"]
+
+    warehouse_id = 111
+    await run_ozon_fbs_task(app)
+    item = (await async_client.get("/ozon/records/fbs")).json()["items"][0]
+    assert item["workflow"]["order_id"]
+    assert item["workflow_error"] is None
+    await run_ozon_fbs_task(app)
+    item = (await async_client.get("/ozon/records/fbs")).json()["items"][0]
+    assert item["workflow"]["shipment_id"] is None
+    assert item["workflow_error"]
+
+
+async def test_auto_stock_uses_local_physical_stock_and_skips_duplicate_quantity(
+    async_client,
+    ozon_mock,
+    monkeypatch,
+    test_session,
+    created_customers,
+    created_autopart,
+    created_storage,
+):
+    warehouse = Warehouse(name="FBS stock")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    stock = StockByLocation(
+        autopart_id=created_autopart.id,
+        storage_location_id=created_storage.id,
+        quantity=7,
+    )
+    test_session.add(stock)
+    await test_session.commit()
+    for name, value in {
+        "ozon_auto_sync": True,
+        "ozon_auto_fbs": True,
+        "ozon_auto_stock_offers": "P",
+        "ozon_allow_stock_writes": True,
+        "ozon_remote_warehouse_id": 111,
+        "ozon_fbs_customer_id": created_customers[0].id,
+        "ozon_fbs_warehouse_id": warehouse.id,
+        "ozon_stock_buffer": 2,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    sent = []
+
+    def handler(path, data):
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(200, json={"postings": [], "has_next": False})
+        if path == "/v2/warehouse/list":
+            return httpx.Response(
+                200,
+                json={
+                    "warehouses": [
+                        {"warehouse_id": 111, "name": "FBS"},
+                    ],
+                    "has_next": False,
+                },
+            )
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        assert path == "/v2/products/stocks"
+        sent.extend(data["stocks"])
+        return httpx.Response(200, json={"result": [{"updated": True}]})
+
+    ozon_mock(handler)
+    for dataset in ("products", "warehouses"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (
+        await async_client.put(
+            "/ozon/offers/P",
+            json={
+                "autopart_id": created_autopart.id,
+                "vat_rate": "22.00",
+            },
+        )
+    ).status_code == 200
+    await run_ozon_stock_task(app)
+    assert not sent
+    assert (await async_client.post("/ozon/sync/fbs", json={})).status_code == 200
+    await run_ozon_stock_task(app)
+    await run_ozon_stock_task(app)
+    stock.quantity = 1
+    await test_session.commit()
+    await run_ozon_stock_task(app)
+    assert sent == [
+        {"offer_id": "P", "warehouse_id": 111, "stock": 5},
+        {"offer_id": "P", "warehouse_id": 111, "stock": 0},
+    ]
+
+
+@pytest.mark.parametrize("confirmed_membership", [False, True])
+async def test_auto_carriage_approves_only_exact_membership(
+    async_client,
+    ozon_mock,
+    monkeypatch,
+    test_session,
+    created_customers,
+    confirmed_membership,
+):
+    now = datetime.now(MOSCOW)
+    warehouse = Warehouse(name="FBS carrier")
+    order = CustomerOrder(customer_id=created_customers[0].id, external_source="ozon")
+    record = OzonRecord(
+        account_id="123",
+        dataset="fbs",
+        external_id="READY",
+        status="awaiting_deliver",
+        synced_at=now,
+        payload={"warehouse_id": "111", "delivery_method_id": "55"},
+    )
+    test_session.add_all([warehouse, order, record])
+    await test_session.flush()
+    shipment = ShipmentDocument(warehouse_id=warehouse.id, customer_order_id=order.id)
+    test_session.add(shipment)
+    await test_session.flush()
+    test_session.add(
+        OzonFulfillment(
+            record_id=record.id,
+            order_id=order.id,
+            warehouse_id=warehouse.id,
+            assembly_state="pending",
+            shipment_id=shipment.id,
+        )
+    )
+    await test_session.commit()
+    for name, value in {
+        "ozon_carriage_method_id": 55,
+        "ozon_fbs_customer_id": created_customers[0].id,
+        "ozon_remote_warehouse_id": 111,
+        "ozon_fbs_warehouse_id": warehouse.id,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    calls = []
+    actual = ["READY", "OUTSIDE"]
+
+    def handler(path, data):
+        calls.append(path)
+        if path == "/v3/posting/fbs/get":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "posting_number": "READY",
+                        "status": "awaiting_deliver",
+                        "tpl_integration_type": "ozon",
+                        "delivery_method": {"id": 55, "warehouse_id": 111},
+                    }
+                },
+            )
+        if path == "/v1/carriage/create":
+            assert data == {"delivery_method_id": 55}
+            return httpx.Response(200, json={"carriage_id": 700})
+        if path == "/v1/carriage/get":
+            return httpx.Response(
+                200,
+                json={
+                    "carriage_id": 700,
+                    "delivery_method_id": 55,
+                    "status": "new",
+                    "available_actions": ["can_edit_posting_list"],
+                },
+            )
+        if path == "/v2/posting/fbs/act/get-postings":
+            return httpx.Response(
+                200, json={"result": [{"posting_number": number} for number in actual]}
+            )
+        if path == "/v1/carriage/set-postings":
+            assert data["posting_numbers"] == ["READY"]
+            if confirmed_membership:
+                actual.remove("OUTSIDE")
+            return httpx.Response(
+                200,
+                json={
+                    "result": [{"posting_number": "READY", "result": True}],
+                },
+            )
+        if path == "/v2/posting/fbs/act/get-pdf":
+            assert data == {"id": 700}
+            return httpx.Response(200, json={"file_content": "JVBERi1sYWJlbA=="})
+        assert path == "/v1/carriage/approve"
+        assert data == {"carriage_id": 700}
+        return httpx.Response(200, json={})
+
+    ozon_mock(handler)
+    if confirmed_membership:
+        await process_carriage(test_session, "123", now)
+        await process_carriage(test_session, "123", now)
+        assert calls.count("/v1/carriage/create") == calls.count("/v1/carriage/approve") == 1
+        rows = (await async_client.get("/ozon/records/carriages")).json()["items"]
+        assert rows[0]["status"] == "submitted"
+        document = await async_client.get(f"/ozon/carriages/{rows[0]['id']}/document")
+        assert document.content == b"%PDF-label"
+    else:
+        with pytest.raises(ValueError, match="точный состав"):
+            await process_carriage(test_session, "123", now)
+        await test_session.rollback()
+        assert "/v1/carriage/approve" not in calls
+        rows = (await async_client.get("/ozon/records/carriages")).json()["items"]
+        assert rows[0]["status"] == "created"
+
+
+@pytest.mark.parametrize("lost_ship_reply", [False, True])
+async def test_fbs_split_maps_boxes_and_waits_for_each_handoff(
+    lost_ship_reply,
+    async_client,
+    ozon_mock,
+    monkeypatch,
+    test_session,
+    created_customers,
+    created_autopart,
+    created_storage,
+):
+    test_session.add(User(id=1, email="ozon-split@example.com", password_hash="test"))
+    warehouse = Warehouse(name="FBS split")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(
+        StockByLocation(
+            autopart_id=created_autopart.id,
+            storage_location_id=created_storage.id,
+            quantity=4,
+        )
+    )
+    await test_session.commit()
+    monkeypatch.setattr(settings, "ozon_allow_fbs_assembly", True)
+    delivery = {"id": 55, "warehouse_id": 111}
+    product = {"offer_id": "P", "sku": 99, "quantity": 3, "price": "120", "currency_code": "RUB"}
+    split_sent = False
+    small_status = "awaiting_deliver"
+    large_status = "awaiting_deliver"
+    return_qty = 2
+
+    def handler(path, data):
+        detail = {
+            "posting_number": "ROOT",
+            "tpl_integration_type": "ozon",
+            "delivery_method": delivery,
+            "status": "awaiting_packaging",
+            "products": [product],
+        }
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(200, json={"postings": [detail], "has_next": False})
+        if path == "/v3/posting/fbs/get":
+            if split_sent:
+                number = data["posting_number"]
+                if number == "ROOT":
+                    detail.update(related_postings={"related_posting_numbers": ["LARGE", "SMALL"]})
+                detail.update(
+                    posting_number=number,
+                    parent_posting_number="ROOT",
+                    status=small_status if number == "SMALL" else large_status,
+                    products=[{**product, "quantity": 1 if number == "SMALL" else 2}],
+                )
+            return httpx.Response(200, json={"result": detail})
+        if path == "/v2/posting/fbs/package-label":
+            assert data == {"posting_number": ["SMALL"]}
+            return httpx.Response(200, content=b"%PDF-label")
+        if path == "/v1/returns/list":
+            return httpx.Response(
+                200,
+                json={
+                    "returns": [
+                        {
+                            "id": 817,
+                            "schema": "Fbs",
+                            "posting_number": "SMALL",
+                            "product": {"sku": 99, "quantity": return_qty},
+                        }
+                    ],
+                    "has_next": False,
+                },
+            )
+        if path == "/v1/carriage/create":
+            assert data == {"delivery_method_id": 55}
+            return httpx.Response(200, json={"carriage_id": 700})
+        if path == "/v1/carriage/get":
+            return httpx.Response(
+                200,
+                json={
+                    "carriage_id": 700,
+                    "delivery_method_id": 55,
+                    "status": "new",
+                },
+            )
+        if path == "/v2/posting/fbs/act/get-postings":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {"posting_number": "LARGE"},
+                        {"posting_number": "SMALL"},
+                    ]
+                },
+            )
+        if path == "/v1/carriage/approve":
+            assert data == {"carriage_id": 700}
+            return httpx.Response(200, json={})
+        assert path == "/v4/posting/fbs/ship"
+        assert data["packages"] == [
+            {"products": [{"product_id": 99, "quantity": 1}]},
+            {"products": [{"product_id": 99, "quantity": 2}]},
+        ]
+        if lost_ship_reply:
+            raise httpx.ReadTimeout("response lost after submission")
+        return httpx.Response(200, json={"result": ["LARGE", "SMALL"]})
+
+    ozon_mock(handler)
+    for dataset in ("fbs", "products"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (
+        await async_client.put(
+            "/ozon/offers/P",
+            json={
+                "autopart_id": created_autopart.id,
+                "vat_rate": "22.00",
+            },
+        )
+    ).status_code == 200
+    root = "/ozon/fbs/ROOT"
+    imported = await async_client.post(
+        f"{root}/import",
+        json={
+            "customer_id": created_customers[0].id,
+            "warehouse_id": warehouse.id,
+        },
+    )
+    assert imported.status_code == 200, imported.text
+    item_id = await test_session.scalar(select(StockOrderItem.id))
+    assembly = "/customer-orders/assembly"
+    assert (
+        await async_client.post(
+            f"{assembly}/own-labels/print",
+            json={
+                "stock_item_ids": [item_id],
+            },
+        )
+    ).status_code == 200
+    draft = await async_client.post(f"{root}/draft")
+    assert draft.status_code == 200, draft.text
+    boxes = f"{assembly}/realizations/{draft.json()['shipment_id']}/boxes"
+    box_ids = []
+    for qty in (1, 2):
+        box = (await async_client.post(boxes)).json()
+        box_ids.append(box["id"])
+        for _ in range(qty):
+            assert (
+                await async_client.post(
+                    f"{boxes}/{box['id']}/scan",
+                    json={
+                        "code": created_autopart.barcode,
+                    },
+                )
+            ).status_code == 200
+        assert (await async_client.post(f"{boxes}/{box['id']}/seal")).status_code == 200
+    assembled = await async_client.post(f"{root}/assemble")
+    assert assembled.status_code == (502 if lost_ship_reply else 200), assembled.text
+    split_sent = True
+    deleted = await async_client.delete(f"/inventory/shipments/{draft.json()['shipment_id']}/")
+    assert deleted.status_code == 409
+    assert (await async_client.get(f"{root}/label")).status_code == 409
+    refreshed = await async_client.post(f"{root}/refresh")
+    assert refreshed.status_code == 200, refreshed.text
+    rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+    assert rows[0]["workflow"]["boxes"] == [
+        {"id": box_ids[0], "number": 1, "posting_number": "SMALL"},
+        {"id": box_ids[1], "number": 2, "posting_number": "LARGE"},
+    ]
+    label = await async_client.get(f"{root}/label", params={"box_id": box_ids[0]})
+    assert label.content == b"%PDF-label"
+    for name, value in {
+        "ozon_carriage_method_id": 55,
+        "ozon_remote_warehouse_id": 111,
+        "ozon_fbs_customer_id": created_customers[0].id,
+        "ozon_fbs_warehouse_id": warehouse.id,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    async with app.state.session_factory() as session:
+        await process_carriage(session, "123", datetime.now(MOSCOW))
+    carriages = (await async_client.get("/ozon/records/carriages")).json()["items"]
+    assert carriages[0]["data"]["postings"] == ["LARGE", "SMALL"]
+    assert carriages[0]["status"] == "submitted"
+    small_status = "delivering"
+    assert (await async_client.post(f"{root}/confirm")).status_code == 409
+    assert await test_session.scalar(select(StockByLocation.quantity)) == 4
+    large_status = "delivering"
+    confirmed = await async_client.post(f"{root}/confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    assert await test_session.scalar(select(StockByLocation.quantity)) == 1
+    assert (await async_client.post("/ozon/sync/returns", json={})).status_code == 200
+    assert (await async_client.post("/ozon/returns/817/draft")).status_code == 409
+    return_qty = 1
+    assert (await async_client.post("/ozon/sync/returns", json={})).status_code == 200
+    assert (await async_client.post("/ozon/returns/817/draft")).status_code == 200

@@ -32,6 +32,7 @@ from dz_fastapi.api.notifications import router as notifications_router
 from dz_fastapi.api.one_c import router as one_c_router
 from dz_fastapi.api.order import router as order_router
 from dz_fastapi.api.order_status_mapping import router as order_status_mapping_router
+from dz_fastapi.api.ozon import router as ozon_router
 from dz_fastapi.api.partner import router as partner_router
 from dz_fastapi.api.partssoft import router as partssoft_router
 from dz_fastapi.api.price_control import router as price_control_router
@@ -236,3 +237,4 @@ app.include_router(webchat_router)
 app.include_router(inventory_router)
 app.include_router(shipment_corrections_router)
 app.include_router(finance_router, dependencies=AUTH_REQUIRED)
+app.include_router(ozon_router)

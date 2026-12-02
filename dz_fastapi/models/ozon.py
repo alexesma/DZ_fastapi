@@ -1,0 +1,90 @@
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
+
+from dz_fastapi.core.db import Base
+
+
+class OzonRecord(Base):
+    __tablename__ = "ozon_records"
+    __table_args__ = (
+        UniqueConstraint("account_id", "dataset", "external_id", name="uq_ozon_record"),
+    )
+
+    account_id = Column(String(64), nullable=False)
+    dataset = Column(String(20), nullable=False)
+    external_id = Column(String(255), nullable=False)
+    status = Column(String(128), nullable=False)
+    payload = Column(JSON, nullable=False)
+    synced_at = Column(DateTime(timezone=True), nullable=False)
+    workflow_checked_at = Column(DateTime(timezone=True), nullable=True)
+    workflow_error = Column(String(500), nullable=True)
+
+
+class OzonOfferLink(Base):
+    __tablename__ = "ozon_offer_links"
+    __table_args__ = (UniqueConstraint("account_id", "offer_id", name="uq_ozon_offer_link"),)
+
+    account_id = Column(String(64), nullable=False)
+    offer_id = Column(String(255), nullable=False)
+    autopart_id = Column(Integer, ForeignKey("autopart.id", ondelete="CASCADE"), nullable=False)
+    vat_rate = Column(Numeric(5, 2), nullable=False)
+    published_stock = Column(Integer, nullable=True)
+    published_warehouse_id = Column(BigInteger, nullable=True)
+    stock_checked_at = Column(DateTime(timezone=True), nullable=True)
+    stock_error = Column(String(500), nullable=True)
+
+
+class OzonFulfillment(Base):
+    __tablename__ = "ozon_fulfillments"
+
+    record_id = Column(Integer, ForeignKey("ozon_records.id"), nullable=False, unique=True)
+    order_id = Column(Integer, ForeignKey("customerorder.id"), nullable=False, unique=True)
+    warehouse_id = Column(Integer, ForeignKey("warehouse.id"), nullable=False)
+    shipment_id = Column(
+        Integer, ForeignKey("shipmentdocument.id", ondelete="SET NULL"), unique=True
+    )
+    assembly_state = Column(String(24), nullable=False, default="new")
+    package_snapshot = Column(JSON, nullable=True)
+    split_numbers = Column(JSON, nullable=True)
+
+
+class OzonReturnLink(Base):
+    __tablename__ = "ozon_return_links"
+
+    record_id = Column(Integer, ForeignKey("ozon_records.id"), nullable=False, unique=True)
+    return_id = Column(Integer, ForeignKey("returnfromcustomer.id"), nullable=False, unique=True)
+    package_posting_id = Column(Integer, ForeignKey("ozon_package_postings.id"), index=True)
+
+
+class OzonPayoutLink(Base):
+    __tablename__ = "ozon_payout_links"
+    __table_args__ = (
+        UniqueConstraint("record_id", "payment_index", name="uq_ozon_payout_payment"),
+    )
+
+    record_id = Column(Integer, ForeignKey("ozon_records.id"), nullable=False)
+    payment_index = Column(Integer, nullable=False)
+    transaction_id = Column(Integer, ForeignKey("banktransaction.id"), nullable=False, unique=True)
+    user_id = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"), nullable=True)
+    payment_snapshot = Column(JSON, nullable=False)
+
+
+class OzonPackagePosting(Base):
+    __tablename__ = "ozon_package_postings"
+    __table_args__ = (
+        UniqueConstraint("account_id", "posting_number", name="uq_ozon_package_posting"),
+    )
+
+    account_id = Column(String(64), nullable=False)
+    fulfillment_id = Column(Integer, ForeignKey("ozon_fulfillments.id"), nullable=False, index=True)
+    package_id = Column(Integer, ForeignKey("shipmentpackage.id"), nullable=False, unique=True)
+    posting_number = Column(String(255), nullable=False)

@@ -1,0 +1,462 @@
+import base64
+import binascii
+from datetime import date, datetime, time, timedelta, timezone
+from enum import StrEnum
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+
+OZON_URL = "https://api-seller.ozon.ru"
+MOSCOW = ZoneInfo("Europe/Moscow")
+PAGE_SIZE = 200
+MAX_PAGES = 100
+
+
+class Dataset(StrEnum):
+    FBS = "fbs"
+    FBO = "fbo"
+    RETURNS = "returns"
+    PRODUCTS = "products"
+    WAREHOUSES = "warehouses"
+    FINANCE = "finance"
+    CASH_FLOW = "cash-flow"
+    CARRIAGES = "carriages"
+    STOCK = "stock"
+
+
+class OzonError(Exception):
+    pass
+
+
+def objects(data: Any, key: str | None = None) -> list[dict]:
+    if key is not None and isinstance(data, dict):
+        data = data.get(key)
+    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+        raise OzonError("Ozon вернул ответ неожиданного формата.")
+    return data
+
+
+def fields(item: dict, *keys: str) -> dict:
+    return {key: item[key] for key in keys if key in item}
+
+
+def utc_boundary(day: date, end: bool = False) -> str:
+    boundary = datetime.combine(day, time.max if end else time.min, MOSCOW)
+    if end:
+        boundary = min(boundary, datetime.now(MOSCOW))
+    return boundary.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class OzonSeller:
+    def __init__(self, http: httpx.AsyncClient):
+        self.http = http
+
+    async def request(self, path: str, payload: dict) -> httpx.Response:
+        try:
+            response = await self.http.post(path, json=payload)
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status in {401, 403}:
+                raise OzonError("Ozon отклонил доступ. Проверьте ключ и его права.") from None
+            if status == 429:
+                raise OzonError("Ozon ограничил частоту запросов. Повторите позже.") from None
+            raise OzonError(f"Ozon вернул HTTP {status}.") from None
+        except (httpx.RequestError, ValueError):
+            raise OzonError("Ответ Ozon не получен или повреждён.") from None
+
+    async def post(self, path: str, payload: dict) -> dict:
+        response = await self.request(path, payload)
+        try:
+            data = response.json(parse_float=str)
+        except ValueError:
+            raise OzonError("Ozon вернул ответ неожиданного формата.") from None
+        if not isinstance(data, dict):
+            raise OzonError("Ozon вернул ответ неожиданного формата.")
+        return data
+
+    async def check_access(self) -> dict:
+        return fields(await self.post("/v1/roles", {}), "expires_at")
+
+    async def postings(self, dataset: Dataset, since: str, to: str) -> list[dict]:
+        body = {"dir": "DESC", "filter": {"since": since, "to": to}, "limit": PAGE_SIZE}
+        if dataset == Dataset.FBS:
+            return await self.paginate("/v4/posting/fbs/list", body, "postings", "cursor")
+
+        rows = []
+        for page in range(MAX_PAGES):
+            response = await self.post("/v3/posting/fbo/list", {**body, "offset": page * PAGE_SIZE})
+            batch = objects(response, "result")
+            rows.extend(batch)
+            if len(batch) < PAGE_SIZE:
+                return rows
+        raise OzonError("Слишком много отправлений. Выберите более короткий период.")
+
+    async def paginate(
+        self,
+        path: str,
+        body: dict,
+        key: str,
+        cursor_key: str,
+    ) -> list[dict]:
+        rows = []
+        seen = set()
+        for _ in range(MAX_PAGES):
+            response = await self.post(path, body)
+            batch = objects(response, key)
+            rows.extend(batch)
+            cursor = response.get(cursor_key)
+            has_next = response.get("has_next")
+            if has_next is False or (has_next is None and (not batch or not cursor)):
+                return rows
+            if key == "returns" and not cursor and batch:
+                cursor = batch[-1].get("id")
+            if not isinstance(cursor, (str, int)) or not cursor or cursor in seen or not batch:
+                raise OzonError("Ozon вернул некорректный курсор. Загрузка прервана.")
+            seen.add(cursor)
+            body = {**body, cursor_key: cursor}
+        raise OzonError("Слишком много страниц Ozon. Загрузка прервана.")
+
+    async def load(self, dataset: Dataset, start: date, end: date) -> list[dict]:
+        if dataset in {Dataset.FBS, Dataset.FBO}:
+            return await self.postings(dataset, utc_boundary(start), utc_boundary(end, end=True))
+        if dataset == Dataset.RETURNS:
+            return await self.paginate(
+                "/v1/returns/list",
+                {
+                    "limit": PAGE_SIZE,
+                    "filter": {
+                        "visual_status_change_moment": {
+                            "time_from": utc_boundary(start),
+                            "time_to": utc_boundary(end, end=True),
+                        }
+                    },
+                },
+                "returns",
+                "last_id",
+            )
+        if dataset == Dataset.PRODUCTS:
+            return await self.paginate(
+                "/v4/product/info/stocks",
+                {"limit": PAGE_SIZE, "filter": {"visibility": "ALL"}, "cursor": ""},
+                "items",
+                "cursor",
+            )
+        if dataset == Dataset.WAREHOUSES:
+            return await self.paginate(
+                "/v2/warehouse/list",
+                {"limit": 100, "cursor": ""},
+                "warehouses",
+                "cursor",
+            )
+        if dataset == Dataset.FINANCE:
+            response = await self.post("/v1/finance/accrual/types", {})
+            names = {
+                str(item["id"]): item.get("description") or item.get("name")
+                for item in objects(response, "accrual_types")
+                if item.get("id") is not None
+            }
+            rows = []
+            for offset in range((end - start).days + 1):
+                day = str(start + timedelta(days=offset))
+                accruals = await self.paginate(
+                    "/v1/finance/accrual/by-day",
+                    {"date": day, "last_id": ""},
+                    "accruals",
+                    "last_id",
+                )
+                rows.append({"date": day, "accruals": finance_entries(accruals, names)})
+            return rows
+        if dataset == Dataset.CASH_FLOW:
+            return await self.cash_flow(start, end)
+        raise ValueError(f"Unexpected dataset: {dataset}")
+
+    async def cash_flow(self, start: date, end: date) -> list[dict]:
+        rows = []
+        dates = {"from": utc_boundary(start), "to": utc_boundary(end, end=True)}
+        for page in range(1, MAX_PAGES + 1):
+            response = await self.post(
+                "/v1/finance/cash-flow-statement/list",
+                {
+                    "date": dates,
+                    "page": page,
+                    "page_size": 1,
+                    "with_details": True,
+                },
+            )
+            result = response.get("result")
+            batch = objects(result, "cash_flows")
+            page_count = result.get("page_count")
+            if not isinstance(page_count, int) or page_count < 0:
+                raise OzonError("Ozon вернул некорректное число страниц финансового отчёта.")
+            details = result.get("details") or {}
+            for row in batch:
+                period = row.get("period") or {}
+                record = fields(
+                    row,
+                    "currency_code",
+                    "orders_amount",
+                    "returns_amount",
+                    "commission_amount",
+                    "item_delivery_and_return_amount",
+                    "services_amount",
+                )
+                record.update(
+                    id=period.get("id"), date_from=period.get("begin"), date_to=period.get("end")
+                )
+                if period.get("id") == (details.get("period") or {}).get("id"):
+                    record.update(fields(details, "begin_balance_amount", "end_balance_amount"))
+                    record["payments"] = [
+                        fields(payment, "payment", "currency_code")
+                        for payment in objects(details.get("payments") or [])
+                    ]
+                rows.append(record)
+            if page >= page_count:
+                return rows
+            if not batch:
+                raise OzonError("Ozon вернул пустую страницу финансового отчёта.")
+        raise OzonError("Слишком много финансовых отчётов. Сократите период загрузки.")
+
+    async def posting_detail(self, number: str) -> dict:
+        response = await self.post(
+            "/v3/posting/fbs/get",
+            {
+                "posting_number": number,
+                "with": {"product_exemplars": True, "related_postings": True},
+            },
+        )
+        posting = response.get("result")
+        if not isinstance(posting, dict) or posting.get("posting_number") != number:
+            raise OzonError("Ozon не подтвердил номер запрошенного отправления.")
+        return posting
+
+    async def exemplars(self, number: str, *, check: bool = False) -> dict:
+        path = (
+            "/v5/fbs/posting/product/exemplar/status"
+            if check
+            else "/v6/fbs/posting/product/exemplar/create-or-get"
+        )
+        response = await self.post(path, {"posting_number": number})
+        if response.get("posting_number") != number:
+            raise OzonError("Ozon не подтвердил номер отправления для маркировки.")
+        return response
+
+    async def set_marks(self, number: str, products: list[dict]) -> None:
+        result = await self.post(
+            "/v6/fbs/posting/product/exemplar/set",
+            {
+                "posting_number": number,
+                "products": products,
+            },
+        )
+        if result.get("code") not in (0, None):
+            raise OzonError("Ozon сообщил об ошибке при передаче маркировки.")
+
+    async def assemble(self, number: str, packages: list[dict]) -> list[str]:
+        response = await self.post(
+            "/v4/posting/fbs/ship",
+            {
+                "posting_number": number,
+                "packages": packages,
+            },
+        )
+
+        result = response.get("result")
+        if (
+            not isinstance(result, list)
+            or not all(isinstance(item, str) and 0 < len(item) <= 255 for item in result)
+            or len(set(result)) != len(result)
+        ):
+            raise OzonError("Ozon ещё не подтвердил номера отправлений.")
+        return result
+
+    async def label(self, number: str) -> bytes:
+        response = await self.request("/v2/posting/fbs/package-label", {"posting_number": [number]})
+        if not response.content.startswith(b"%PDF-"):
+            raise OzonError("Ozon ещё не подготовил PDF-этикетку. Повторите позже.")
+        return response.content
+
+    async def create_carriage(self, method_id: int) -> int:
+        response = await self.post("/v1/carriage/create", {"delivery_method_id": method_id})
+        carriage_id = response.get("carriage_id")
+        if type(carriage_id) is not int or carriage_id < 1:
+            raise OzonError("Ozon не вернул идентификатор созданной перевозки.")
+        return carriage_id
+
+    async def check_carriage(self, carriage_id: int, method_id: int) -> dict:
+        info = await self.post("/v1/carriage/get", {"carriage_id": carriage_id})
+        if str(info.get("carriage_id")) != str(carriage_id) or str(
+            info.get("delivery_method_id")
+        ) != str(method_id):
+            raise OzonError("Ozon вернул перевозку с другим идентификатором или методом доставки.")
+        return info
+
+    async def carriage_postings(self, carriage_id: int) -> list[str]:
+        rows = objects(
+            await self.post(
+                "/v2/posting/fbs/act/get-postings",
+                {
+                    "id": carriage_id,
+                },
+            ),
+            "result",
+        )
+        if any(
+            not isinstance(row.get("posting_number"), str) or not row["posting_number"]
+            for row in rows
+        ):
+            raise OzonError("Ozon вернул неполные данные о составе перевозки.")
+        return [row["posting_number"] for row in rows]
+
+    async def set_carriage_postings(self, carriage_id: int, postings: list[str]) -> None:
+        rows = objects(
+            await self.post(
+                "/v1/carriage/set-postings",
+                {
+                    "carriage_id": carriage_id,
+                    "posting_numbers": postings,
+                },
+            ),
+            "result",
+        )
+        if sorted(row.get("posting_number", "") for row in rows) != sorted(postings) or any(
+            row.get("result") is not True or row.get("error") for row in rows
+        ):
+            raise OzonError("Ozon не подтвердил точный состав перевозки.")
+
+    async def approve_carriage(self, carriage_id: int) -> None:
+        response = await self.post("/v1/carriage/approve", {"carriage_id": carriage_id})
+        if response.get("code") not in (0, None) or response.get("error"):
+            raise OzonError("Ozon отклонил подтверждение перевозки.")
+
+    async def carriage_document(self, carriage_id: int) -> bytes:
+        response = await self.request("/v2/posting/fbs/act/get-pdf", {"id": carriage_id})
+        data = response.content
+        if data.startswith(b"%PDF-"):
+            return data
+        try:
+            content = response.json().get("file_content", "")
+            if content.startswith("%PDF-"):
+                data = content.encode("latin-1")
+            else:
+                data = base64.b64decode(content, validate=True)
+        except (ValueError, AttributeError, TypeError, binascii.Error):
+            data = b""
+        if not data.startswith(b"%PDF-"):
+            raise OzonError("Документы перевозки ещё не доступны в Ozon.")
+        return data
+
+    async def set_stock(self, offer_id: str, warehouse_id: int, stock: int) -> None:
+        result = await self.post(
+            "/v2/products/stocks",
+            {
+                "stocks": [
+                    {
+                        "offer_id": offer_id,
+                        "warehouse_id": warehouse_id,
+                        "stock": stock,
+                    }
+                ]
+            },
+        )
+        rows = objects(result, "result")
+        if len(rows) != 1 or rows[0].get("updated") is not True or rows[0].get("errors"):
+            raise OzonError("Ozon не подтвердил обновление остатка.")
+
+
+def finance_entries(accruals: list[dict], names: dict) -> list[dict]:
+    entries = []
+
+    def add(amount, label, posting_number=None, sku=None):
+        if amount is not None:
+            entries.append(
+                dict(
+                    amount=amount,
+                    label=label,
+                    posting_number=posting_number,
+                    sku=sku,
+                )
+            )
+
+    def add_fee(fee, posting_number=None, sku=None):
+        type_id = fee.get("type_id")
+        label = names.get(str(type_id)) or f"Начисление Ozon ({type_id or 'без кода'})"
+        add(fee.get("accrued"), label, posting_number, sku)
+
+    for accrual in accruals:
+        posting = accrual.get("posting") or {}
+        posting_number = posting.get("posting_number") or posting.get("number")
+        for product in posting.get("products") or []:
+            sku = product.get("sku")
+            commission = product.get("commission") or {}
+            add(commission.get("seller_price"), "Стоимость товара", posting_number, sku)
+            add(commission.get("sale_commission"), "Комиссия за продажу", posting_number, sku)
+            for service in (product.get("delivery") or {}).get("services") or []:
+                add_fee(service, posting_number, sku)
+        for group in (accrual.get("item_fees") or {}).get("fees") or []:
+            for fee in group.get("fees") or []:
+                add_fee(fee, sku=group.get("sku"))
+        if accrual.get("non_item_fee"):
+            add_fee(accrual["non_item_fee"])
+    return entries
+
+
+def compact_record(dataset: Dataset, item: dict) -> tuple[str, str, dict]:
+    if dataset in {Dataset.FBS, Dataset.FBO}:
+        key = item.get("posting_number")
+        payload = fields(
+            item,
+            "order_number",
+            "status",
+            "substatus",
+            "created_at",
+            "in_process_at",
+            "shipment_date",
+            "delivering_date",
+        )
+        if item.get("parent_posting_number"):
+            payload["parent_posting_number"] = item["parent_posting_number"]
+        delivery = item.get("delivery_method") or {}
+        if delivery.get("warehouse_id") is not None:
+            payload["warehouse_id"] = str(delivery["warehouse_id"])
+        if delivery.get("id") is not None:
+            payload["delivery_method_id"] = str(delivery["id"])
+        payload["products"] = [
+            fields(product, "sku", "offer_id", "name", "quantity", "price", "currency_code")
+            for product in objects(item.get("products", []))
+        ]
+    elif dataset == Dataset.RETURNS:
+        key = item.get("id")
+        visual = item.get("visual") or {}
+        status = visual.get("status") or {}
+        payload = fields(item, "posting_number", "order_number", "schema", "return_reason_name")
+        payload["status"] = status.get("display_name") or status.get("sys_name")
+        payload["status_changed_at"] = visual.get("change_moment")
+        payload["product"] = fields(
+            item.get("product") or {},
+            "sku",
+            "offer_id",
+            "name",
+            "quantity",
+        )
+    elif dataset == Dataset.PRODUCTS:
+        key = item.get("offer_id")
+        payload = fields(item, "product_id", "offer_id", "name")
+        payload["stocks"] = [
+            fields(stock, "type", "source", "present", "reserved", "sku")
+            for stock in objects(item.get("stocks", []))
+        ]
+    elif dataset == Dataset.WAREHOUSES:
+        key = item.get("warehouse_id")
+        payload = fields(item, "name", "status", "is_rfbs", "is_archived")
+    elif dataset == Dataset.CASH_FLOW:
+        key = item.get("id")
+        payload = item
+    else:
+        key = item["date"]
+        payload = item
+    if isinstance(key, bool) or not isinstance(key, (int, str)) or not key or len(str(key)) > 255:
+        raise OzonError("Ozon вернул запись без корректного идентификатора.")
+    return str(key), str(payload.get("status") or "")[:128], payload

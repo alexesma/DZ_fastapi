@@ -352,6 +352,14 @@ async def _draft(session: AsyncSession, document_id: int):
         raise HTTPException(status_code=404, detail="Черновик комплектации не найден")
     if doc.status != ShipmentDocumentStatus.DRAFT:
         raise HTTPException(status_code=409, detail="Редактировать можно только черновик")
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    pending = await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc.id,
+        OzonFulfillment.assembly_state.in_(("pending", "marks_pending")),
+    ))
+    if pending:
+        raise HTTPException(status_code=409, detail="Сборка уже передана в Ozon")
     return doc
 
 

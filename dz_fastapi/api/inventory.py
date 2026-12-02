@@ -4408,7 +4408,12 @@ async def delete_shipment_document(
     doc_id: int,
     session: AsyncSession = Depends(get_session),
 ):
-    doc = await session.get(ShipmentDocument, doc_id)
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    doc = await session.scalar(
+        select(ShipmentDocument).where(ShipmentDocument.id == doc_id)
+        .with_for_update(of=ShipmentDocument)
+    )
     if doc is None:
         raise HTTPException(status_code=404, detail="Накладная не найдена")
     if doc.status == ShipmentDocumentStatus.POSTED:
@@ -4416,6 +4421,11 @@ async def delete_shipment_document(
             status_code=400,
             detail="Проведённую накладную нельзя удалить — сначала отмените проводку",
         )
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc.id,
+        OzonFulfillment.assembly_state.in_(("marks_pending", "pending")),
+    )):
+        raise HTTPException(status_code=409, detail="Сборка накладной уже передана в Ozon")
     await session.delete(doc)
     await session.commit()
 
@@ -5109,6 +5119,10 @@ async def delete_customer_return(
     doc = await session.get(ReturnFromCustomer, doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Возврат не найден")
+    if doc.source_kind == "ozon_fbs":
+        raise HTTPException(
+            status_code=409, detail="Для возврата Ozon используйте действие «Отклонить»",
+        )
     if doc.status not in {
         ReturnDocumentStatus.CREATED,
         ReturnDocumentStatus.REJECTED,
@@ -5918,6 +5932,12 @@ async def shipment_marking_scan_delete(
     await session.execute(
         select(ShipmentDocument.id).where(ShipmentDocument.id == doc_id).with_for_update()
     )
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc_id, OzonFulfillment.assembly_state != "new",
+    )):
+        raise HTTPException(status_code=409, detail="Коды уже связаны с отправлением Ozon")
     scan = await session.get(ShipmentMarkingScan, scan_id)
     if scan is None or scan.shipment_document_id != doc_id:
         raise HTTPException(status_code=404, detail="Скан не найден")
@@ -5947,6 +5967,12 @@ async def shipment_marking_auto_assign(
             status_code=409,
             detail="Коды назначаются только проведённой отгрузке",
         )
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc_id,
+    )):
+        raise HTTPException(status_code=409, detail="Для Ozon используются фактические сканы")
     assigned = 0
     for item in doc.items:
         for allocation in item.allocations:

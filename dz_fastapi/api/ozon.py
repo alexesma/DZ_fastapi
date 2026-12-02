@@ -1,0 +1,685 @@
+from collections import defaultdict
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from dz_fastapi.api.deps import require_admin
+from dz_fastapi.core.config import settings
+from dz_fastapi.core.db import get_session
+from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.finance import BankTransaction, BankTxnDirection
+from dz_fastapi.models.inventory import ShipmentPackage, Warehouse
+from dz_fastapi.models.ozon import (
+    OzonFulfillment,
+    OzonOfferLink,
+    OzonPackagePosting,
+    OzonPayoutLink,
+    OzonRecord,
+    OzonReturnLink,
+)
+from dz_fastapi.models.partner import Customer
+from dz_fastapi.models.user import User
+from dz_fastapi.services.ozon_auto_stock import invalidate_stock_publication
+from dz_fastapi.services.ozon_automation import auto_fbs_ready
+from dz_fastapi.services.ozon_fulfillment import (
+    create_return,
+    decimal_amount,
+    get_fulfillment,
+    get_record,
+    get_shipment,
+    import_posting,
+    make_draft,
+)
+from dz_fastapi.services.ozon_operations import (
+    assemble_fbs,
+    close_cancelled_fbs,
+    confirm_fbs,
+    refresh_split_fbs,
+    workflow_data,
+)
+from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record
+from dz_fastapi.services.ozon_split import package_postings
+from dz_fastapi.services.ozon_sync import (
+    OzonBusy,
+    configured,
+    lock,
+    open_seller,
+    scope,
+    sync_dataset,
+)
+
+router = APIRouter(prefix="/ozon", tags=["Ozon Seller"], dependencies=[Depends(require_admin)])
+
+
+def account_id() -> str:
+    if not configured():
+        raise HTTPException(503, "Укажите Client ID и API-ключ Ozon на сервере.")
+    return settings.ozon_client_id.strip()
+
+
+@contextmanager
+def translate_ozon_errors():
+    try:
+        yield
+    except OzonBusy as exc:
+        raise HTTPException(409, str(exc)) from None
+    except TimeoutError:
+        raise HTTPException(
+            504,
+            "Ozon не ответил вовремя. Сократите период загрузки.",
+        ) from None
+    except OzonError as exc:
+        raise HTTPException(502, str(exc)) from None
+
+
+class SyncPeriod(BaseModel):
+    date_from: date | None = None
+    date_to: date | None = None
+
+    def bounds(self, dataset: Dataset) -> tuple[date, date]:
+        today = datetime.now(MOSCOW).date()
+        end = self.date_to or today
+        start = self.date_from or end - timedelta(days=0 if dataset == Dataset.FINANCE else 6)
+        maximum = 7 if dataset == Dataset.FINANCE else 31
+        if start > end or end > today or (end - start).days >= maximum:
+            raise HTTPException(422, f"Укажите период до {maximum} дней, не позднее сегодня.")
+        return start, end
+
+
+class StockChange(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    warehouse_id: int = Field(gt=0, le=2**63 - 1)
+    stock: int = Field(ge=0, le=2**31 - 1, strict=True)
+
+
+@router.get("/status")
+async def status():
+    return {
+        "configured": configured(),
+        "stock_writes": settings.ozon_allow_stock_writes,
+        "auto_sync": settings.ozon_auto_sync,
+        "auto_fbs_requested": settings.ozon_auto_fbs,
+        "auto_fbs_ready": auto_fbs_ready(),
+        "fbs_assembly": settings.ozon_allow_fbs_assembly,
+    }
+
+
+@router.post("/check")
+async def check():
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            return await client.check_access()
+
+
+@router.get("/records/{dataset}")
+async def records(
+    dataset: Dataset,
+    q: str = Query("", max_length=255),
+    status_filter: str = Query("", alias="status", max_length=128),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    filters = list(scope(account_id(), dataset))
+    if q:
+        filters.append(OzonRecord.external_id.icontains(q, autoescape=True))
+    if status_filter:
+        filters.append(OzonRecord.status == status_filter)
+    total = await session.scalar(select(func.count()).select_from(OzonRecord).where(*filters))
+    order_column = OzonRecord.synced_at if dataset == Dataset.STOCK else OzonRecord.external_id
+    rows = (
+        await session.scalars(
+            select(OzonRecord)
+            .where(*filters)
+            .order_by(order_column.desc(), OzonRecord.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+    ).all()
+    links = await record_links(session, account_id(), dataset, rows)
+    return {
+        "total": total,
+        "items": [
+            {
+                "id": row.external_id,
+                "status": row.status,
+                "synced_at": row.synced_at,
+                "data": (
+                    {"count": len(row.payload["accruals"])}
+                    if dataset == Dataset.FINANCE
+                    else row.payload
+                ),
+                "workflow": links.get(row.id),
+                "workflow_checked_at": row.workflow_checked_at,
+                "workflow_error": row.workflow_error,
+            }
+            for row in rows
+        ],
+    }
+
+
+async def record_links(session, account, dataset, rows):
+    ids = [row.id for row in rows]
+    if not ids:
+        return {}
+    if dataset == Dataset.FBS:
+        links = (
+            await session.scalars(
+                select(OzonFulfillment).where(
+                    OzonFulfillment.record_id.in_(ids),
+                )
+            )
+        ).all()
+        by_link = defaultdict(list)
+        boxes = (
+            await session.execute(
+                select(OzonPackagePosting, ShipmentPackage.number)
+                .join(ShipmentPackage, ShipmentPackage.id == OzonPackagePosting.package_id)
+                .where(OzonPackagePosting.fulfillment_id.in_([link.id for link in links]))
+                .order_by(ShipmentPackage.number)
+            )
+        ).all()
+        for box, number in boxes:
+            by_link[box.fulfillment_id].append(
+                {
+                    "id": box.package_id,
+                    "number": number,
+                    "posting_number": box.posting_number,
+                }
+            )
+        return {
+            link.record_id: {
+                **workflow_data(link),
+                "split": bool(link.split_numbers),
+                "boxes": by_link[link.id],
+            }
+            for link in links
+        }
+    if dataset == Dataset.RETURNS:
+        links = (
+            await session.scalars(
+                select(OzonReturnLink).where(
+                    OzonReturnLink.record_id.in_(ids),
+                )
+            )
+        ).all()
+        return {link.record_id: {"return_id": link.return_id} for link in links}
+    if dataset == Dataset.PRODUCTS:
+        links = (
+            await session.scalars(
+                select(OzonOfferLink).where(
+                    OzonOfferLink.account_id == account,
+                    OzonOfferLink.offer_id.in_([row.external_id for row in rows]),
+                )
+            )
+        ).all()
+        by_offer = {link.offer_id: link for link in links}
+        return {
+            row.id: {
+                "autopart_id": link.autopart_id,
+                "vat_rate": str(link.vat_rate),
+                "published_stock": link.published_stock,
+                "stock_error": link.stock_error,
+            }
+            for row in rows
+            if (link := by_offer.get(row.external_id)) is not None
+        }
+    if dataset == Dataset.CASH_FLOW:
+        links = (
+            await session.scalars(
+                select(OzonPayoutLink).where(
+                    OzonPayoutLink.record_id.in_(ids),
+                )
+            )
+        ).all()
+        results = {}
+        by_id = {row.id: row for row in rows}
+        for link in links:
+            payments = by_id[link.record_id].payload.get("payments") or []
+            changed = not (
+                link.payment_index < len(payments)
+                and payments[link.payment_index] == link.payment_snapshot
+            )
+            results.setdefault(link.record_id, {})[link.payment_index] = {
+                "transaction_id": link.transaction_id,
+                "changed": changed,
+            }
+        return results
+    return {}
+
+
+@router.get("/finance/{day}")
+async def finance(day: date, session: AsyncSession = Depends(get_session)):
+    record = await session.scalar(
+        select(OzonRecord).where(
+            *scope(account_id(), Dataset.FINANCE),
+            OzonRecord.external_id == str(day),
+        )
+    )
+    if record is None:
+        raise HTTPException(404, "Начисления за выбранный день ещё не загружены.")
+    return {"items": record.payload["accruals"]}
+
+
+@router.post("/sync/{dataset}")
+async def sync(
+    dataset: Dataset,
+    period: SyncPeriod,
+    session: AsyncSession = Depends(get_session),
+):
+    if dataset in {Dataset.STOCK, Dataset.CARRIAGES}:
+        raise HTTPException(422, "Этот журнал формируется при работе интеграции.")
+    account = account_id()
+    start, end = period.bounds(dataset)
+    with translate_ozon_errors():
+        return await sync_dataset(session, account, dataset, start, end)
+
+
+@router.post("/stock")
+async def update_stock(
+    change: StockChange,
+    user: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    if not settings.ozon_allow_stock_writes:
+        raise HTTPException(403, "Обновление остатков Ozon отключено на сервере.")
+    account = account_id()
+    lookups = (
+        (Dataset.PRODUCTS, change.offer_id),
+        (Dataset.WAREHOUSES, str(change.warehouse_id)),
+    )
+    for dataset, key in lookups:
+        record = await session.scalar(
+            select(OzonRecord).where(
+                *scope(account, dataset),
+                OzonRecord.external_id == key,
+            )
+        )
+        if record is None or record.payload.get("is_archived"):
+            raise HTTPException(422, "Проверьте товар и склад. Обновите данные из Ozon.")
+    operation = OzonRecord(
+        account_id=account,
+        dataset=Dataset.STOCK.value,
+        external_id=str(uuid4()),
+        status="pending",
+        payload={
+            **change.model_dump(),
+            "warehouse_id": str(change.warehouse_id),
+            "user_id": user.id,
+        },
+        synced_at=datetime.now(timezone.utc),
+    )
+    session.add(operation)
+    await session.commit()
+    try:
+        with translate_ozon_errors():
+            await lock(session, account, Dataset.STOCK)
+    except HTTPException:
+        operation.status = "blocked"
+        await session.commit()
+        raise
+    try:
+        with translate_ozon_errors():
+            await invalidate_stock_publication(session, account, change.offer_id)
+            async with open_seller(account) as client:
+                await client.set_stock(change.offer_id, change.warehouse_id, change.stock)
+    except HTTPException:
+        operation.status = "unconfirmed"
+        await session.commit()
+        raise
+    operation.status = "updated"
+    await session.commit()
+    return {"updated": True}
+
+
+class OfferMapping(BaseModel):
+    autopart_id: int = Field(gt=0)
+    vat_rate: Decimal = Field(ge=0, le=100, decimal_places=2)
+
+
+class PostingImport(BaseModel):
+    customer_id: int = Field(gt=0)
+    warehouse_id: int = Field(gt=0)
+
+
+class PayoutMatch(BaseModel):
+    transaction_id: int = Field(gt=0)
+    payer_inn: str = Field(pattern=r"^(?:[0-9]{10}|[0-9]{12})$")
+
+
+@contextmanager
+def workflow_errors():
+    with translate_ozon_errors():
+        try:
+            yield
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+
+
+@router.get("/setup")
+async def setup(
+    q: str = Query("", max_length=100),
+    session: AsyncSession = Depends(get_session),
+):
+    account_id()
+    warehouses = (
+        await session.execute(
+            select(Warehouse.id, Warehouse.name)
+            .where(Warehouse.is_active.is_(True))
+            .order_by(Warehouse.name)
+        )
+    ).all()
+    customers = (
+        await session.execute(
+            select(Customer.id, Customer.name)
+            .where(Customer.name.icontains(q, autoescape=True))
+            .order_by(Customer.name)
+            .limit(30)
+        )
+    ).all()
+    return {
+        "warehouses": [{"id": key, "name": name} for key, name in warehouses],
+        "customers": [{"id": key, "name": name} for key, name in customers],
+    }
+
+
+@router.put("/offers/{offer_id:path}")
+async def map_offer(
+    offer_id: str,
+    mapping: OfferMapping,
+    session: AsyncSession = Depends(get_session),
+):
+    account = account_id()
+    with workflow_errors():
+        await get_record(session, account, Dataset.PRODUCTS, offer_id, locked=True)
+        if await session.get(AutoPart, mapping.autopart_id) is None:
+            raise ValueError("Номенклатура DragonZap не найдена")
+        statement = insert(OzonOfferLink).values(
+            account_id=account,
+            offer_id=offer_id,
+            **mapping.model_dump(),
+        )
+        await session.execute(
+            statement.on_conflict_do_update(
+                constraint="uq_ozon_offer_link",
+                set_=mapping.model_dump(),
+            )
+        )
+        await session.commit()
+    return {"mapped": True}
+
+
+@router.post("/fbs/{number}/import")
+async def start_fulfillment(
+    number: str,
+    data: PostingImport,
+    session: AsyncSession = Depends(get_session),
+):
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.FBS, number, locked=True)
+        link = await import_posting(session, record, data.customer_id, data.warehouse_id)
+        await session.commit()
+        return workflow_data(link)
+
+
+@router.post("/fbs/{number}/draft")
+async def draft_fulfillment(number: str, session: AsyncSession = Depends(get_session)):
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.FBS, number, locked=True)
+        link = await get_fulfillment(session, record)
+        await make_draft(session, record, link)
+        await session.commit()
+        return workflow_data(link)
+
+
+@router.post("/fbs/{number}/assemble")
+async def send_assembly(number: str, session: AsyncSession = Depends(get_session)):
+    if not settings.ozon_allow_fbs_assembly:
+        raise HTTPException(403, "Отправка сборки в Ozon отключена на сервере.")
+    with workflow_errors():
+        return await assemble_fbs(session, account_id(), number)
+
+
+@router.post("/fbs/{number}/confirm")
+async def confirm_fulfillment(number: str, session: AsyncSession = Depends(get_session)):
+    with workflow_errors():
+        return await confirm_fbs(session, account_id(), number)
+
+
+@router.post("/fbs/{number}/refresh")
+async def refresh_fulfillment(number: str, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    with workflow_errors():
+        record = await get_record(session, account, Dataset.FBS, number, locked=True)
+        link = await session.scalar(
+            select(OzonFulfillment)
+            .where(
+                OzonFulfillment.record_id == record.id,
+            )
+            .with_for_update()
+        )
+        if link and link.split_numbers:
+            return {"status": await refresh_split_fbs(session, account, record, link)}
+        async with open_seller(account) as client:
+            remote = await client.posting_detail(number)
+        _, record.status, record.payload = compact_record(Dataset.FBS, remote)
+        record.synced_at = datetime.now(timezone.utc)
+        await session.commit()
+        return {"status": record.status}
+
+
+@router.post("/fbs/{number}/reopen")
+async def reopen_assembly(number: str, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    with workflow_errors():
+        record = await get_record(session, account, Dataset.FBS, number, locked=True)
+        link = await get_fulfillment(session, record)
+        if link.assembly_state not in {"marks_pending", "pending"}:
+            raise ValueError("Для отправления нет незавершённой команды")
+        await get_shipment(session, link)
+        async with open_seller(account) as client:
+            remote = await client.posting_detail(number)
+            if remote.get("status") != "awaiting_packaging":
+                raise ValueError("Отправление больше не ожидает сборки")
+            if link.assembly_state == "pending":
+                failed = remote.get("substatus") == "ship_failed"
+            else:
+                result = await client.exemplars(number, check=True)
+                failed = result.get("status") == "ship_not_available"
+        if not failed:
+            raise ValueError("Ozon ещё не подтвердил ошибку предыдущей команды")
+        if link.split_numbers and (
+            link.split_numbers.get("numbers")
+            or (remote.get("related_postings") or {}).get("related_posting_numbers")
+        ):
+            raise ValueError("Ozon уже создал отдельные отправления. Проверьте разделение")
+        link.split_numbers = None
+        link.assembly_state = "new"
+        link.package_snapshot = None
+        await session.commit()
+        return workflow_data(link)
+
+
+@router.post("/fbs/{number}/cancel-local")
+async def close_cancelled_posting(number: str, session: AsyncSession = Depends(get_session)):
+    with workflow_errors():
+        return await close_cancelled_fbs(session, account_id(), number)
+
+
+@router.get("/fbs/{number}/label")
+async def download_label(
+    number: str,
+    box_id: int | None = Query(None, gt=0),
+    session: AsyncSession = Depends(get_session),
+):
+    account = account_id()
+    with workflow_errors():
+        record = await get_record(session, account, Dataset.FBS, number)
+        link = await session.scalar(
+            select(OzonFulfillment).where(
+                OzonFulfillment.record_id == record.id,
+            )
+        )
+        target = number
+        if link and link.split_numbers:
+            boxes = await package_postings(session, link.id)
+            box = next((row for row, _ in boxes if row.package_id == box_id), None)
+            if box is None:
+                raise ValueError("Сверьте номера отправлений Ozon и выберите коробку")
+            target = box.posting_number
+        elif box_id is not None:
+            raise ValueError("Отдельная коробка не найдена")
+        async with open_seller(account) as client:
+            data = await client.label(target)
+    return Response(
+        data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="ozon-label.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/carriages/{key}/document")
+async def download_carriage_document(key: str, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    with workflow_errors():
+        record = await get_record(session, account, Dataset.CARRIAGES, key)
+        carriage_id = record.payload.get("carriage_id")
+        if not carriage_id or record.status not in {"approving", "submitted"}:
+            raise ValueError("Перевозка ещё не подтверждена")
+        async with open_seller(account) as client:
+            data = await client.carriage_document(int(carriage_id))
+    return Response(
+        data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="ozon-carriage.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/returns/{number}/draft")
+async def draft_return(
+    number: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.RETURNS, number, locked=True)
+        return_id = await create_return(session, record, user.id)
+        await session.commit()
+        return {"return_id": return_id}
+
+
+@router.post("/payout/{period}/{index}/match")
+async def match_payout(
+    period: str,
+    index: int,
+    data: PayoutMatch,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.CASH_FLOW, period, locked=True)
+        payments = record.payload.get("payments") or []
+        if not 0 <= index < len(payments):
+            raise ValueError("В отчёте Ozon нет такой выплаты")
+        payment = payments[index]
+        previous = await session.scalar(
+            select(OzonPayoutLink).where(
+                OzonPayoutLink.record_id == record.id,
+                OzonPayoutLink.payment_index == index,
+            )
+        )
+        if previous is not None:
+            if (
+                previous.transaction_id != data.transaction_id
+                or previous.payment_snapshot != payment
+            ):
+                raise ValueError("Выплата уже сверена. Проверьте сохранённую связь")
+            return {"transaction_id": previous.transaction_id}
+        txn = await session.scalar(
+            select(BankTransaction)
+            .where(
+                BankTransaction.id == data.transaction_id,
+            )
+            .with_for_update(of=BankTransaction)
+        )
+        if (
+            txn is None
+            or txn.direction != BankTxnDirection.INCOMING
+            or (
+                txn.counterparty_inn != data.payer_inn
+                or txn.currency != payment.get("currency_code")
+                or txn.amount != decimal_amount(payment.get("payment"))
+            )
+        ):
+            raise ValueError("Поступление должно совпадать с выплатой по ИНН, валюте и сумме")
+        if await session.scalar(
+            select(OzonPayoutLink.id).where(
+                OzonPayoutLink.transaction_id == txn.id,
+            )
+        ):
+            raise ValueError("Это поступление уже связано с другой выплатой")
+        session.add(
+            OzonPayoutLink(
+                record_id=record.id,
+                payment_index=index,
+                transaction_id=txn.id,
+                payment_snapshot=payment,
+                user_id=user.id,
+            )
+        )
+        await session.commit()
+        return {"transaction_id": txn.id}
+
+
+@router.get("/payout/{period}/{index}/candidates")
+async def payout_candidates(
+    period: str,
+    index: int,
+    payer_inn: str = Query(pattern=r"^(?:[0-9]{10}|[0-9]{12})$"),
+    session: AsyncSession = Depends(get_session),
+):
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.CASH_FLOW, period)
+        payments = record.payload.get("payments") or []
+        if not 0 <= index < len(payments):
+            raise ValueError("В отчёте Ozon нет такой выплаты")
+        payment = payments[index]
+        rows = (
+            await session.scalars(
+                select(BankTransaction)
+                .where(
+                    BankTransaction.direction == BankTxnDirection.INCOMING,
+                    BankTransaction.counterparty_inn == payer_inn,
+                    BankTransaction.currency == payment.get("currency_code"),
+                    BankTransaction.amount == decimal_amount(payment.get("payment")),
+                    ~select(OzonPayoutLink.id)
+                    .where(OzonPayoutLink.transaction_id == BankTransaction.id)
+                    .exists(),
+                )
+                .order_by(BankTransaction.value_date.desc(), BankTransaction.id.desc())
+                .limit(30)
+            )
+        ).all()
+        return [
+            {
+                "id": row.id,
+                "date": row.value_date,
+                "number": row.doc_number,
+                "counterparty": row.counterparty_name,
+                "purpose": (row.purpose or "")[:180],
+            }
+            for row in rows
+        ]
