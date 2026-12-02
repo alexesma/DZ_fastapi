@@ -119,6 +119,7 @@ from dz_fastapi.services.email import (
     describe_email_delivery,
     get_outbound_email_transport,
     send_email_with_attachment,
+    send_via_resend_fallback,
 )
 from dz_fastapi.services.email_outbox import (
     cancel_superseded_customer_pricelist_outbox,
@@ -3700,6 +3701,40 @@ async def send_pricelist(
                         "Failed to create rejected recipients notification: %s",
                         notify_exc,
                     )
+        fallback_error: str | None = None
+        used_fallback = False
+        if not sent:
+            # Основной канал не справился ни со всеми адресами сразу, ни с каждым
+            # по отдельности: последняя попытка через резервный канал (Resend).
+            fallback_delivered: list[str] = []
+            fallback_errors: list[str] = []
+            for recipient in relay_recipients:
+                ok, error = await loop.run_in_executor(
+                    None,
+                    partial(
+                        send_via_resend_fallback,
+                        recipient,
+                        subject,
+                        body,
+                        attachment_bytes,
+                        attachment_filename,
+                    ),
+                )
+                if ok:
+                    fallback_delivered.append(recipient)
+                elif error:
+                    fallback_errors.append(error)
+            if fallback_delivered:
+                sent = used_fallback = True
+                logger.warning(
+                    "Customer pricelist sent via Resend fallback: config=%s "
+                    "customer=%s recipients=%s",
+                    config.id,
+                    customer.id,
+                    ", ".join(fallback_delivered),
+                )
+            else:
+                fallback_error = fallback_errors[0] if fallback_errors else None
         if not sent:
             sender = account.email if account else EMAIL_NAME
             if customer_pricelist_id is not None:
@@ -3722,8 +3757,9 @@ async def send_pricelist(
             raise RuntimeError(
                 "Почтовый транспорт не подтвердил отправку прайс-листа "
                 f"клиенту «{customer.name}» (конфигурация «{config.name}») "
-                f"с адреса {sender or 'не указан'}"
+                f"с адреса {sender or 'не указан'}, в том числе через резервный канал"
                 + (f". Причина: {reason}" if reason else "")
+                + (f". Резервный канал: {fallback_error}" if fallback_error else "")
             )
         if customer_pricelist_id is not None:
             await record_customer_pricelist_delivery_channel(
@@ -3740,9 +3776,13 @@ async def send_pricelist(
                 account_id=(getattr(account, "id", None) if account else None),
                 recipients=relay_recipients,
                 error=(
-                    "Отклонены адреса: " + ", ".join(rejected_recipients)
-                    if rejected_recipients
-                    else None
+                    "Отправлено через резервный канал Resend"
+                    if used_fallback
+                    else (
+                        "Отклонены адреса: " + ", ".join(rejected_recipients)
+                        if rejected_recipients
+                        else None
+                    )
                 ),
             )
 

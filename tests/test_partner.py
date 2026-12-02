@@ -3471,6 +3471,78 @@ async def test_send_pricelist_uses_export_file_name_and_csv(
     assert "MAZDA,ABC123,1000,3" in attachment_text
 
 
+@pytest.fixture(autouse=True)
+def _no_resend_fallback(monkeypatch: pytest.MonkeyPatch):
+    """По умолчанию резервный канал Resend в тестах недоступен."""
+    monkeypatch.setattr(
+        process_service,
+        "send_via_resend_fallback",
+        lambda *args, **kwargs: (False, "Resend не настроен"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_send_pricelist_uses_resend_fallback_when_main_channel_fails(
+    test_session: AsyncSession,
+    created_customers: list[Customer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(process_service, "send_email_with_attachment", lambda **kw: False)
+    via_resend = []
+
+    def fake_fallback(to_email, *args, **kwargs):
+        via_resend.append(to_email)
+        return True, None
+
+    monkeypatch.setattr(process_service, "send_via_resend_fallback", fake_fallback)
+    customer = created_customers[0]
+    config = CustomerPriceListConfig(customer_id=customer.id, name="FALLBACK CONFIG")
+
+    await process_service.send_pricelist(
+        session=test_session,
+        df_excel=None,
+        customer=customer,
+        config=config,
+        to_emails=["a@example.com", "b@example.com"],
+        subject="Прайс",
+        body="Тело",
+        attachment_bytes=b"test",
+        attachment_filename="price.xlsx",
+    )
+
+    assert via_resend == ["a@example.com", "b@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_send_pricelist_error_names_client_config_and_both_channels(
+    test_session: AsyncSession,
+    created_customers: list[Customer],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(process_service, "send_email_with_attachment", lambda **kw: False)
+    customer = created_customers[0]
+    config = CustomerPriceListConfig(customer_id=customer.id, name="ERR CONFIG")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await process_service.send_pricelist(
+            session=test_session,
+            df_excel=None,
+            customer=customer,
+            config=config,
+            to_emails=["price@example.com"],
+            subject="Прайс",
+            body="Тело",
+            attachment_bytes=b"test",
+            attachment_filename="price.xlsx",
+        )
+
+    message = str(exc_info.value)
+    assert customer.name in message
+    assert "ERR CONFIG" in message
+    assert "резервный канал" in message
+    assert "Resend не настроен" in message
+
+
 @pytest.mark.asyncio
 async def test_send_pricelist_rejects_unconfirmed_delivery(
     test_session: AsyncSession,
