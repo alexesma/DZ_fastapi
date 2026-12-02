@@ -240,9 +240,17 @@ class OzonSeller:
             page_count = result.get("page_count")
             if not isinstance(page_count, int) or page_count < 0:
                 raise OzonError("Ozon вернул некорректное число страниц финансового отчёта.")
-            details = result.get("details") or {}
+            details = [
+                item
+                for item in (
+                    result.get("details")
+                    if isinstance(result.get("details"), list)
+                    else [result.get("details")]
+                )
+                if isinstance(item, dict)
+            ]
             for row in batch:
-                period = row.get("period") or {}
+                period = row.get("period") if isinstance(row.get("period"), dict) else {}
                 record = fields(
                     row,
                     "currency_code",
@@ -255,11 +263,20 @@ class OzonSeller:
                 record.update(
                     id=period.get("id"), date_from=period.get("begin"), date_to=period.get("end")
                 )
-                if period.get("id") == (details.get("period") or {}).get("id"):
-                    record.update(fields(details, "begin_balance_amount", "end_balance_amount"))
+                detail = next(
+                    (
+                        item
+                        for item in details
+                        if isinstance(item.get("period"), dict)
+                        and item["period"].get("id") == period.get("id")
+                    ),
+                    None,
+                )
+                if detail is not None:
+                    record.update(fields(detail, "begin_balance_amount", "end_balance_amount"))
                     record["payments"] = [
                         fields(payment, "payment", "currency_code")
-                        for payment in objects(details.get("payments") or [])
+                        for payment in objects(detail.get("payments") or [])
                     ]
                 rows.append(record)
             if page >= page_count:

@@ -1225,3 +1225,25 @@ async def test_new_product_is_built_from_nomenclature_and_sent_only_when_enabled
     assert item["attributes"][0]["values"] == [{"dictionary_value_id": 5, "value": "Toyota"}]
     status = (await async_client.get("/ozon/products/import/55")).json()
     assert status["items"][0]["status"] == "imported"
+
+
+async def test_cash_flow_accepts_details_as_list(async_client, ozon_mock):
+    def handler(path, data):
+        period = {"id": 7, "begin": "2026-01-01", "end": "2026-01-15"}
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "page_count": 1,
+                    "cash_flows": [{"period": period, "orders_amount": 10.5}],
+                    "details": [
+                        {"period": period, "payments": [{"payment": 5, "currency_code": "RUB"}]}
+                    ],
+                }
+            },
+        )
+
+    ozon_mock(handler)
+    assert (await async_client.post("/ozon/sync/cash-flow", json={})).json()["count"] == 1
+    row = (await async_client.get("/ozon/records/cash-flow")).json()["items"][0]
+    assert row["data"]["payments"] == [{"payment": 5, "currency_code": "RUB"}]
