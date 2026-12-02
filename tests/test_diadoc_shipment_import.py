@@ -523,3 +523,76 @@ async def test_shipment_item_orders_use_links_and_recent_customer_orders(test_se
     ]
     assert by_part[b.id] == []  # заказ 5 дней назад вне глубины
     assert [(r["id"], r["matched_by"]) for r in by_part[c.id]] == [(old.id, "document")]
+
+
+@pytest.mark.asyncio
+async def test_customer_article_is_found_in_todays_order_even_if_catalogue_article_differs(
+    test_session,
+):
+    from datetime import timedelta
+
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+    from dz_fastapi.services.diadoc_shipment_import import rematch_all_imported
+
+    own = Brand(name="DRAGONZAP")
+    hot = Brand(name="HOT-PARTS")
+    customer = Customer(name="Космопарт", inn="7700000009")
+    test_session.add_all([own, hot, customer])
+    await test_session.flush()
+    # У артикула клиента несколько брендов, а в заказе подобрана позиция с другим артикулом.
+    cat_a = AutoPart(brand_id=own.id, oem_number="F3502460", name="Цилиндр Тормозной Задний")
+    cat_b = AutoPart(brand_id=hot.id, oem_number="F3502460", name="Цилиндр Тормозной Задний")
+    actual = AutoPart(brand_id=own.id, oem_number="DZ3502135106", name="Цилиндр тормозной")
+    test_session.add_all([cat_a, cat_b, actual])
+    await test_session.flush()
+    moment = datetime(2026, 12, 1, 15, 0, tzinfo=MOSCOW_TZ)
+    yesterday = CustomerOrder(customer_id=customer.id, received_at=moment - timedelta(days=1))
+    today = CustomerOrder(customer_id=customer.id, received_at=moment - timedelta(hours=9))
+    test_session.add_all([yesterday, today])
+    await test_session.flush()
+
+    def line(order):
+        return CustomerOrderItem(
+            order_id=order.id, oem="F3502460", brand="DRAGONZAP", requested_qty=1, ship_qty=1,
+            autopart_id=actual.id, actual_oem="DZ3502135106",
+        )
+
+    old_item, new_item = line(yesterday), line(today)
+    test_session.add_all([old_item, new_item])
+    await test_session.flush()
+    # Вчерашняя позиция уже отгружена другой реализацией.
+    previous = ShipmentDocument(
+        doc_number="0", doc_date=moment - timedelta(days=1), status=ShipmentDocumentStatus.IMPORTED,
+        customer_id=customer.id, sync_status=SyncStatus.SYNCED,
+    )
+    test_session.add(previous)
+    await test_session.flush()
+    test_session.add(
+        ShipmentDocumentItem(
+            document_id=previous.id, autopart_id=actual.id, quantity=1, price=Decimal("1"),
+            customer_order_item_id=old_item.id,
+        )
+    )
+    shipment = ShipmentDocument(
+        doc_number="5969", doc_date=moment, status=ShipmentDocumentStatus.IMPORTED,
+        customer_id=customer.id, sync_status=SyncStatus.SYNCED,
+        import_review=[
+            {"line": 5, "article": "F3502460", "name": "Цилиндр тормозной задний",
+             "quantity": 1, "price": "275.00"},
+        ],
+    )
+    test_session.add(shipment)
+    await test_session.commit()
+
+    result = await rematch_all_imported(test_session)
+    await test_session.commit()
+
+    assert result["lines"] == 1
+    item = (
+        await test_session.execute(
+            select(ShipmentDocumentItem).where(ShipmentDocumentItem.document_id == shipment.id)
+        )
+    ).scalar_one()
+    assert item.autopart_id == actual.id  # фактическая позиция заказа, а не каталожная копия
+    assert item.import_match == "order"
+    assert item.customer_order_item_id == new_item.id  # сегодняшний заказ, вчерашний уже отгружен

@@ -379,10 +379,21 @@ async def apply_item_stock(
         wanted=wanted,
         auto_fifo_codes=await shipment_codes_auto_fifo(session),
     )
-    item.shortage_quantity = wanted - done
+    missing = wanted - done
+    extra = 0
+    if missing > 0:
+        extra = await _cover_with_technical_receipt(
+            session,
+            shipment,
+            item,
+            missing,
+            already=done,
+            auto_fifo_codes=await shipment_codes_auto_fifo(session),
+        )
+    item.shortage_quantity = missing - extra
     await _refresh_notes(session, shipment)
     await session.flush()
-    return done
+    return done + extra
 
 
 async def retry_shortages(
