@@ -48,6 +48,16 @@ def utc_boundary(day: date, end: bool = False) -> str:
     return boundary.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def reason(response: httpx.Response) -> str:
+    try:
+        message = response.json().get("message")
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(message, str) or not message.strip():
+        return ""
+    return f" ({message.strip()[:300]}) — {response.request.url.path}"
+
+
 class OzonSeller:
     def __init__(self, http: httpx.AsyncClient):
         self.http = http
@@ -63,7 +73,7 @@ class OzonSeller:
                 raise OzonError("Ozon отклонил доступ. Проверьте ключ и его права.") from None
             if status == 429:
                 raise OzonError("Ozon ограничил частоту запросов. Повторите позже.") from None
-            raise OzonError(f"Ozon вернул HTTP {status}.") from None
+            raise OzonError(f"Ozon вернул HTTP {status}{reason(exc.response)}.") from None
         except (httpx.RequestError, ValueError):
             raise OzonError("Ответ Ozon не получен или повреждён.") from None
 
