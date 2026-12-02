@@ -45,6 +45,27 @@ class SchedulerSetting(Base):
     )
 
 
+class ProductionSettings(Base):
+    """Расходники выпуска DragonZap: на каждую единицу готового товара по 1 шт.
+
+    ``package_autopart_id`` и ``label_autopart_id`` — служебные позиции каталога
+    «Пакет» и «Этикетка»; они списываются вместе с сырьём. ``auto_backflush``
+    включает автоматический выпуск при реализации, если готового товара нет.
+    """
+
+    package_autopart_id = Column(Integer, ForeignKey("autopart.id"), nullable=True)
+    label_autopart_id = Column(Integer, ForeignKey("autopart.id"), nullable=True)
+    auto_backflush = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Пакет приходит рулоном в метрах, а остаток целый: плёнка учитывается в
+    # сантиметрах (100 м = 10 000 ед.), на одну упаковку списывается столько см.
+    package_length_cm = Column(Integer, nullable=False, default=30, server_default="30")
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=now_moscow,
+        onupdate=now_moscow,
+    )
+
+
 class PrintFormTemplate(Base):
     """Shared layout for one printable label format."""
 

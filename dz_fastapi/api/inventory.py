@@ -30,7 +30,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, insert, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -4032,6 +4032,57 @@ async def apply_import_stock(
     result = await apply_imported_shipment_stock(session, doc_id)
     await session.commit()
     return result
+
+
+class ProductionSettingsUpdate(BaseModel):
+    auto_backflush: Optional[bool] = None
+    package_length_cm: Optional[int] = Field(default=None, ge=1, le=500)
+
+
+def _production_settings_out(row) -> dict:
+    return {
+        "package_autopart_id": row.package_autopart_id,
+        "label_autopart_id": row.label_autopart_id,
+        "auto_backflush": bool(row.auto_backflush),
+        "package_length_cm": int(row.package_length_cm or 30),
+    }
+
+
+@router.get("/production-settings", summary="Расходники и автовыпуск DragonZap")
+async def get_production_settings_endpoint(session: AsyncSession = Depends(get_session)):
+    from dz_fastapi.services.production_backflush import get_production_settings
+
+    return _production_settings_out(await get_production_settings(session))
+
+
+@router.post(
+    "/production-settings/setup",
+    summary="Завести в каталоге позиции «Пакет» и «Этикетка» для выпуска",
+)
+async def setup_production_consumables(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.production_backflush import ensure_consumables
+
+    settings = await ensure_consumables(session)
+    await session.commit()
+    return _production_settings_out(settings)
+
+
+@router.put("/production-settings", summary="Настроить расход пакета и автовыпуск")
+async def update_production_settings(
+    data: ProductionSettingsUpdate,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.production_backflush import get_production_settings
+
+    settings = await get_production_settings(session)
+    for field, value in data.model_dump(exclude_none=True).items():
+        setattr(settings, field, value)
+    await session.commit()
+    return _production_settings_out(settings)
 
 
 @router.post(

@@ -255,6 +255,49 @@ async def _consume_more(
     return True
 
 
+async def _produce_finished(
+    session: AsyncSession,
+    doc: ShipmentDocument,
+    item: ShipmentDocumentItem,
+    shortage: int,
+    *,
+    already: int,
+    auto_fifo_codes: bool,
+) -> int:
+    """Нехватку готового товара DRAGONZAP выпускает сама (сырьё, пакет, этикетка)."""
+    from dz_fastapi.services.production_backflush import backflush_finished
+
+    if shortage <= 0 or not item.autopart_id:
+        return 0
+    produced = 0
+    try:
+        async with session.begin_nested():
+            result = await backflush_finished(
+                session,
+                finished_autopart_id=int(item.autopart_id),
+                quantity=shortage,
+                reference=f"УПД {doc.doc_number or doc.id} (реализация #{doc.id})",
+                document_date=doc.doc_date,
+            )
+            for lot_id, quantity in result["lots"]:
+                ok = await _consume_more(
+                    session,
+                    doc,
+                    item,
+                    quantity,
+                    already=already + produced,
+                    auto_fifo_codes=auto_fifo_codes,
+                    lot_id=lot_id,
+                )
+                if not ok:
+                    raise ValueError("не удалось списать выпущенное")
+                produced += quantity
+    except Exception:  # noqa: BLE001 - дальше сработает технический приход
+        logger.exception("Backflush failed for shipment %s item %s", doc.id, item.id)
+        return 0
+    return produced
+
+
 async def _cover_with_technical_receipt(
     session: AsyncSession,
     doc: ShipmentDocument,
@@ -322,13 +365,22 @@ async def apply_imported_shipment_stock(
             session, doc, item, wanted=wanted, auto_fifo_codes=auto_fifo_codes
         )
         missing = wanted - done
+        produced = await _produce_finished(
+            session, doc, item, missing, already=done, auto_fifo_codes=auto_fifo_codes
+        )
+        missing -= produced
         extra = 0
         if missing > 0:
             extra = await _cover_with_technical_receipt(
-                session, doc, item, missing, already=done, auto_fifo_codes=auto_fifo_codes
+                session,
+                doc,
+                item,
+                missing,
+                already=done + produced,
+                auto_fifo_codes=auto_fifo_codes,
             )
         item.shortage_quantity = missing - extra
-        written += done
+        written += done + produced
         covered += extra
         shortage += missing - extra
     doc.stock_applied_at = now_moscow()
@@ -382,15 +434,16 @@ async def apply_item_stock(
         auto_fifo_codes=await shipment_codes_auto_fifo(session),
     )
     missing = wanted - done
+    auto_fifo = await shipment_codes_auto_fifo(session)
+    produced = await _produce_finished(
+        session, shipment, item, missing, already=done, auto_fifo_codes=auto_fifo
+    )
+    missing -= produced
+    done += produced
     extra = 0
     if missing > 0:
         extra = await _cover_with_technical_receipt(
-            session,
-            shipment,
-            item,
-            missing,
-            already=done,
-            auto_fifo_codes=await shipment_codes_auto_fifo(session),
+            session, shipment, item, missing, already=done, auto_fifo_codes=auto_fifo
         )
     item.shortage_quantity = missing - extra
     await _refresh_notes(session, shipment)
