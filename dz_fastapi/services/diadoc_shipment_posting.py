@@ -417,6 +417,60 @@ async def unapply_imported_shipment_stock(
     await session.flush()
 
 
+async def reapply_imported_shipments(
+    session: AsyncSession,
+    *,
+    date_from: date,
+    date_to: date,
+) -> dict[str, Any]:
+    """Перепроводит импортные реализации за период по текущим правилам.
+
+    Сначала возвращает остатки по всем документам периода, затем списывает заново
+    по порядку дат: выпуск по факту, технические приходы по поставщикам и события
+    для УНФ собираются заново. Документы, уже ушедшие в УНФ, не трогаем.
+    """
+    from sqlalchemy import func
+
+    rows = (
+        (
+            await session.execute(
+                select(ShipmentDocument.id)
+                .where(
+                    ShipmentDocument.status == ShipmentDocumentStatus.IMPORTED,
+                    ShipmentDocument.source_diadoc_document_id.is_not(None),
+                    ShipmentDocument.stock_applied_at.is_not(None),
+                    func.date(ShipmentDocument.doc_date) >= date_from,
+                    func.date(ShipmentDocument.doc_date) <= date_to,
+                )
+                .order_by(ShipmentDocument.doc_date, ShipmentDocument.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    result: dict[str, Any] = {
+        "documents": [],
+        "skipped": [],
+        "written": 0,
+        "covered": 0,
+        "shortage": 0,
+    }
+    todo: list[int] = []
+    for shipment_id in rows:
+        shipment = await _load(session, shipment_id)
+        if shipment is None or shipment.sync_status == SyncStatus.SYNCED:
+            result["skipped"].append(shipment_id)
+            continue
+        await unapply_imported_shipment_stock(session, shipment)
+        todo.append(shipment_id)
+    for shipment_id in todo:
+        applied = await apply_imported_shipment_stock(session, shipment_id)
+        result["documents"].append(shipment_id)
+        for key in ("written", "covered", "shortage"):
+            result[key] += int(applied.get(key, 0))
+    return result
+
+
 async def apply_item_stock(
     session: AsyncSession, shipment: ShipmentDocument, item: ShipmentDocumentItem
 ) -> int:

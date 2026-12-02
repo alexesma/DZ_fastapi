@@ -22,6 +22,7 @@ from dz_fastapi.models.settings import DiadocIntegrationSettings
 from dz_fastapi.services.diadoc_shipment_posting import (
     apply_imported_shipment_stock,
     exchangeable_shipment,
+    reapply_imported_shipments,
     retry_shortages,
 )
 from dz_fastapi.services.inventory_stock import reconcile_stock_absolute
@@ -132,6 +133,31 @@ async def test_apply_writes_stock_off_and_queues_one_c_but_stays_imported(test_s
     # Повторно не списывается.
     again = await apply_imported_shipment_stock(test_session, shipment.id)
     assert again == {"applied": False, "reason": "already_applied"}
+    assert await _stock(test_session, part) == 2
+
+
+@pytest.mark.asyncio
+async def test_reapply_rewrites_stock_without_double_write_off(test_session):
+    part, shipment, item = await _world(test_session, stock=5, wanted=3)
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    await test_session.commit()
+    assert await _stock(test_session, part) == 2
+    day = shipment.doc_date.date()
+
+    result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
+    await test_session.commit()
+
+    assert result["documents"] == [shipment.id]
+    assert result["written"] == 3
+    assert result["shortage"] == 0
+    assert await _stock(test_session, part) == 2
+    await test_session.refresh(shipment)
+    assert shipment.stock_applied_at is not None
+
+    shipment.sync_status = SyncStatus.SYNCED
+    await test_session.commit()
+    result = await reapply_imported_shipments(test_session, date_from=day, date_to=day)
+    assert result["skipped"] == [shipment.id]
     assert await _stock(test_session, part) == 2
 
 

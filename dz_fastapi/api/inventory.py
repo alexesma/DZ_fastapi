@@ -4034,6 +4034,31 @@ async def apply_import_stock(
     return result
 
 
+class ShipmentReapplyRequest(BaseModel):
+    date_from: date
+    date_to: date
+
+
+@router.post(
+    "/shipments/import-stock/reapply",
+    summary="Перепровести импортные реализации за период по текущим правилам",
+)
+async def reapply_import_stock(
+    data: ShipmentReapplyRequest,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import reapply_imported_shipments
+
+    if data.date_to < data.date_from:
+        raise HTTPException(status_code=400, detail="Конец периода раньше начала")
+    result = await reapply_imported_shipments(
+        session, date_from=data.date_from, date_to=data.date_to
+    )
+    await session.commit()
+    return result
+
+
 class ProductionSettingsUpdate(BaseModel):
     auto_backflush: Optional[bool] = None
     package_length_cm: Optional[int] = Field(default=None, ge=1, le=500)
