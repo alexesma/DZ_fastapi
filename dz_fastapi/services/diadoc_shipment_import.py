@@ -862,7 +862,40 @@ async def pick_order_line_for_article(
     exact = [c for c in free if c["ship_qty"] == quantity]
     if exact:
         return exact[0]  # самый ранний из неотгруженных
+    combo = _combine_order_lines(free, quantity)
+    if combo:
+        taken.update(c["item_id"] for c in combo[1:])
+        return combo[0]
     return None
+
+
+def _combine_order_lines(
+    free: list[dict[str, Any]], quantity: int
+) -> Optional[list[dict[str, Any]]]:
+    """Несколько позиций заказа с одной номенклатурой, дающие нужное количество.
+
+    Строка УПД может объединять несколько позиций заказа (2 шт. и 1 шт. дают 3 шт.).
+    Берём самые ранние позиции, номенклатура которых одинакова.
+    """
+    if quantity <= 0:
+        return None
+    pool = [c for c in free if 0 < c["ship_qty"] < quantity][:12]
+
+    def search(start: int, left: int, chosen: list[dict[str, Any]]):
+        if left == 0:
+            return chosen
+        for index in range(start, len(pool)):
+            candidate = pool[index]
+            if candidate["ship_qty"] > left:
+                continue
+            if chosen and candidate["autopart_id"] != chosen[0]["autopart_id"]:
+                continue
+            found = search(index + 1, left - candidate["ship_qty"], chosen + [candidate])
+            if found:
+                return found
+        return None
+
+    return search(0, quantity, [])
 
 
 async def pick_order_item(

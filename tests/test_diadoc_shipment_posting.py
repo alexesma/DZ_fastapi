@@ -825,3 +825,26 @@ async def test_supplier_attribution_excludes_future_orders_and_caps_quantity(tes
     assert len(page["items"]) == 1
     assert page["items"][0]["quantity"] == 2
     assert page["next_before_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_one_upd_line_can_cover_several_order_lines(test_session):
+    from dz_fastapi.services.diadoc_shipment_import import (
+        _combine_order_lines,
+        pick_order_line_for_article,
+    )
+
+    def line(item_id, qty, autopart_id=7):
+        return {"item_id": item_id, "ship_qty": qty, "autopart_id": autopart_id}
+
+    combo = _combine_order_lines([line(1, 2), line(2, 1), line(3, 2)], 3)
+    assert [c["item_id"] for c in combo] == [1, 2]
+    assert _combine_order_lines([line(1, 2), line(2, 2)], 3) is None
+    # разная номенклатура не складывается
+    assert _combine_order_lines([line(1, 2), line(2, 1, autopart_id=8)], 3) is None
+
+    index = {"X1": [line(10, 2), line(11, 1)]}
+    taken: set[int] = set()
+    picked = await pick_order_line_for_article(test_session, index, "X1", 3, taken)
+    assert picked["item_id"] == 10
+    assert taken == {11}
