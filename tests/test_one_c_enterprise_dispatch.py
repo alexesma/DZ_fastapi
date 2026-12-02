@@ -709,3 +709,98 @@ async def test_confirmed_event_can_be_sent_again_only_as_new_message(
 
     assert result["sent_event_id"] == event.id
     assert sent == [False]
+
+
+@pytest.mark.asyncio
+async def test_ozon_documents_use_the_second_legal_entity_without_vat(
+    test_session,
+    created_customers,
+    created_autopart,
+):
+    from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentItem, Warehouse
+    from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
+    from dz_fastapi.models.partner import CustomerOrder
+    from dz_fastapi.models.settings import CompanyProfile
+    from dz_fastapi.services.one_c_enterprise_data_export import serialize_object
+    from dz_fastapi.services.one_c_outbox import build_shipment_snapshot
+
+    main = CompanyProfile(
+        short_name="ООО Главное", inn="7700000000", is_individual_entrepreneur=False
+    )
+    ozon = CompanyProfile(
+        short_name="ИП Озонов",
+        inn="770000000001",
+        is_individual_entrepreneur=True,
+        vat_payer=False,
+        ozon_account_id="123",
+    )
+    test_session.add_all([main, ozon])
+    await test_session.flush()
+    assert (await dispatch._company(test_session))["short_name"] == "ООО Главное"
+    assert (await dispatch._company(test_session, ozon.id))["vat_payer"] is False
+
+    warehouse = Warehouse(name="W")
+    test_session.add(warehouse)
+    await test_session.flush()
+    order = CustomerOrder(customer_id=created_customers[0].id, order_number="P-1")
+    shipment = ShipmentDocument(
+        customer_id=created_customers[0].id, warehouse_id=warehouse.id, doc_number="S-1"
+    )
+    other = ShipmentDocument(
+        customer_id=created_customers[0].id, warehouse_id=warehouse.id, doc_number="S-2"
+    )
+    record = OzonRecord(
+        account_id="123",
+        dataset="fbs",
+        external_id="P-1",
+        status="awaiting_packaging",
+        payload={},
+        synced_at=now_moscow(),
+    )
+    test_session.add_all([order, shipment, other, record])
+    await test_session.flush()
+    test_session.add(
+        OzonFulfillment(
+            record_id=record.id,
+            order_id=order.id,
+            warehouse_id=warehouse.id,
+            shipment_id=shipment.id,
+        )
+    )
+    await test_session.flush()
+
+    def event(entity_type, entity_id):
+        return OneCExchangeEvent(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            event_type="posted",
+            payload={},
+            idempotency_key=f"{entity_type}:{entity_id}",
+            status=OneCExchangeEventStatus.PENDING,
+        )
+
+    assert await dispatch.event_company_id(test_session, event("shipment", shipment.id)) == ozon.id
+    assert (
+        await dispatch.event_company_id(test_session, event("customer_order", order.id))
+        == ozon.id
+    )
+    assert await dispatch.event_company_id(test_session, event("shipment", other.id)) is None
+    assert await dispatch.event_company_id(test_session, event("supplier_receipt", 1)) is None
+
+    test_session.add(
+        ShipmentDocumentItem(
+            document_id=shipment.id,
+            autopart_id=created_autopart.id,
+            quantity=1,
+            price=Decimal("100"),
+            vat_rate=Decimal("22"),
+        )
+    )
+    await test_session.flush()
+    snapshot = await build_shipment_snapshot(test_session, shipment.id)
+    company = await dispatch._company(test_session, ozon.id)
+    xml = ET.tostring(
+        serialize_object("Документ.РеализацияТоваровУслуг", snapshot, company), encoding="unicode"
+    )
+    assert "НеОблагается>true<" in xml
+    assert "ИП Озонов" in xml

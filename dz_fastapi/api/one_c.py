@@ -804,7 +804,17 @@ async def enterprise_data_incoming_file(
 
 
 async def _company_for_enterprise_data(session: AsyncSession) -> dict:
-    profile = (await session.execute(select(CompanyProfile))).scalars().first()
+    profile = (
+        (
+            await session.execute(
+                select(CompanyProfile)
+                .where(CompanyProfile.ozon_account_id.is_(None))
+                .order_by(CompanyProfile.id)
+            )
+        )
+        .scalars()
+        .first()
+    )
     if profile is None:
         raise HTTPException(status_code=409, detail="Не заполнены реквизиты организации")
     return {
@@ -813,6 +823,7 @@ async def _company_for_enterprise_data(session: AsyncSession) -> dict:
         "inn": profile.inn,
         "kpp": profile.kpp,
         "is_individual_entrepreneur": profile.is_individual_entrepreneur,
+        "vat_payer": profile.vat_payer,
     }
 
 

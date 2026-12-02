@@ -454,6 +454,16 @@ def serialize_object(
 
     if company is None:
         raise ValueError("Для документа EnterpriseData нужны реквизиты организации")
+    if company.get("vat_payer") is False and object_type in {
+        "Документ.ЗаказКлиента",
+        "Документ.РеализацияТоваровУслуг",
+        "Документ.ВозвратТоваровОтПокупателя",
+    }:
+        # Юрлицо без НДС (ИП): все строки документа не облагаются НДС.
+        payload = {
+            **payload,
+            "items": [{**item, "vat_rate": "none"} for item in payload.get("items") or []],
+        }
     kind = {
         "Документ.ЗаказКлиента": "customer-order",
         "Документ.ЗаказПоставщику": "supplier-order",

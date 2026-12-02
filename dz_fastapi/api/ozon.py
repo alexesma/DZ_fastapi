@@ -28,6 +28,7 @@ from dz_fastapi.models.ozon import (
     OzonReturnLink,
 )
 from dz_fastapi.models.partner import Customer
+from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
 from dz_fastapi.services.ozon_auto_stock import invalidate_stock_publication
 from dz_fastapi.services.ozon_automation import auto_fbs_ready
@@ -596,6 +597,59 @@ async def offer_suggestions(
     session: AsyncSession = Depends(get_session),
 ):
     return {"items": await suggest_parts(session, offer_id)}
+
+
+class LegalEntity(BaseModel):
+    is_individual_entrepreneur: bool = True
+    short_name: str = Field(min_length=1, max_length=255)
+    full_name: str | None = Field(default=None, max_length=512)
+    inn: str = Field(pattern=r"^(?:[0-9]{10}|[0-9]{12})$")
+    kpp: str | None = Field(default=None, pattern=r"^[0-9]{9}$")
+    ogrn: str | None = Field(default=None, pattern=r"^(?:[0-9]{13}|[0-9]{15})$")
+    vat_payer: bool = False
+
+
+def legal_entity_data(row: CompanyProfile | None) -> dict | None:
+    if row is None:
+        return None
+    return {
+        key: getattr(row, key)
+        for key in (
+            "is_individual_entrepreneur", "short_name", "full_name", "inn", "kpp", "ogrn",
+            "vat_payer",
+        )
+    }
+
+
+@router.get("/legal-entity")
+async def get_legal_entity(session: AsyncSession = Depends(get_session)):
+    """Юрлицо (ИП), от имени которого идут продажи Ozon и выгружаются документы в 1С."""
+    row = await session.scalar(
+        select(CompanyProfile).where(CompanyProfile.ozon_account_id == account_id())
+    )
+    return {"legal_entity": legal_entity_data(row)}
+
+
+@router.put("/legal-entity")
+async def put_legal_entity(
+    entity: LegalEntity, session: AsyncSession = Depends(get_session)
+):
+    account = account_id()
+    main = await session.scalar(
+        select(CompanyProfile.id).where(CompanyProfile.ozon_account_id.is_(None)).limit(1)
+    )
+    if main is None:
+        raise HTTPException(422, "Сначала заполните реквизиты основной организации.")
+    row = await session.scalar(
+        select(CompanyProfile).where(CompanyProfile.ozon_account_id == account)
+    )
+    if row is None:
+        row = CompanyProfile(ozon_account_id=account)
+        session.add(row)
+    for key, value in entity.model_dump().items():
+        setattr(row, key, value)
+    await session.commit()
+    return {"legal_entity": legal_entity_data(row)}
 
 
 class KitComponent(BaseModel):

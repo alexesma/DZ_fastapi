@@ -315,6 +315,8 @@ class CompanyProfile(Base):
     director_basis = Column(String(255), nullable=True)
     accountant_name = Column(String(255), nullable=True)
     vat_payer = Column(Boolean, nullable=False, default=True)
+    # Дополнительное юрлицо (ИП), от имени которого идут продажи через аккаунт Ozon.
+    ozon_account_id = Column(String(64), nullable=True, unique=True)
     updated_at = Column(
         DateTime(timezone=True),
         default=now_moscow,

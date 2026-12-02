@@ -30,6 +30,7 @@ from dz_fastapi.models.inventory import (
     StockMovement,
 )
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
+from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
 from dz_fastapi.models.partner import (
     CUSTOMER_ORDER_STATUS,
     SUPPLIER_ORDER_STATUS,
@@ -277,17 +278,59 @@ async def reconcile_transport(
     return changed
 
 
-async def _company(session: AsyncSession) -> dict[str, Any]:
-    profile = (await session.execute(select(CompanyProfile))).scalars().first()
-    if profile is None:
-        raise ValueError("Не заполнены реквизиты организации")
+def _company_payload(profile: CompanyProfile) -> dict[str, Any]:
     return {
         "short_name": profile.short_name,
         "full_name": profile.full_name,
         "inn": profile.inn,
         "kpp": profile.kpp,
         "is_individual_entrepreneur": profile.is_individual_entrepreneur,
+        "vat_payer": profile.vat_payer,
     }
+
+
+async def _company(session: AsyncSession, profile_id: int | None = None) -> dict[str, Any]:
+    """Реквизиты организации: основной или дополнительной (ИП продавца Ozon)."""
+    query = select(CompanyProfile)
+    if profile_id is None:
+        query = query.where(CompanyProfile.ozon_account_id.is_(None))
+    else:
+        query = query.where(CompanyProfile.id == profile_id)
+    profile = (await session.execute(query.order_by(CompanyProfile.id))).scalars().first()
+    if profile is None:
+        raise ValueError("Не заполнены реквизиты организации")
+    return _company_payload(profile)
+
+
+async def event_company_id(session: AsyncSession, event: OneCExchangeEvent) -> int | None:
+    """id организации документа: ИП Ozon для продаж через Ozon, иначе None (основная)."""
+    shipment_id = None
+    order_id = None
+    if event.entity_type == ENTITY_SHIPMENT:
+        shipment_id = event.entity_id
+    elif event.entity_type == ENTITY_CUSTOMER_ORDER:
+        order_id = event.entity_id
+    elif event.entity_type == ENTITY_CUSTOMER_RETURN:
+        shipment_id = await session.scalar(
+            select(ReturnFromCustomer.shipment_document_id).where(
+                ReturnFromCustomer.id == event.entity_id
+            )
+        )
+    else:
+        return None
+    link = select(OzonRecord.account_id).join(
+        OzonFulfillment, OzonFulfillment.record_id == OzonRecord.id
+    )
+    if shipment_id is not None:
+        link = link.where(OzonFulfillment.shipment_id == shipment_id)
+    else:
+        link = link.where(OzonFulfillment.order_id == order_id)
+    account = await session.scalar(link.limit(1))
+    if account is None:
+        return None
+    return await session.scalar(
+        select(CompanyProfile.id).where(CompanyProfile.ozon_account_id == account)
+    )
 
 
 async def _shipment_payload(
@@ -799,8 +842,14 @@ async def dispatch_next(
             if blocked else "Документов для отправки нет"
         )
         return result
+    # В одно сообщение попадают документы одной организации: следующие уйдут отдельным.
+    company_ids = {event.id: await event_company_id(session, event) for event in candidates}
+    batch_company_id = company_ids[candidates[0].id]
+    candidates = [event for event in candidates if company_ids[event.id] == batch_company_id]
     try:
-        company = await _company(session)
+        company = await (
+            _company(session) if batch_company_id is None else _company(session, batch_company_id)
+        )
     except ValueError as exc:
         result["note"] = str(exc)
         return result

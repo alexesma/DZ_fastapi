@@ -1415,3 +1415,30 @@ async def test_kit_card_from_ozon_expands_into_parts_and_limits_published_stock(
     rows = (await async_client.get("/ozon/records/products")).json()["items"]
     assert rows[0]["workflow"]["kit"][0]["quantity"] == 4
     assert await test_session.scalar(select(func.count(AutoPartKitComponent.id))) == 1
+
+
+async def test_ozon_legal_entity_is_a_second_company_profile(
+    async_client, ozon_mock, test_session
+):
+    from dz_fastapi.models.settings import CompanyProfile
+
+    body = {
+        "short_name": "ИП Озонов",
+        "inn": "770000000001",
+        "is_individual_entrepreneur": True,
+        "vat_payer": False,
+    }
+    assert (await async_client.put("/ozon/legal-entity", json=body)).status_code == 422
+    test_session.add(CompanyProfile(short_name="ООО Главное", inn="7700000000"))
+    await test_session.commit()
+    saved = await async_client.put("/ozon/legal-entity", json=body)
+    assert saved.status_code == 200
+    renamed = {**body, "short_name": "ИП Озонов А."}
+    again = await async_client.put("/ozon/legal-entity", json=renamed)
+    assert again.json()["legal_entity"]["short_name"] == "ИП Озонов А."
+    current = (await async_client.get("/ozon/legal-entity")).json()["legal_entity"]
+    assert current["vat_payer"] is False
+    rows = (await test_session.scalars(select(CompanyProfile))).all()
+    assert len(rows) == 2
+    bad = await async_client.put("/ozon/legal-entity", json={**body, "inn": "123"})
+    assert bad.status_code == 422
