@@ -1,3 +1,4 @@
+import logging
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -37,6 +38,7 @@ from dz_fastapi.services.ozon_fulfillment import (
     import_posting,
     make_draft,
 )
+from dz_fastapi.services.ozon_offers import auto_map_offers, offer_names
 from dz_fastapi.services.ozon_operations import (
     assemble_fbs,
     close_cancelled_fbs,
@@ -56,6 +58,8 @@ from dz_fastapi.services.ozon_sync import (
 )
 
 router = APIRouter(prefix="/ozon", tags=["Ozon Seller"], dependencies=[Depends(require_admin)])
+
+logger = logging.getLogger("dz_fastapi")
 
 
 def account_id() -> str:
@@ -144,7 +148,22 @@ async def records(
         )
     ).all()
     links = await record_links(session, account_id(), dataset, rows)
+    names = {}
+    if dataset in {Dataset.FBS, Dataset.FBO}:
+        names = await offer_names(
+            session,
+            account_id(),
+            sorted(
+                {
+                    product["offer_id"]
+                    for row in rows
+                    for product in row.payload.get("products") or []
+                    if product.get("offer_id")
+                }
+            ),
+        )
     return {
+        "offers": names,
         "total": total,
         "items": [
             {
@@ -279,7 +298,19 @@ async def sync(
     account = account_id()
     start, end = period.bounds(dataset)
     with translate_ozon_errors():
-        return await sync_dataset(session, account, dataset, start, end)
+        try:
+            result = await sync_dataset(session, account, dataset, start, end)
+        except (HTTPException, OzonError, TimeoutError):
+            raise
+        except Exception as exc:
+            logger.exception("Ozon sync %s failed", dataset)
+            raise HTTPException(
+                500,
+                f"Ошибка обработки ответа Ozon ({type(exc).__name__}: {str(exc)[:200]}).",
+            ) from None
+    if dataset == Dataset.PRODUCTS:
+        result["offers"] = await auto_map_offers(session, account)
+    return result
 
 
 @router.post("/stock")
@@ -388,6 +419,18 @@ async def setup(
         "warehouses": [{"id": key, "name": name} for key, name in warehouses],
         "customers": [{"id": key, "name": name} for key, name in customers],
     }
+
+
+class AutoMapRequest(BaseModel):
+    vat_rate: Decimal | None = Field(default=None, ge=0, le=100)
+
+
+@router.post("/offers-auto-map")
+async def auto_map(
+    request: AutoMapRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    return await auto_map_offers(session, account_id(), request.vat_rate)
 
 
 @router.put("/offers/{offer_id:path}")

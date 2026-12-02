@@ -41,6 +41,8 @@ def ozon_mock(monkeypatch):
         assert request.url.host == "api-seller.ozon.ru"
         assert request.headers["Client-Id"] == settings.ozon_client_id
         assert request.headers["Api-Key"] == "test-api-key"
+        if request.url.path == "/v3/product/info/list" and not getattr(handler, "images", False):
+            return httpx.Response(200, json={"items": []})
         return handler(request.url.path, json.loads(request.content))
 
     def configure(func):
@@ -1045,3 +1047,86 @@ async def test_fbs_split_maps_boxes_and_waits_for_each_handoff(
     return_qty = 1
     assert (await async_client.post("/ozon/sync/returns", json={})).status_code == 200
     assert (await async_client.post("/ozon/returns/817/draft")).status_code == 200
+
+
+async def test_offers_are_mapped_by_brand_prefix_and_orders_carry_photos(
+    async_client, ozon_mock, test_session
+):
+    from dz_fastapi.models.autopart import AutoPart
+    from dz_fastapi.models.brand import Brand
+    from dz_fastapi.models.ozon import OzonOfferLink
+    from dz_fastapi.services.ozon_offers import offer_id_for
+
+    toyota = Brand(name="TOYOTA")
+    own = Brand(name="DRAGONZAP")
+    test_session.add_all([toyota, own])
+    await test_session.flush()
+    first = AutoPart(brand_id=toyota.id, oem_number="9034112023", name="Свеча")
+    second = AutoPart(brand_id=own.id, oem_number="B1301150", name="Пружина")
+    test_session.add_all([first, second])
+    await test_session.commit()
+    assert offer_id_for("TOYOTA", "9034-112023") == "TOYOTALEXUS9034112023"
+    assert offer_id_for("DRAGONZAP", "B1301150") == "DRAGONZAPB1301150"
+
+    def handler(path, data):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"offer_id": "TOYOTALEXUS9034112023", "product_id": 1, "stocks": []},
+                        {"offer_id": "DRAGONZAPB1301150", "product_id": 2, "stocks": []},
+                        {"offer_id": "UNKNOWN777", "product_id": 3, "stocks": []},
+                    ],
+                    "cursor": "",
+                },
+            )
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(
+                200,
+                json={
+                    "postings": [
+                        {
+                            "posting_number": "P-1",
+                            "status": "awaiting_packaging",
+                            "products": [
+                                {"sku": 1, "offer_id": "DRAGONZAPB1301150", "quantity": 1}
+                            ],
+                        }
+                    ],
+                    "has_next": False,
+                },
+            )
+        assert path == "/v3/product/info/list"
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "offer_id": "DRAGONZAPB1301150",
+                        "primary_image": ["https://cdn.example/a.jpg"],
+                        "images": ["https://cdn.example/b.jpg"],
+                    }
+                ]
+            },
+        )
+
+    handler.images = True
+    ozon_mock(handler)
+    result = (await async_client.post("/ozon/sync/products", json={})).json()
+    assert result["offers"]["mapped"] == 2
+    assert result["offers"]["unmatched"] == ["UNKNOWN777"]
+    links = {
+        link.offer_id: link.autopart_id
+        for link in (await test_session.scalars(select(OzonOfferLink))).all()
+    }
+    assert links == {
+        "TOYOTALEXUS9034112023": first.id,
+        "DRAGONZAPB1301150": second.id,
+    }
+    await async_client.post("/ozon/sync/fbs", json={})
+    body = (await async_client.get("/ozon/records/fbs")).json()
+    product = body["items"][0]["data"]["products"][0]
+    assert product["images"] == ["https://cdn.example/a.jpg", "https://cdn.example/b.jpg"]
+    assert body["offers"]["DRAGONZAPB1301150"]["brand"] == "DRAGONZAP"
+    assert body["offers"]["DRAGONZAPB1301150"]["oem"] == "B1301150"

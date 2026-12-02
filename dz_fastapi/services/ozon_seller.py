@@ -95,7 +95,9 @@ class OzonSeller:
         body = {"dir": "DESC", "filter": {"since": since, "to": to}, "limit": PAGE_SIZE}
         if dataset == Dataset.FBS:
             body["limit"] = FBS_PAGE_SIZE
-            return await self.paginate("/v4/posting/fbs/list", body, "postings", "cursor")
+            rows = await self.paginate("/v4/posting/fbs/list", body, "postings", "cursor")
+            await self.attach_images(rows)
+            return rows
 
         rows = []
         for page in range(MAX_PAGES):
@@ -103,8 +105,43 @@ class OzonSeller:
             batch = objects(response, "result")
             rows.extend(batch)
             if len(batch) < PAGE_SIZE:
+                await self.attach_images(rows)
                 return rows
         raise OzonError("Слишком много отправлений. Выберите более короткий период.")
+
+    async def attach_images(self, postings: list[dict]) -> None:
+        """Фото товаров для списка заказов. Это справка: сбой не должен ломать загрузку."""
+        offers = sorted(
+            {
+                product["offer_id"]
+                for posting in postings
+                for product in posting.get("products") or []
+                if isinstance(product, dict) and isinstance(product.get("offer_id"), str)
+            }
+        )
+        images: dict[str, list[str]] = {}
+        try:
+            for start in range(0, len(offers), 500):
+                response = await self.post(
+                    "/v3/product/info/list", {"offer_id": offers[start:start + 500]}
+                )
+                for item in response.get("items") or []:
+                    urls = [
+                        url
+                        for key in ("primary_image", "images")
+                        for url in (
+                            item.get(key) if isinstance(item.get(key), list) else [item.get(key)]
+                        )
+                        if isinstance(url, str) and url.startswith("http")
+                    ]
+                    if urls and isinstance(item.get("offer_id"), str):
+                        images[item["offer_id"]] = list(dict.fromkeys(urls))[:10]
+        except OzonError:
+            return
+        for posting in postings:
+            for product in posting.get("products") or []:
+                if isinstance(product, dict) and product.get("offer_id") in images:
+                    product["images"] = images[product["offer_id"]]
 
     async def paginate(
         self,
@@ -436,7 +473,9 @@ def compact_record(dataset: Dataset, item: dict) -> tuple[str, str, dict]:
         if delivery.get("id") is not None:
             payload["delivery_method_id"] = str(delivery["id"])
         payload["products"] = [
-            fields(product, "sku", "offer_id", "name", "quantity", "price", "currency_code")
+            fields(
+                product, "sku", "offer_id", "name", "quantity", "price", "currency_code", "images"
+            )
             for product in objects(item.get("products", []))
         ]
     elif dataset == Dataset.RETURNS:
