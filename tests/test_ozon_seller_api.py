@@ -43,7 +43,7 @@ def ozon_mock(monkeypatch):
         assert request.headers["Api-Key"] == "test-api-key"
         if request.url.path == "/v3/product/info/list" and not getattr(handler, "images", False):
             return httpx.Response(200, json={"items": []})
-        return handler(request.url.path, json.loads(request.content))
+        return handler(request.url.path, json.loads(request.content) if request.content else None)
 
     def configure(func):
         nonlocal handler
@@ -1585,3 +1585,84 @@ async def test_prices_cancel_and_finance_reports(
     assert realization["items"][0]["offer_id"] == "P1"
     turnover = (await async_client.get("/ozon/reports/turnover")).json()
     assert turnover["items"][0]["offer_id"] == "P1" and turnover["items"][0]["idc"] == "12.5"
+
+
+async def test_catalog_archive_photos_supplies_and_actions(
+    async_client, ozon_mock, test_session, monkeypatch
+):
+    from dz_fastapi.models.autopart import AutoPart, Photo
+    from dz_fastapi.models.brand import Brand
+
+    brand = Brand(name="TOYOTA")
+    test_session.add(brand)
+    await test_session.flush()
+    part = AutoPart(brand_id=brand.id, oem_number="9034112023", name="Свеча")
+    test_session.add(part)
+    await test_session.flush()
+    test_session.add(Photo(autopart_id=part.id, url="/uploads/s.jpg"))
+    await test_session.commit()
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [{"offer_id": "TOYOTALEXUS9034112023", "product_id": 7, "stocks": []}],
+                    "cursor": "",
+                },
+            )
+        if path in {"/v1/product/archive", "/v1/product/unarchive"}:
+            return httpx.Response(200, json={"result": True})
+        if path == "/v1/product/pictures/import":
+            return httpx.Response(200, json={"result": {"pictures": [{"url": "x"}]}})
+        if path == "/v3/supply-order/list":
+            return httpx.Response(200, json={"order_ids": [5]})
+        if path == "/v3/supply-order/get":
+            return httpx.Response(
+                200,
+                json={
+                    "orders": [
+                        {
+                            "order_id": 5,
+                            "order_number": "S-5",
+                            "state": "COMPLETED",
+                            "supplies": [{}],
+                        }
+                    ]
+                },
+            )
+        if path == "/v1/actions":
+            assert data is None
+            return httpx.Response(200, json={"result": [{"id": 9, "title": "Акция"}]})
+        if path == "/v1/actions/products/activate":
+            return httpx.Response(200, json={"result": {"product_ids": [7], "rejected": []}})
+        assert path == "/v1/actions/products/deactivate"
+        return httpx.Response(200, json={"result": {"product_ids": [7]}})
+
+    ozon_mock(handler)
+    await async_client.post("/ozon/sync/products", json={})
+    offer = "TOYOTALEXUS9034112023"
+    assert (await async_client.post(f"/ozon/products/{offer}/archive", json={})).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    assert (await async_client.post(f"/ozon/products/{offer}/archive", json={})).json() == {
+        "archived": True
+    }
+    assert sent["/v1/product/archive"] == {"product_id": [7]}
+    await async_client.post(f"/ozon/products/{offer}/archive", json={"archive": False})
+    assert "/v1/product/unarchive" in sent
+    assert (await async_client.post(f"/ozon/photos/{offer}")).json() == {"sent": 1, "pictures": 1}
+    assert sent["/v1/product/pictures/import"]["images"] == [
+        "https://dragonzap.online/uploads/s.jpg"
+    ]
+    assert (await async_client.get("/ozon/supplies")).json()["items"][0]["number"] == "S-5"
+    assert (await async_client.get("/ozon/actions")).json()["items"][0]["title"] == "Акция"
+    body = {"offer_id": offer, "price": "900", "stock": 2}
+    assert (await async_client.post("/ozon/actions/9/activate", json=body)).json() == {
+        "activated": True
+    }
+    assert sent["/v1/actions/products/activate"]["products"][0]["action_price"] == "900.00"
+    assert (await async_client.post("/ozon/actions/9/deactivate", json=body)).json() == {
+        "deactivated": True
+    }

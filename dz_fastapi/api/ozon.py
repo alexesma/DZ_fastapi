@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
-from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.autopart import AutoPart, Photo
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.finance import BankTransaction, BankTxnDirection
 from dz_fastapi.models.inventory import ShipmentPackage, Warehouse
@@ -856,6 +856,169 @@ async def report_turnover(session: AsyncSession = Depends(get_session)):
             for item in items
         ],
     }
+
+
+def require_catalog_writes() -> None:
+    if not settings.ozon_allow_product_writes:
+        raise HTTPException(403, "Изменение каталога Ozon отключено на сервере.")
+
+
+async def product_id_of(session: AsyncSession, account: str, offer_id: str) -> int:
+    record = await get_record(session, account, Dataset.PRODUCTS, offer_id)
+    value = str(record.payload.get("product_id") or "")
+    if not value.isdigit():
+        raise HTTPException(409, "У товара нет идентификатора Ozon. Загрузите товары заново.")
+    return int(value)
+
+
+class ArchiveChange(BaseModel):
+    archive: bool = True
+
+
+@router.post("/products/{offer_id:path}/archive")
+async def archive_product(
+    offer_id: str, change: ArchiveChange, session: AsyncSession = Depends(get_session)
+):
+    require_catalog_writes()
+    account = account_id()
+    product_id = await product_id_of(session, account, offer_id)
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            await client.archive_products([product_id], change.archive)
+    return {"archived": change.archive}
+
+
+@router.post("/photos/{offer_id:path}")
+async def send_photos(offer_id: str, session: AsyncSession = Depends(get_session)):
+    """Заменяет фото товара в Ozon фотографиями привязанной карточки DragonZap."""
+    require_catalog_writes()
+    account = account_id()
+    product_id = await product_id_of(session, account, offer_id)
+    link = await session.scalar(
+        select(OzonOfferLink).where(
+            OzonOfferLink.account_id == account, OzonOfferLink.offer_id == offer_id
+        )
+    )
+    if link is None:
+        raise HTTPException(409, "Сначала сопоставьте товар с номенклатурой DragonZap.")
+    urls = (
+        await session.scalars(
+            select(Photo.url).where(Photo.autopart_id == link.autopart_id).order_by(Photo.id)
+        )
+    ).all()
+    urls = [
+        url if url.startswith("http") else f"https://dragonzap.online/{url.lstrip('/')}"
+        for url in urls
+        if url
+    ][:15]
+    if not urls:
+        raise HTTPException(409, "У карточки DragonZap нет фотографий.")
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            pictures = await client.set_pictures(product_id, urls)
+    return {"sent": len(urls), "pictures": len(pictures)}
+
+
+@router.get("/supplies")
+async def supplies():
+    """Заявки на поставку FBO (чтение)."""
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            orders = await client.supply_orders()
+    return {
+        "items": [
+            {
+                "id": order.get("order_id"),
+                "number": order.get("order_number"),
+                "state": order.get("state"),
+                "created": order.get("created_date"),
+                "supplies": len(order.get("supplies") or []),
+                "warehouse": ((order.get("drop_off_warehouse") or {}).get("name")),
+            }
+            for order in orders
+        ]
+    }
+
+
+@router.get("/actions")
+async def actions():
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.actions()
+    return {
+        "items": [
+            {
+                key: row.get(key)
+                for key in (
+                    "id", "title", "action_type", "date_start", "date_end",
+                    "potential_products_count", "participating_products_count", "is_participating",
+                )
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.get("/actions/{action_id}/products")
+async def action_products(
+    action_id: int,
+    candidates: bool = False,
+    session: AsyncSession = Depends(get_session),
+):
+    account = account_id()
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            rows = await client.action_products(action_id, candidates)
+    offers = {
+        str(record.payload.get("product_id")): record.external_id
+        for record in (
+            await session.scalars(select(OzonRecord).where(*scope(account, Dataset.PRODUCTS)))
+        ).all()
+    }
+    return {"items": [{**row, "offer_id": offers.get(str(row.get("id")))} for row in rows]}
+
+
+class ActionProduct(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    price: Decimal | None = Field(default=None, gt=0, lt=10**9)
+    stock: int = Field(default=0, ge=0, le=2**31 - 1)
+
+
+@router.post("/actions/{action_id}/activate")
+async def activate_action(
+    action_id: int, item: ActionProduct, session: AsyncSession = Depends(get_session)
+):
+    require_catalog_writes()
+    if item.price is None:
+        raise HTTPException(422, "Укажите цену по акции.")
+    account = account_id()
+    product_id = await product_id_of(session, account, item.offer_id)
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            result = await client.activate_action_product(
+                action_id, product_id, str(item.price.quantize(Decimal("0.01"))), item.stock
+            )
+    if product_id not in (result.get("product_ids") or []):
+        reasons = "; ".join(
+            str(row.get("reason")) for row in result.get("rejected") or [] if isinstance(row, dict)
+        )
+        raise HTTPException(422, f"Ozon не добавил товар в акцию. {reasons}".strip())
+    return {"activated": True}
+
+
+@router.post("/actions/{action_id}/deactivate")
+async def deactivate_action(
+    action_id: int, item: ActionProduct, session: AsyncSession = Depends(get_session)
+):
+    require_catalog_writes()
+    account = account_id()
+    product_id = await product_id_of(session, account, item.offer_id)
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            result = await client.deactivate_action_product(action_id, product_id)
+    if product_id not in (result.get("product_ids") or []):
+        raise HTTPException(422, "Ozon не убрал товар из акции.")
+    return {"deactivated": True}
 
 
 class KitComponent(BaseModel):

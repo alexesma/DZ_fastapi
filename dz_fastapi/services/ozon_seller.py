@@ -63,9 +63,14 @@ class OzonSeller:
     def __init__(self, http: httpx.AsyncClient):
         self.http = http
 
-    async def request(self, path: str, payload: dict) -> httpx.Response:
+    async def request(
+        self, path: str, payload: dict | None, method: str = "POST"
+    ) -> httpx.Response:
         try:
-            response = await self.http.post(path, json=payload)
+            if method == "GET":
+                response = await self.http.get(path)
+            else:
+                response = await self.http.post(path, json=payload)
             response.raise_for_status()
             return response
         except httpx.HTTPStatusError as exc:
@@ -78,8 +83,8 @@ class OzonSeller:
         except (httpx.RequestError, ValueError):
             raise OzonError("Ответ Ozon не получен или повреждён.") from None
 
-    async def post(self, path: str, payload: dict) -> dict:
-        response = await self.request(path, payload)
+    async def post(self, path: str, payload: dict | None, method: str = "POST") -> dict:
+        response = await self.request(path, payload, method)
         try:
             data = response.json(parse_float=str)
         except ValueError:
@@ -407,6 +412,71 @@ class OzonSeller:
     async def analytics_stocks(self, skus: list[int]) -> list[dict]:
         response = await self.post("/v1/analytics/stocks", {"skus": [str(sku) for sku in skus]})
         return objects(response, "items")
+
+    async def archive_products(self, product_ids: list[int], archive: bool) -> None:
+        path = "/v1/product/archive" if archive else "/v1/product/unarchive"
+        response = await self.post(path, {"product_id": product_ids})
+        if response.get("result") is not True:
+            raise OzonError("Ozon не подтвердил изменение архива товара.")
+
+    async def set_pictures(self, product_id: int, images: list[str]) -> list[dict]:
+        response = await self.post(
+            "/v1/product/pictures/import",
+            {"product_id": product_id, "images": images, "images360": [], "color_image": ""},
+        )
+        result = response.get("result")
+        return objects(result, "pictures") if isinstance(result, dict) else []
+
+    async def supply_orders(self) -> list[dict]:
+        states = [
+            "DATA_FILLING", "READY_TO_SUPPLY", "ACCEPTED_AT_SUPPLY_WAREHOUSE", "IN_TRANSIT",
+            "ACCEPTANCE_AT_STORAGE_WAREHOUSE", "REPORTS_CONFIRMATION_AWAITING", "REPORT_REJECTED",
+            "COMPLETED", "REJECTED_AT_SUPPLY_WAREHOUSE", "CANCELLED", "OVERDUE",
+        ]
+        listing = await self.post(
+            "/v3/supply-order/list",
+            {
+                "filter": {"states": states},
+                "last_id": "",
+                "limit": 50,
+                "sort_by": "ORDER_CREATION",
+                "sort_dir": "DESC",
+            },
+        )
+        ids = [item for item in listing.get("order_ids") or [] if isinstance(item, (int, str))]
+        if not ids:
+            return []
+        details = await self.post("/v3/supply-order/get", {"order_ids": ids[:50]})
+        return objects(details, "orders")
+
+    async def actions(self) -> list[dict]:
+        response = await self.post("/v1/actions", None, method="GET")
+        return objects(response, "result")
+
+    async def action_products(self, action_id: int, candidates: bool) -> list[dict]:
+        path = "/v1/actions/candidates" if candidates else "/v1/actions/products"
+        response = await self.post(path, {"action_id": action_id, "limit": 100, "offset": 0})
+        result = response.get("result")
+        return objects(result, "products") if isinstance(result, dict) else []
+
+    async def activate_action_product(
+        self, action_id: int, product_id: int, price: str, stock: int
+    ) -> dict:
+        response = await self.post(
+            "/v1/actions/products/activate",
+            {
+                "action_id": action_id,
+                "products": [{"product_id": product_id, "action_price": price, "stock": stock}],
+            },
+        )
+        return response.get("result") or {}
+
+    async def deactivate_action_product(self, action_id: int, product_id: int) -> dict:
+        response = await self.post(
+            "/v1/actions/products/deactivate",
+            {"action_id": action_id, "product_ids": [product_id]},
+        )
+        return response.get("result") or {}
 
     async def product_card(self, offer_id: str) -> dict:
         """Карточка товара Ozon: название, фото, габариты. Габариты — по возможности."""
