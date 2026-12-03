@@ -38,9 +38,8 @@ async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> in
         counts = []
         for part_id, per_kit in kit:
             free = await part_available(session, part_id, warehouse_id)
-            if free is None:
-                return None
-            counts.append(free // per_kit)
+            # Нет учёта по детали — набор собрать нельзя, остаток 0 (снимаем с продажи).
+            counts.append((free or 0) // per_kit)
         return min(counts)
     return await part_available(session, autopart_id, warehouse_id)
 

@@ -1941,3 +1941,52 @@ async def test_report_code_polling_not_found_and_big_ids(async_client, ozon_mock
     assert ids[0]["id"] == "165801770108455468"
     chat = (await async_client.get("/ozon/chats")).json()["items"][0]
     assert chat["chat_id"] == "c9" and chat["unread_count"] == 3
+
+
+async def test_kit_composition_stock_and_removal_when_part_missing(
+    async_client, test_session, created_storage, monkeypatch
+):
+    from dz_fastapi.models.autopart import AutoPart
+    from dz_fastapi.models.brand import Brand
+    from dz_fastapi.services.ozon_auto_stock import available_for_ozon
+
+    warehouse = Warehouse(name="KIT stock")
+    brand = Brand(name="SET")
+    test_session.add_all([warehouse, brand])
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    parts = [AutoPart(brand_id=brand.id, oem_number=f"P{i}", name=f"Деталь {i}") for i in range(3)]
+    test_session.add_all(parts)
+    await test_session.flush()
+    first, second, kit = parts
+    test_session.add(
+        StockByLocation(autopart_id=first.id, storage_location_id=created_storage.id, quantity=9)
+    )
+    await test_session.commit()
+    monkeypatch.setattr(settings, "ozon_fbs_warehouse_id", warehouse.id)
+
+    body = {
+        "components": [
+            {"autopart_id": first.id, "quantity": 2},
+            {"autopart_id": second.id, "quantity": 1},
+        ]
+    }
+    assert (await async_client.put(f"/ozon/kits/{kit.id}", json=body)).json() == {"saved": True}
+    got = (await async_client.get(f"/ozon/kits/{kit.id}")).json()
+    assert got["available"] == 0  # у второй детали нет учёта: набор снят с продажи
+    assert [c["kits"] for c in got["components"]] == [4, 0]
+    assert got["components"][0]["oem"] == "P0" and got["components"][0]["brand"] == "SET"
+    assert await available_for_ozon(test_session, kit.id, warehouse.id) == 0
+
+    test_session.add(
+        StockByLocation(autopart_id=second.id, storage_location_id=created_storage.id, quantity=3)
+    )
+    await test_session.commit()
+    assert (await async_client.get(f"/ozon/kits/{kit.id}")).json()["available"] == 3
+    assert await available_for_ozon(test_session, kit.id, warehouse.id) == 3
+
+    assert (await async_client.delete(f"/ozon/kits/{kit.id}")).json() == {"cleared": True}
+    assert (await async_client.get(f"/ozon/kits/{kit.id}")).json() == {
+        "components": [],
+        "available": None,
+    }

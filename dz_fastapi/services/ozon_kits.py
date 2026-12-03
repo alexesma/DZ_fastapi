@@ -31,6 +31,12 @@ async def kit_components(session: AsyncSession, kit_id: int) -> list[tuple[int, 
     return [(part_id, int(quantity)) for part_id, quantity in rows]
 
 
+async def clear_components(session: AsyncSession, kit_id: int) -> None:
+    await session.execute(
+        delete(AutoPartKitComponent).where(AutoPartKitComponent.kit_autopart_id == kit_id)
+    )
+
+
 async def set_components(
     session: AsyncSession, kit_id: int, items: list[tuple[int, int]]
 ) -> None:

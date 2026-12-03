@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.config import settings
@@ -31,7 +32,7 @@ from dz_fastapi.models.ozon import (
 from dz_fastapi.models.partner import Customer
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
-from dz_fastapi.services.ozon_auto_stock import invalidate_stock_publication
+from dz_fastapi.services.ozon_auto_stock import invalidate_stock_publication, part_available
 from dz_fastapi.services.ozon_automation import auto_fbs_ready
 from dz_fastapi.services.ozon_catalog import build_item, draft, find_types
 from dz_fastapi.services.ozon_fulfillment import (
@@ -43,7 +44,12 @@ from dz_fastapi.services.ozon_fulfillment import (
     import_posting,
     make_draft,
 )
-from dz_fastapi.services.ozon_kits import create_kit_card, kit_components, set_components
+from dz_fastapi.services.ozon_kits import (
+    clear_components,
+    create_kit_card,
+    kit_components,
+    set_components,
+)
 from dz_fastapi.services.ozon_offers import auto_map_offers, offer_names, suggest_parts
 from dz_fastapi.services.ozon_operations import (
     assemble_fbs,
@@ -1535,8 +1541,48 @@ class OfferCard(KitComposition):
 
 @router.get("/kits/{autopart_id}")
 async def get_kit(autopart_id: int, session: AsyncSession = Depends(get_session)):
+    """Состав набора и сколько наборов можно собрать из свободных остатков."""
     rows = await kit_components(session, autopart_id)
-    return {"components": [{"autopart_id": part, "quantity": qty} for part, qty in rows]}
+    if not rows:
+        return {"components": [], "available": None}
+    parts = {
+        part.id: part
+        for part in (
+            await session.scalars(
+                select(AutoPart)
+                .options(selectinload(AutoPart.brand))
+                .where(AutoPart.id.in_([part for part, _ in rows]))
+            )
+        ).all()
+    }
+    warehouse_id = settings.ozon_fbs_warehouse_id
+    components = []
+    for part_id, quantity in rows:
+        part = parts.get(part_id)
+        free = await part_available(session, part_id, warehouse_id) if warehouse_id else None
+        components.append(
+            {
+                "autopart_id": part_id,
+                "quantity": quantity,
+                "brand": part.brand.name if part and part.brand else None,
+                "oem": part.oem_number if part else None,
+                "name": part.name if part else None,
+                "free": free,
+                "kits": (free or 0) // quantity,
+            }
+        )
+    return {
+        "components": components,
+        "available": min(item["kits"] for item in components) if warehouse_id else None,
+    }
+
+
+@router.delete("/kits/{autopart_id}")
+async def delete_kit(autopart_id: int, session: AsyncSession = Depends(get_session)):
+    """Убирает состав: карточка снова обычная деталь."""
+    await clear_components(session, autopart_id)
+    await session.commit()
+    return {"cleared": True}
 
 
 @router.put("/kits/{autopart_id}")
