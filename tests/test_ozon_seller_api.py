@@ -1873,3 +1873,20 @@ async def test_finance_extras_discounts_and_cancellations(async_client, ozon_moc
     assert sent["/v1/actions/discounts-task/decline"]["tasks"][0]["seller_comment"] == "нет"
     await post("/ozon/cancellations/8/reject", json=decline)
     assert sent["/v2/conditional-cancellation/reject"] == {"cancellation_id": 8, "comment": "нет"}
+
+
+async def test_seller_info_and_fbo_warehouses(async_client, ozon_mock):
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        if path == "/v1/seller/info":
+            return httpx.Response(200, json={"company": {"name": "ИП"}})
+        return httpx.Response(200, json={"search": [{"name": "Хоругвино"}]})
+
+    ozon_mock(handler)
+    info = (await async_client.get("/ozon/seller-info")).json()
+    assert info["data"]["company"]["name"] == "ИП"
+    found = await async_client.get("/ozon/fbo-warehouses", params={"search": "Хор"})
+    assert found.json()["data"]["search"][0]["name"] == "Хоругвино"
+    assert sent["/v1/warehouse/fbo/list"]["search"] == "Хор"

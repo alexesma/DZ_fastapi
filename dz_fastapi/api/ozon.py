@@ -1286,6 +1286,21 @@ async def realization_postings(
     )
 
 
+@router.get("/seller-info")
+async def seller_info():
+    return await raw_section("/v1/seller/info", {})
+
+
+@router.get("/fbo-warehouses")
+async def fbo_warehouses(search: str = Query("", max_length=100)):
+    """Склады Ozon для FBO (поиск по названию или адресу)."""
+    body = {
+        "filter_by_supply_type": ["CREATE_TYPE_DIRECT", "CREATE_TYPE_CROSSDOCK"],
+        "search": search.strip(),
+    }
+    return await raw_section("/v1/warehouse/fbo/list", body)
+
+
 @router.get("/product-limits")
 async def product_limits():
     return await raw_section("/v1/product/info/limit", {})
