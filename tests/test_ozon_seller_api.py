@@ -1442,3 +1442,146 @@ async def test_ozon_legal_entity_is_a_second_company_profile(
     assert len(rows) == 2
     bad = await async_client.put("/ozon/legal-entity", json={**body, "inn": "123"})
     assert bad.status_code == 422
+
+
+async def test_prices_cancel_and_finance_reports(
+    async_client, ozon_mock, test_session, monkeypatch
+):
+    calls = []
+
+    def handler(path, data):
+        calls.append((path, data))
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"offer_id": "P1", "product_id": 1, "stocks": [{"sku": 555, "present": 3}]}
+                    ],
+                    "cursor": "",
+                },
+            )
+        if path == "/v5/product/info/prices":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "offer_id": "P1",
+                            "product_id": 1,
+                            "price": {"price": "1000.00", "old_price": "0", "min_price": "800"},
+                        }
+                    ]
+                },
+            )
+        if path == "/v1/product/import/prices":
+            ok = data["prices"][0]["price"] == "1100.00"
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "offer_id": "P1",
+                            "updated": ok,
+                            "errors": [] if ok else [{"code": "X", "message": "плохо"}],
+                        }
+                    ]
+                },
+            )
+        if path == "/v2/posting/fbs/cancel-reason/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "id": 352,
+                            "title": "Товар закончился",
+                            "is_available_for_cancellation": True,
+                        },
+                        {"id": 1, "title": "Скрытая", "is_available_for_cancellation": False},
+                    ]
+                },
+            )
+        if path == "/v2/posting/fbs/cancel":
+            return httpx.Response(200, json={"result": True})
+        if path == "/v3/posting/fbs/get":
+            return httpx.Response(
+                200, json={"result": {"posting_number": "C-1", "status": "cancelled"}}
+            )
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(
+                200,
+                json={
+                    "postings": [{"posting_number": "C-1", "status": "awaiting_packaging"}],
+                    "has_next": False,
+                },
+            )
+        if path == "/v3/finance/transaction/list":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "operations": [
+                            {
+                                "operation_date": "2026-12-01 10:00:00",
+                                "operation_type_name": "Доставка",
+                                "amount": -5.5,
+                                "posting": {"posting_number": "C-1"},
+                            }
+                        ],
+                        "page_count": 1,
+                        "row_count": 1,
+                    }
+                },
+            )
+        if path == "/v3/finance/transaction/totals":
+            return httpx.Response(200, json={"result": {"accruals_for_sale": 10.5}})
+        if path == "/v2/finance/realization":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "header": {"doc_date": "2026-11-30"},
+                        "rows": [{"row_number": 1, "item": {"name": "Т", "offer_id": "P1"}}],
+                    }
+                },
+            )
+        assert path == "/v1/analytics/stocks"
+        return httpx.Response(
+            200,
+            json={"items": [{"sku": 555, "name": "Т", "available_stock_count": 3, "idc": 12.5}]},
+        )
+
+    ozon_mock(handler)
+    for dataset in ("products", "fbs"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    prices = (await async_client.get("/ozon/prices?offer_ids=P1")).json()["items"]
+    assert prices[0]["price"] == "1000.00"
+    body = {"offer_id": "P1", "price": "1100.00"}
+    assert (await async_client.post("/ozon/prices", json=body)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    assert (await async_client.post("/ozon/prices", json=body)).json() == {"updated": True}
+    refused = await async_client.post("/ozon/prices", json={**body, "price": "1200.00"})
+    assert refused.status_code == 422 and "плохо" in refused.json()["detail"]
+    reasons = (await async_client.get("/ozon/cancel-reasons")).json()["items"]
+    assert reasons == [{"id": 352, "title": "Товар закончился"}]
+    cancel = {"reason_id": 352, "message": ""}
+    assert (await async_client.post("/ozon/fbs/C-1/cancel", json=cancel)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_fbs_assembly", True)
+    assert (await async_client.post("/ozon/fbs/C-1/cancel", json=cancel)).json() == {
+        "status": "cancelled"
+    }
+    today = datetime.now(MOSCOW).date().isoformat()
+    report = (
+        await async_client.get(f"/ozon/reports/transactions?date_from={today}&date_to={today}")
+    ).json()
+    assert report["items"][0]["posting_number"] == "C-1"
+    assert report["totals"]["accruals_for_sale"] == "10.5"
+    too_long = await async_client.get(
+        "/ozon/reports/transactions?date_from=2020-01-01&date_to=2020-03-01"
+    )
+    assert too_long.status_code == 422
+    realization = (await async_client.get("/ozon/reports/realization?month=11&year=2026")).json()
+    assert realization["items"][0]["offer_id"] == "P1"
+    turnover = (await async_client.get("/ozon/reports/turnover")).json()
+    assert turnover["items"][0]["offer_id"] == "P1" and turnover["items"][0]["idc"] == "12.5"

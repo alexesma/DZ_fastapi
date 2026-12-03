@@ -336,6 +336,78 @@ class OzonSeller:
         response = await self.post("/v1/product/import/info", {"task_id": task_id})
         return objects(response.get("result") or {}, "items")
 
+    async def product_prices(self, offer_ids: list[str]) -> list[dict]:
+        response = await self.post(
+            "/v5/product/info/prices",
+            {"filter": {"offer_id": offer_ids, "visibility": "ALL"}, "limit": len(offer_ids)},
+        )
+        return objects(response, "items")
+
+    async def set_prices(self, items: list[dict]) -> list[dict]:
+        response = await self.post("/v1/product/import/prices", {"prices": items})
+        return objects(response, "result")
+
+    async def cancel_reasons(self) -> list[dict]:
+        response = await self.post("/v2/posting/fbs/cancel-reason/list", {})
+        return objects(response, "result")
+
+    async def cancel_posting(self, number: str, reason_id: int, message: str) -> None:
+        response = await self.post(
+            "/v2/posting/fbs/cancel",
+            {
+                "posting_number": number,
+                "cancel_reason_id": reason_id,
+                "cancel_reason_message": message,
+            },
+        )
+        if response.get("result") is not True:
+            raise OzonError("Ozon не подтвердил отмену отправления.")
+
+    async def transactions(self, start: date, end: date, page: int) -> dict:
+        response = await self.post(
+            "/v3/finance/transaction/list",
+            {
+                "filter": {
+                    "date": {"from": utc_boundary(start), "to": utc_boundary(end, end=True)},
+                    "transaction_type": "all",
+                },
+                "page": page,
+                "page_size": 100,
+            },
+        )
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise OzonError("Ozon вернул ответ неожиданного формата.")
+        return {
+            "operations": objects(result, "operations"),
+            "page_count": result.get("page_count"),
+            "row_count": result.get("row_count"),
+        }
+
+    async def transaction_totals(self, start: date, end: date) -> dict:
+        response = await self.post(
+            "/v3/finance/transaction/totals",
+            {
+                "date": {"from": utc_boundary(start), "to": utc_boundary(end, end=True)},
+                "transaction_type": "all",
+            },
+        )
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise OzonError("Ozon вернул ответ неожиданного формата.")
+        return result
+
+    async def realization(self, month: int, year: int) -> dict:
+        response = await self.post("/v2/finance/realization", {"month": month, "year": year})
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise OzonError("Ozon вернул ответ неожиданного формата.")
+        return {"header": result.get("header") or {}, "rows": objects(result, "rows")}
+
+    async def analytics_stocks(self, skus: list[int]) -> list[dict]:
+        response = await self.post("/v1/analytics/stocks", {"skus": [str(sku) for sku in skus]})
+        return objects(response, "items")
+
     async def product_card(self, offer_id: str) -> dict:
         """Карточка товара Ozon: название, фото, габариты. Габариты — по возможности."""
         response = await self.post("/v3/product/info/list", {"offer_id": [offer_id]})

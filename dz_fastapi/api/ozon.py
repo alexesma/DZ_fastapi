@@ -652,6 +652,212 @@ async def put_legal_entity(
     return {"legal_entity": legal_entity_data(row)}
 
 
+class PriceChange(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    price: Decimal = Field(gt=0, lt=10**9)
+    old_price: Decimal | None = Field(default=None, ge=0, lt=10**9)
+    min_price: Decimal | None = Field(default=None, gt=0, lt=10**9)
+
+
+@router.get("/prices")
+async def current_prices(offer_ids: list[str] = Query(min_length=1, max_length=100)):
+    """Текущие цены в Ozon и наши розничные цены для сравнения."""
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.product_prices(offer_ids)
+    return {
+        "items": [
+            {
+                "offer_id": row.get("offer_id"),
+                "product_id": row.get("product_id"),
+                "price": (row.get("price") or {}).get("price"),
+                "old_price": (row.get("price") or {}).get("old_price"),
+                "min_price": (row.get("price") or {}).get("min_price"),
+                "net_price": (row.get("price") or {}).get("net_price"),
+                "currency_code": (row.get("price") or {}).get("currency_code"),
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.post("/prices")
+async def change_price(change: PriceChange, session: AsyncSession = Depends(get_session)):
+    if not settings.ozon_allow_product_writes:
+        raise HTTPException(403, "Изменение цен Ozon отключено на сервере.")
+    account = account_id()
+    await get_record(session, account, Dataset.PRODUCTS, change.offer_id)
+    cents = Decimal("0.01")
+    item = {
+        "offer_id": change.offer_id,
+        "currency_code": "RUB",
+        "price": str(change.price.quantize(cents)),
+        "old_price": str((change.old_price or Decimal(0)).quantize(cents)),
+        "auto_action_enabled": "UNKNOWN",
+        "price_strategy_enabled": "UNKNOWN",
+    }
+    if change.min_price is not None:
+        item["min_price"] = str(change.min_price.quantize(cents))
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            rows = await client.set_prices([item])
+    if not rows or not rows[0].get("updated"):
+        errors = (rows[0].get("errors") if rows else None) or []
+        text = "; ".join(str(e.get("message") or e.get("code")) for e in errors)
+        raise HTTPException(422, f"Ozon не принял цену. {text}".strip())
+    return {"updated": True}
+
+
+class PostingCancel(BaseModel):
+    reason_id: int = Field(gt=0)
+    message: str = Field(default="", max_length=255)
+
+
+@router.get("/cancel-reasons")
+async def cancel_reasons():
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.cancel_reasons()
+    return {
+        "items": [
+            {"id": row.get("id"), "title": row.get("title")}
+            for row in rows
+            if row.get("is_available_for_cancellation", True)
+        ]
+    }
+
+
+@router.post("/fbs/{number}/cancel")
+async def cancel_posting(
+    number: str,
+    cancel: PostingCancel,
+    session: AsyncSession = Depends(get_session),
+):
+    """Отмена отправления в Ozon продавцом. Остаётся вне нашей складской цепочки."""
+    if not settings.ozon_allow_fbs_assembly:
+        raise HTTPException(403, "Операции FBS в Ozon отключены на сервере.")
+    account = account_id()
+    record = await get_record(session, account, Dataset.FBS, number)
+    if record.status not in {"awaiting_packaging", "awaiting_deliver"}:
+        raise HTTPException(409, "В этом статусе отправление нельзя отменить.")
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            await client.cancel_posting(number, cancel.reason_id, cancel.message)
+            remote = await client.posting_detail(number)
+    if isinstance(remote.get("status"), str):
+        record.status = remote["status"][:128]
+        record.synced_at = datetime.now(timezone.utc)
+    await session.commit()
+    return {"status": record.status}
+
+
+def report_period(date_from: date, date_to: date) -> tuple[date, date]:
+    today = datetime.now(MOSCOW).date()
+    if date_from > date_to or date_to > today or (date_to - date_from).days >= 31:
+        raise HTTPException(422, "Укажите период до 31 дня, не позднее сегодня.")
+    return date_from, date_to
+
+
+@router.get("/reports/transactions")
+async def report_transactions(
+    date_from: date,
+    date_to: date,
+    page: int = Query(1, ge=1, le=1000),
+):
+    start, end = report_period(date_from, date_to)
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            data = await client.transactions(start, end, page)
+            totals = await client.transaction_totals(start, end) if page == 1 else None
+    return {
+        "page_count": data["page_count"],
+        "row_count": data["row_count"],
+        "totals": totals,
+        "items": [
+            {
+                "date": row.get("operation_date"),
+                "type": row.get("operation_type_name") or row.get("operation_type"),
+                "posting_number": (row.get("posting") or {}).get("posting_number"),
+                "amount": row.get("amount"),
+                "accruals_for_sale": row.get("accruals_for_sale"),
+                "commission": row.get("sale_commission"),
+                "delivery": row.get("delivery_charge"),
+                "return_delivery": row.get("return_delivery_charge"),
+            }
+            for row in data["operations"]
+        ],
+    }
+
+
+@router.get("/reports/realization")
+async def report_realization(month: int = Query(ge=1, le=12), year: int = Query(ge=2020, le=2100)):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            data = await client.realization(month, year)
+    return {
+        "header": data["header"],
+        "items": [
+            {
+                "row_number": row.get("row_number"),
+                "name": (row.get("item") or {}).get("name"),
+                "offer_id": (row.get("item") or {}).get("offer_id"),
+                "sku": (row.get("item") or {}).get("sku"),
+                "price": row.get("seller_price_per_instance"),
+                "sale": row.get("delivery_commission"),
+                "return": row.get("return_commission"),
+            }
+            for row in data["rows"]
+        ],
+    }
+
+
+def sku_number(item: dict) -> int | None:
+    value = str(item.get("sku") or "")
+    return int(value) if value.isdigit() else None
+
+
+@router.get("/reports/turnover")
+async def report_turnover(session: AsyncSession = Depends(get_session)):
+    """Остатки и оборачиваемость Ozon по SKU загруженных товаров (первые 100)."""
+    account = account_id()
+    rows = (
+        await session.scalars(
+            select(OzonRecord)
+            .where(*scope(account, Dataset.PRODUCTS))
+            .order_by(OzonRecord.external_id)
+        )
+    ).all()
+    skus = {}
+    for row in rows:
+        for stock in row.payload.get("stocks") or []:
+            sku = stock.get("sku")
+            if str(sku or "").isdigit():
+                skus[int(sku)] = row.external_id
+    chosen = list(skus)[:100]
+    if not chosen:
+        raise HTTPException(409, "Сначала загрузите товары на вкладке «Товары и остатки».")
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            items = await client.analytics_stocks(chosen)
+    return {
+        "total_skus": len(skus),
+        "items": [
+            {
+                "sku": item.get("sku"),
+                "offer_id": item.get("offer_id") or skus.get(sku_number(item)),
+                "name": item.get("name"),
+                "warehouse": item.get("warehouse_name"),
+                "available": item.get("available_stock_count"),
+                "transit": item.get("transit_stock_count"),
+                "ads": item.get("ads"),
+                "idc": item.get("idc"),
+                "turnover_grade": item.get("turnover_grade"),
+            }
+            for item in items
+        ],
+    }
+
+
 class KitComponent(BaseModel):
     autopart_id: int = Field(gt=0)
     quantity: int = Field(gt=0, le=1000)
