@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from dz_fastapi.core.config import settings
 from dz_fastapi.main import app
-from dz_fastapi.models.finance import BankStatement, BankTransaction, BankTxnDirection
+from dz_fastapi.models.finance import BankAccount, BankStatement, BankTransaction, BankTxnDirection
 from dz_fastapi.models.inventory import (
     MarkingCodeStatus,
     ProductMarkingCode,
@@ -22,7 +22,9 @@ from dz_fastapi.models.inventory import (
 )
 from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
 from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
+from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
+from dz_fastapi.services.bank_statement_parser import parse_1c_exchange
 from dz_fastapi.services.ozon_automation import run_ozon_fbs_task, run_ozon_stock_task
 from dz_fastapi.services.ozon_carriage import process_carriage
 from dz_fastapi.services.ozon_seller import MOSCOW, finance_entries
@@ -148,6 +150,10 @@ async def test_stock_write_requires_flag_and_audits_confirmation(
     ozon_mock(handler)
     for dataset in ("products", "warehouses"):
         assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    warehouses = await async_client.get("/ozon/records/warehouses?q=mai")
+    assert [row["id"] for row in warehouses.json()["items"]] == [change["warehouse_id"]]
+    exact = await async_client.get("/ozon/records/warehouses?q=mai&exact=true")
+    assert exact.json()["total"] == 0
     assert (await async_client.post("/ozon/stock", json=change)).status_code == 502
     confirmed = True
     assert (await async_client.post("/ozon/stock", json=change)).json() == {"updated": True}
@@ -585,11 +591,15 @@ async def test_payout_link_checks_bank_payment_and_report_changes(
     for _ in range(2):
         assert (await async_client.post(f"{root}/match", json=params)).status_code == 200
     assert (await async_client.get(f"{root}/candidates?payer_inn=1234567890")).json() == []
+    clear = f"{root}/match?transaction_id={txn.id}"
+    assert (await async_client.delete(clear)).status_code == 409
     amount = "102.01"
     assert (await async_client.post("/ozon/sync/cash-flow", json={})).status_code == 200
     assert (await async_client.post(f"{root}/match", json=params)).status_code == 409
     rows = (await async_client.get("/ozon/records/cash-flow")).json()["items"]
     assert rows[0]["workflow"]["0"]["changed"] is True
+    assert (await async_client.delete(clear)).json() == {"cleared": True}
+    assert (await async_client.delete(clear)).json() == {"cleared": False}
 
 
 async def test_auto_fbs_import_requires_matching_remote_warehouse(
@@ -1512,26 +1522,6 @@ async def test_prices_cancel_and_finance_reports(
                     "has_next": False,
                 },
             )
-        if path == "/v3/finance/transaction/list":
-            return httpx.Response(
-                200,
-                json={
-                    "result": {
-                        "operations": [
-                            {
-                                "operation_date": "2026-12-01 10:00:00",
-                                "operation_type_name": "Доставка",
-                                "amount": -5.5,
-                                "posting": {"posting_number": "C-1"},
-                            }
-                        ],
-                        "page_count": 1,
-                        "row_count": 1,
-                    }
-                },
-            )
-        if path == "/v3/finance/transaction/totals":
-            return httpx.Response(200, json={"result": {"accruals_for_sale": 10.5}})
         if path == "/v2/finance/realization":
             return httpx.Response(
                 200,
@@ -1567,20 +1557,15 @@ async def test_prices_cancel_and_finance_reports(
     assert (await async_client.post("/ozon/fbs/C-1/cancel", json=cancel)).json() == {
         "status": "cancelled"
     }
-    today = datetime.now(MOSCOW).date().isoformat()
-    report = (
-        await async_client.get(f"/ozon/reports/transactions?date_from={today}&date_to={today}")
-    ).json()
-    assert report["items"][0]["posting_number"] == "C-1"
-    assert report["totals"]["accruals_for_sale"] == "10.5"
-    too_long = await async_client.get(
-        "/ozon/reports/transactions?date_from=2020-01-01&date_to=2020-03-01"
-    )
-    assert too_long.status_code == 422
+    legacy_report = await async_client.get("/ozon/reports/transactions")
+    assert legacy_report.status_code == 410 and "Начисления" in legacy_report.json()["detail"]
     realization = (await async_client.get("/ozon/reports/realization?month=11&year=2026")).json()
     assert realization["items"][0]["offer_id"] == "P1"
     turnover = (await async_client.get("/ozon/reports/turnover")).json()
     assert turnover["items"][0]["offer_id"] == "P1" and turnover["items"][0]["idc"] == "12.5"
+    assert turnover["loaded_skus"] == 1
+    empty_turnover = (await async_client.get("/ozon/reports/turnover?offset=100")).json()
+    assert empty_turnover == {"total_skus": 1, "offset": 100, "loaded_skus": 0, "items": []}
 
 
 async def test_catalog_archive_photos_supplies_and_actions(
@@ -1747,13 +1732,23 @@ async def test_report_creation_and_rfbs_returns(async_client, ozon_mock, monkeyp
             )
         if path == "/v1/report/info":
             return httpx.Response(200, json={"result": {"code": "abc", "file": "https://f"}})
+        if path == "/v2/returns/rfbs/get":
+            return httpx.Response(
+                200,
+                json={
+                    "returns": {
+                        "available_actions": [{"action": {"id": -1, "name": "Отклонить"}}],
+                        "rejection_reason": [{"id": 5, "name": "Причина"}],
+                    }
+                },
+            )
         if path == "/v2/returns/rfbs/list":
             return httpx.Response(
                 200,
                 json={
                     "returns": [
                         {
-                            "return_id": 4,
+                            "return_id": 9007199254740993,
                             "posting_number": "P-1",
                             "state": {"state_name": "Новый"},
                         }
@@ -1773,17 +1768,23 @@ async def test_report_creation_and_rfbs_returns(async_client, ozon_mock, monkeyp
     assert (await async_client.get("/ozon/reports/files")).json()["items"][0]["status"] == "success"
     assert (await async_client.get("/ozon/reports/files/abc")).json()["file"] == "https://f"
     rows = (await async_client.get("/ozon/rfbs-returns")).json()["items"]
-    assert rows[0]["state"] == "Новый" and rows[0]["id"] == 4
-    assert (await async_client.post("/ozon/rfbs-returns/4/receive", json={})).status_code == 403
+    return_id = "9007199254740993"
+    assert rows[0]["state"] == "Новый" and rows[0]["id"] == return_id
+    url = f"/ozon/rfbs-returns/{return_id}"
+    assert (await async_client.get(f"{url}")).json()["actions"] == [{"id": -1, "name": "Отклонить"}]
+    assert (await async_client.post(f"{url}/action", json={"id": -1})).status_code == 403
     monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
-    assert (await async_client.post("/ozon/rfbs-returns/4/receive", json={})).json() == {
-        "done": "receive"
-    }
-    assert sent["/v2/returns/rfbs/receive-return"] == {"return_id": 4}
-    assert (await async_client.post("/ozon/rfbs-returns/4/reject", json={})).status_code == 422
-    refund = {"refund_amount": "100"}
-    await async_client.post("/ozon/rfbs-returns/4/money", json=refund)
-    assert sent["/v2/returns/rfbs/return-money"]["return_for_back_way_sum"]["price"] == "100"
+    assert (await async_client.post(f"{url}/action", json={"id": 1020})).status_code == 409
+    assert (await async_client.post(f"{url}/action", json={"id": -1})).status_code == 422
+    upstream = "/v1/returns/rfbs/action/set"
+    assert upstream not in sent
+    decision = {"id": -1, "rejection_reason_id": 5, "comment": " Причина отказа "}
+    assert (await async_client.post(f"{url}/action", json=decision)).json() == {"done": -1}
+    assert sent[upstream] == {**decision, "return_id": int(return_id), "comment": "Причина отказа"}
+    page = (await async_client.get("/ozon/rfbs-returns?limit=1")).json()
+    assert page["next_id"] == return_id
+    await async_client.get(f"/ozon/rfbs-returns?last_id={return_id}")
+    assert sent["/v2/returns/rfbs/list"]["last_id"] == int(return_id)
 
 
 async def test_premium_sections_and_paid_tariff_message(async_client, ozon_mock, monkeypatch):
@@ -1990,3 +1991,175 @@ async def test_kit_composition_stock_and_removal_when_part_missing(
         "components": [],
         "available": None,
     }
+
+
+async def test_realization_reports_by_number(async_client, ozon_mock):
+    def handler(path, data):
+        if path == "/v1/report/finance/realization/list":
+            assert data == {"from": "2026-11-01", "to": "2026-11-30"}
+            return httpx.Response(200, json={"reports": [{"number": "ABC", **data}]})
+        assert data == {"number": "ABC"}
+        if path == "/v1/report/finance/realization/number/create":
+            return httpx.Response(200, json={"code": "file-1"})
+        assert path == "/v1/report/finance/realization/number/posting/create"
+        return httpx.Response(200, json={})
+
+    ozon_mock(handler)
+    root = "/ozon/reports/realization"
+    request = await async_client.get(f"{root}/numbers?start=2026-11-01&end=2026-11-30")
+    assert request.json()["items"] == [
+        {"number": "ABC", "from": "2026-11-01", "to": "2026-11-30"}
+    ]
+    ordinary = await async_client.post(
+        f"{root}/files", json={"number": "ABC", "kind": "realization"}
+    )
+    assert ordinary.json() == {"code": "file-1", "status": "waiting"}
+    postings = await async_client.post(
+        f"{root}/files", json={"number": "ABC", "kind": "postings"}
+    )
+    assert postings.json() == {"status": "unavailable"}
+
+
+async def test_fbo_booking_and_approval_preserve_identifiers(
+    async_client, ozon_mock, monkeypatch
+):
+    draft_id = 9007199254740993
+    approved_act = 100
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        responses = {
+            "/v1/draft/crossdock/create": {"draft_id": draft_id},
+            "/v2/draft/create/info": {"status": "SUCCESS", "clusters": []},
+            "/v2/draft/timeslot/info": {"result": {"drop_off_warehouse_timeslots": {}}},
+            "/v2/draft/supply/create": {"draft_id": draft_id},
+            "/v2/draft/supply/create/status": {"status": "SUCCESS", "order_id": draft_id + 1},
+            "/v1/supply-order/act/summary/get": {
+                "supplies_acts": [
+                    {
+                        "supply_acts": [
+                            {"act_id": approved_act, "act_state": "AWAITING_APPROVAL_BY_SELLER"}
+                        ]
+                    },
+                ]
+            },
+            "/v1/supply-order/act/accept": {"operation_id": "approval-1"},
+        }
+        return httpx.Response(200, json=responses[path])
+
+    ozon_mock(handler)
+    root = "/ozon/fbo"
+    draft = {
+        "cluster_id": 11,
+        "items": [{"sku": str(draft_id), "quantity": 3}],
+        "dropoff": {"warehouse_id": 42, "warehouse_type": "CROSS_DOCK"},
+    }
+    monkeypatch.setattr(settings, "ozon_allow_fbo_writes", False)
+    assert (await async_client.post(f"{root}/drafts", json=draft)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_fbo_writes", True)
+    response = await async_client.post(f"{root}/drafts", json=draft)
+    assert response.json() == {"draft_id": str(draft_id)}
+    upstream = sent["/v1/draft/crossdock/create"]
+    assert upstream["delivery_info"]["drop_off_warehouse"]["warehouse_id"] == 42
+    assert upstream["cluster_info"]["items"] == [{"sku": draft_id, "quantity": 3}]
+    url = f"{root}/drafts/{draft_id}"
+    assert (await async_client.get(url)).json()["status"] == "SUCCESS"
+    placement = {"supply_type": "CROSSDOCK", "cluster_id": 11, "warehouse_id": 0}
+    today = datetime.now(MOSCOW).date().isoformat()
+    query = await async_client.post(
+        f"{url}/slots", json={**placement, "date_from": today, "date_to": today}
+    )
+    assert query.status_code == 200
+    assert sent["/v2/draft/timeslot/info"]["selected_cluster_warehouses"] == [
+        {"macrolocal_cluster_id": 11, "storage_warehouse_id": 0}
+    ]
+    slot_from, slot_to = "2026-12-10T10:00:00+03:00", "2026-12-10T11:00:00+03:00"
+    response = await async_client.post(
+        f"{url}/book",
+        json={**placement, "from_in_timezone": slot_from, "to_in_timezone": slot_to},
+    )
+    assert response.json()["draft_id"] == str(draft_id)
+    assert sent["/v2/draft/supply/create"]["timeslot"] == {
+        "from_in_timezone": slot_from,
+        "to_in_timezone": slot_to,
+    }
+    assert (await async_client.get(f"{url}/booking")).json()["order_id"] == str(draft_id + 1)
+    approval = f"{root}/orders/50/acts"
+    assert (await async_client.post(f"{approval}/9/approve")).status_code == 409
+    assert "/v1/supply-order/act/accept" not in sent
+    assert (await async_client.post(f"{approval}/{approved_act}/approve")).json() == {
+        "operation_id": "approval-1"
+    }
+
+
+async def test_payout_plan_blocks_ambiguity_and_exports_only_matches(
+    async_client,
+    ozon_mock,
+    test_session,
+):
+    ozon_mock(lambda *_: pytest.fail("No Ozon request is needed for bank reconciliation"))
+    day = date(2026, 11, 25)
+    bank = BankAccount(account_number="40702810000000000001", bank_name="Банк", bik="044525001")
+    statement = BankStatement(bank_account=bank, period_from=day, period_to=day)
+    company = CompanyProfile(ozon_account_id="123", inn="1111111111", full_name="ИП Тест")
+    record = OzonRecord(
+        account_id="123",
+        dataset="cash-flow",
+        external_id="N1",
+        status="ok",
+        synced_at=datetime.now(MOSCOW),
+        payload={
+            "payments": [
+                {"currency_code": "RUB", "payment": "123.45"},
+                {"currency_code": "RUB", "payment": "25"},
+            ]
+        },
+    )
+    test_session.add_all(
+        [
+            User(id=1, email="ozon-batch@example.com", password_hash="test"),
+            company,
+            record,
+        ]
+    )
+    transactions = []
+    for index, amount in enumerate(["123.45", "25", "25"], start=1):
+        txn = BankTransaction(
+            statement=statement,
+            doc_number=str(index),
+            doc_date=day,
+            value_date=day,
+            currency="RUB",
+            amount=Decimal(amount),
+            direction=BankTxnDirection.INCOMING,
+            counterparty_inn="1234567890",
+            counterparty_name="Озон",
+            counterparty_account="40702810000000000002",
+            counterparty_bik="044525002",
+        )
+        test_session.add(txn)
+        transactions.append(txn)
+    await test_session.commit()
+    body = {
+        "bank_account_id": bank.id,
+        "payer_inn": "1234567890",
+        "start": day.isoformat(),
+        "end": day.isoformat(),
+    }
+    root = "/ozon/payout/N1"
+    plan = (await async_client.post(f"{root}/plan", json=body)).json()
+    assert [row["status"] for row in plan] == ["ready", "ambiguous"]
+    bad = [{"payment_index": 1, "transaction_id": transactions[1].id}]
+    assert (
+        await async_client.post(f"{root}/apply", json={**body, "matches": bad})
+    ).status_code == 409
+    matches = [{"payment_index": 0, "transaction_id": transactions[0].id}]
+    response = await async_client.post(f"{root}/apply", json={**body, "matches": matches})
+    assert response.json() == {"matched": 1}
+    export = await async_client.get(f"{root}/bank-export?bank_account_id={bank.id}")
+    assert export.status_code == 200, export.text
+    parsed = parse_1c_exchange(export.content)
+    assert not parsed.errors
+    assert [txn.amount for txn in parsed.transactions] == [Decimal("123.45")]
+    assert parsed.account_number == bank.account_number

@@ -34,6 +34,7 @@ class Settings(BaseSettings):
         pattern=r"^(?:|(?:[01][0-9]|2[0-3]):[0-5][0-9])$",
         validation_alias="OZON_CARRIAGE_TIME",
     )
+    ozon_allow_fbo_writes: bool = Field(False, validation_alias="OZON_ALLOW_FBO_WRITES")
     ozon_allow_fbs_assembly: bool = Field(False, validation_alias="OZON_ALLOW_FBS_ASSEMBLY")
     ozon_allow_stock_writes: bool = Field(False, validation_alias="OZON_ALLOW_STOCK_WRITES")
     ozon_allow_product_writes: bool = Field(False, validation_alias="OZON_ALLOW_PRODUCT_WRITES")

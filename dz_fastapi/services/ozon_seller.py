@@ -374,40 +374,6 @@ class OzonSeller:
         if response.get("result") is not True:
             raise OzonError("Ozon не подтвердил отмену отправления.")
 
-    async def transactions(self, start: date, end: date, page: int) -> dict:
-        response = await self.post(
-            "/v3/finance/transaction/list",
-            {
-                "filter": {
-                    "date": {"from": utc_boundary(start), "to": utc_boundary(end, end=True)},
-                    "transaction_type": "all",
-                },
-                "page": page,
-                "page_size": 100,
-            },
-        )
-        result = response.get("result")
-        if not isinstance(result, dict):
-            raise OzonError("Ozon вернул ответ неожиданного формата.")
-        return {
-            "operations": objects(result, "operations"),
-            "page_count": result.get("page_count"),
-            "row_count": result.get("row_count"),
-        }
-
-    async def transaction_totals(self, start: date, end: date) -> dict:
-        response = await self.post(
-            "/v3/finance/transaction/totals",
-            {
-                "date": {"from": utc_boundary(start), "to": utc_boundary(end, end=True)},
-                "transaction_type": "all",
-            },
-        )
-        result = response.get("result")
-        if not isinstance(result, dict):
-            raise OzonError("Ozon вернул ответ неожиданного формата.")
-        return result
-
     async def realization(self, month: int, year: int) -> dict:
         response = await self.post("/v2/finance/realization", {"month": month, "year": year})
         result = response.get("result")
@@ -528,20 +494,40 @@ class OzonSeller:
         response = await self.post("/v1/report/list", {"page": 1, "page_size": 30})
         return objects(response.get("result") or {}, "reports")
 
-    async def rfbs_returns(self) -> list[dict]:
-        response = await self.post("/v2/returns/rfbs/list", {"filter": {}, "limit": 50})
-        data = response.get("returns")
-        if isinstance(data, dict):
-            data = data.get("returns")
-        return [item for item in data or [] if isinstance(item, dict)]
+    async def rfbs_returns(self, last_id: int | None, limit: int) -> list[dict]:
+        body: dict = {"filter": {}, "limit": limit}
+        if last_id is not None:
+            body["last_id"] = last_id
+        response = await self.post("/v2/returns/rfbs/list", body)
+        rows = response.get("returns")
+        if isinstance(rows, dict):
+            rows = rows.get("returns")
+        return objects([] if rows is None else rows)
 
-    async def rfbs_action(self, action: str, return_id: int, body: dict) -> None:
-        paths = {
-            "receive": "/v2/returns/rfbs/receive-return",
-            "reject": "/v2/returns/rfbs/reject",
-            "money": "/v2/returns/rfbs/return-money",
+    async def rfbs_return(self, return_id: int) -> dict:
+        response = await self.post("/v2/returns/rfbs/get", {"return_id": return_id})
+        result = response.get("returns")
+        if not isinstance(result, dict):
+            raise OzonError("Ozon не вернул данные заявки на возврат.")
+        actions = [
+            entry.get("action", entry) for entry in objects(result.get("available_actions") or [])
+        ]
+        return {
+            "actions": [
+                fields(action, "id", "name")
+                for action in actions
+                if isinstance(action, dict)
+                and isinstance(action.get("id"), int)
+                and action.get("name")
+            ],
+            "reasons": [
+                fields(reason, "id", "name", "hint", "is_comment_required")
+                for reason in objects(result.get("rejection_reason") or [])
+            ],
         }
-        await self.post(paths[action], {"return_id": return_id, **body})
+
+    async def rfbs_action(self, return_id: int, body: dict) -> None:
+        await self.post("/v1/returns/rfbs/action/set", {"return_id": return_id, **body})
 
     async def premium(self, path: str, payload: dict) -> dict:
         """Запрос к разделу, доступному только на платном тарифе Ozon (Premium Plus)."""

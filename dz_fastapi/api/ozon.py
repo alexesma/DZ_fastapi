@@ -4,6 +4,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -18,7 +19,7 @@ from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
 from dz_fastapi.models.autopart import AutoPart, Photo
 from dz_fastapi.models.brand import Brand
-from dz_fastapi.models.finance import BankTransaction, BankTxnDirection
+from dz_fastapi.models.finance import BankAccount, BankStatement, BankTransaction, BankTxnDirection
 from dz_fastapi.models.inventory import ShipmentPackage, Warehouse
 from dz_fastapi.models.ozon import (
     AutoPartKitComponent,
@@ -58,7 +59,8 @@ from dz_fastapi.services.ozon_operations import (
     refresh_split_fbs,
     workflow_data,
 )
-from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record
+from dz_fastapi.services.ozon_payout import bank_exchange, payout_plan
+from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, objects
 from dz_fastapi.services.ozon_split import package_postings
 from dz_fastapi.services.ozon_sync import (
     OzonBusy,
@@ -125,6 +127,7 @@ async def status():
         "auto_fbs_ready": auto_fbs_ready(),
         "fbs_assembly": settings.ozon_allow_fbs_assembly,
         "product_writes": settings.ozon_allow_product_writes,
+        "fbo_writes": settings.ozon_allow_fbo_writes,
     }
 
 
@@ -139,14 +142,20 @@ async def check():
 async def records(
     dataset: Dataset,
     q: str = Query("", max_length=255),
+    exact: bool = False,
     status_filter: str = Query("", alias="status", max_length=128),
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
 ):
     filters = list(scope(account_id(), dataset))
-    if q:
-        filters.append(OzonRecord.external_id.icontains(q, autoescape=True))
+    if q and exact:
+        filters.append(OzonRecord.external_id == q)
+    elif q:
+        matches = OzonRecord.external_id.icontains(q, autoescape=True)
+        if dataset == Dataset.WAREHOUSES:
+            matches |= OzonRecord.payload["name"].as_string().icontains(q, autoescape=True)
+        filters.append(matches)
     if status_filter:
         filters.append(OzonRecord.status == status_filter)
     total = await session.scalar(select(func.count()).select_from(OzonRecord).where(*filters))
@@ -758,42 +767,52 @@ async def cancel_posting(
     return {"status": record.status}
 
 
-def report_period(date_from: date, date_to: date) -> tuple[date, date]:
-    today = datetime.now(MOSCOW).date()
-    if date_from > date_to or date_to > today or (date_to - date_from).days >= 31:
-        raise HTTPException(422, "Укажите период до 31 дня, не позднее сегодня.")
-    return date_from, date_to
+@router.get("/reports/transactions", deprecated=True)
+async def report_transactions():
+    raise HTTPException(
+        410, "Ozon отключил прежний отчёт по транзакциям. Используйте вкладку «Начисления»."
+    )
 
 
-@router.get("/reports/transactions")
-async def report_transactions(
-    date_from: date,
-    date_to: date,
-    page: int = Query(1, ge=1, le=1000),
-):
-    start, end = report_period(date_from, date_to)
+class RealizationFileRequest(BaseModel):
+    number: str = Field(min_length=1, max_length=255)
+    kind: Literal["realization", "postings"]
+
+
+@router.get("/reports/realization/numbers")
+async def realization_numbers(start: date, end: date):
+    if not start <= end <= start + timedelta(days=30):
+        raise HTTPException(422, "Выберите период не длиннее одного календарного месяца.")
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
-            data = await client.transactions(start, end, page)
-            totals = await client.transaction_totals(start, end) if page == 1 else None
-    return {
-        "page_count": data["page_count"],
-        "row_count": data["row_count"],
-        "totals": totals,
-        "items": [
-            {
-                "date": row.get("operation_date"),
-                "type": row.get("operation_type_name") or row.get("operation_type"),
-                "posting_number": (row.get("posting") or {}).get("posting_number"),
-                "amount": row.get("amount"),
-                "accruals_for_sale": row.get("accruals_for_sale"),
-                "commission": row.get("sale_commission"),
-                "delivery": row.get("delivery_charge"),
-                "return_delivery": row.get("return_delivery_charge"),
-            }
-            for row in data["operations"]
-        ],
+            response = await client.post(
+                "/v1/report/finance/realization/list",
+                {"from": start.isoformat(), "to": end.isoformat()},
+            )
+        return {
+            "items": [
+                {"number": row["number"], "from": row.get("from"), "to": row.get("to")}
+                for row in objects(response.get("reports") or [])
+                if isinstance(row.get("number"), str) and row["number"]
+            ]
+        }
+
+
+@router.post("/reports/realization/files")
+async def request_realization_file(body: RealizationFileRequest):
+    paths = {
+        "realization": "/v1/report/finance/realization/number/create",
+        "postings": "/v1/report/finance/realization/number/posting/create",
     }
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            response = await client.post(paths[body.kind], {"number": body.number})
+        if not response:
+            return {"status": "unavailable"}
+        code = response.get("code")
+        if not isinstance(code, str) or not code:
+            raise OzonError("Ozon не вернул идентификатор файла отчёта.")
+        return {"code": code, "status": "waiting"}
 
 
 @router.get("/reports/realization")
@@ -824,8 +843,10 @@ def sku_number(item: dict) -> int | None:
 
 
 @router.get("/reports/turnover")
-async def report_turnover(session: AsyncSession = Depends(get_session)):
-    """Остатки и оборачиваемость Ozon по SKU загруженных товаров (первые 100)."""
+async def report_turnover(
+    offset: int = Query(0, ge=0), session: AsyncSession = Depends(get_session)
+):
+    """Остатки и оборачиваемость Ozon по SKU загруженных товаров."""
     account = account_id()
     rows = (
         await session.scalars(
@@ -840,14 +861,19 @@ async def report_turnover(session: AsyncSession = Depends(get_session)):
             sku = stock.get("sku")
             if str(sku or "").isdigit():
                 skus[int(sku)] = row.external_id
-    chosen = list(skus)[:100]
-    if not chosen:
+    if not skus:
         raise HTTPException(409, "Сначала загрузите товары на вкладке «Товары и остатки».")
-    with translate_ozon_errors():
-        async with open_seller(account) as client:
-            items = await client.analytics_stocks(chosen)
+    end = offset + 100
+    chosen = list(skus)[offset:end]
+    items = []
+    if chosen:
+        with translate_ozon_errors():
+            async with open_seller(account) as client:
+                items = await client.analytics_stocks(chosen)
     return {
         "total_skus": len(skus),
+        "offset": offset,
+        "loaded_skus": len(chosen),
         "items": [
             {
                 "sku": item.get("sku"),
@@ -1100,56 +1126,81 @@ async def report_file(code: str):
 
 
 class RfbsAction(BaseModel):
+    id: int
     comment: str = Field("", max_length=1000)
-    rejection_reason_id: int | None = None
-    refund_amount: Decimal | None = None
+    rejection_reason_id: int | None = Field(None, gt=0)
+    compensation_amount: Decimal | None = Field(None, gt=0, lt=10**10)
 
 
 @router.get("/rfbs-returns")
-async def rfbs_returns():
-    """Возвраты rFBS (отправления, доставляемые продавцом)."""
+async def rfbs_returns(
+    last_id: int | None = Query(None, gt=0), limit: int = Query(50, ge=1, le=50)
+):
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
-            rows = await client.rfbs_returns()
+            rows = await client.rfbs_returns(last_id, limit)
     return {
+        "next_id": (
+            str(rows[-1]["return_id"]) if len(rows) == limit and rows[-1].get("return_id") else None
+        ),
         "items": [
             {
-                "id": row.get("return_id"),
+                "id": str(row["return_id"]),
                 "number": row.get("return_number"),
                 "posting_number": row.get("posting_number"),
-                "state": (row.get("state") or {}).get("state_name")
-                if isinstance(row.get("state"), dict)
-                else row.get("state"),
+                "state": (
+                    (row.get("state") or {}).get("state_name")
+                    if isinstance(row.get("state"), dict)
+                    else row.get("state")
+                ),
                 "created_at": row.get("created_at"),
-                "product": (row.get("product") or {}).get("name")
-                if isinstance(row.get("product"), dict)
-                else None,
-                "client": (row.get("client_name") or None),
+                "product": (
+                    (row.get("product") or {}).get("name")
+                    if isinstance(row.get("product"), dict)
+                    else None
+                ),
             }
             for row in rows
-        ]
+            if row.get("return_id")
+        ],
     }
 
 
-@router.post("/rfbs-returns/{return_id}/{action}")
-async def rfbs_return_action(return_id: int, action: str, body: RfbsAction):
-    """Принять товар, отклонить возврат или вернуть деньги покупателю."""
-    require_catalog_writes()
-    payload: dict = {}
-    if action == "reject":
-        if not body.comment.strip() or body.rejection_reason_id is None:
-            raise HTTPException(422, "Для отказа нужны причина и комментарий.")
-        payload = {"comment": body.comment.strip(), "rejection_reason_id": body.rejection_reason_id}
-    elif action == "money":
-        if body.refund_amount is not None:
-            amount = {"currency_code": "RUB", "price": str(body.refund_amount)}
-            payload = {"return_for_back_way_sum": amount}
-    elif action != "receive":
-        raise HTTPException(404, "Неизвестное действие.")
+@router.get("/rfbs-returns/{return_id}")
+async def rfbs_return(return_id: int):
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
-            await client.rfbs_action(action, return_id, payload)
-    return {"done": action}
+            return await client.rfbs_return(return_id)
+
+
+@router.post("/rfbs-returns/{return_id}/action")
+async def rfbs_return_action(return_id: int, body: RfbsAction):
+    require_catalog_writes()
+    payload: dict = {"id": body.id}
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            details = await client.rfbs_return(return_id)
+            if not any(action["id"] == body.id for action in details["actions"]):
+                raise HTTPException(409, "Действие больше недоступно для этого возврата.")
+            if body.id in {-1, -10}:
+                if not any(
+                    reason.get("id") == body.rejection_reason_id for reason in details["reasons"]
+                ):
+                    raise HTTPException(422, "Выберите причину отклонения из списка Ozon.")
+                if not body.comment.strip():
+                    raise HTTPException(422, "Укажите комментарий к отклонению.")
+                payload["rejection_reason_id"] = body.rejection_reason_id
+            if body.id == 1020:
+                amount = body.compensation_amount
+                if amount is None or amount != amount.quantize(Decimal("0.01")):
+                    raise HTTPException(
+                        422, "Укажите сумму частичной компенсации с точностью до копейки."
+                    )
+                payload["compensation_amount"] = float(amount)
+            if body.comment.strip():
+                payload["comment"] = body.comment.strip()
+            await client.rfbs_action(return_id, payload)
+    return {"done": body.id}
 
 
 class TextBody(BaseModel):
@@ -1161,7 +1212,19 @@ async def premium_list(method: str, keys: tuple[str, ...]) -> dict:
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
             rows = await getattr(client, method)()
-    return {"items": [{key: row.get(key) for key in keys} for row in rows]}
+    return {
+        "items": [
+            {
+                key: (
+                    str(row[key])
+                    if key in {"id", "sku"} and row.get(key) is not None
+                    else row.get(key)
+                )
+                for key in keys
+            }
+            for row in rows
+        ]
+    }
 
 
 @router.get("/chats")
@@ -1345,7 +1408,7 @@ async def fbo_warehouses(search: str = Query("", max_length=100)):
         "filter_by_supply_type": ["CREATE_TYPE_DIRECT", "CREATE_TYPE_CROSSDOCK"],
         "search": search.strip(),
     }
-    return await raw_section("/v1/warehouse/fbo/list", body)
+    return {"data": await fbo_request("/v1/warehouse/fbo/list", body)}
 
 
 @router.get("/compensation")
@@ -1433,7 +1496,7 @@ async def supplies():
     return {
         "items": [
             {
-                "id": order.get("order_id"),
+                "id": str(order["order_id"]),
                 "number": order.get("order_number"),
                 "state": order.get("state"),
                 "created": order.get("created_date"),
@@ -1441,8 +1504,198 @@ async def supplies():
                 "warehouse": ((order.get("drop_off_warehouse") or {}).get("name")),
             }
             for order in orders
+            if order.get("order_id")
         ]
     }
+
+
+class FboItem(BaseModel):
+    sku: int = Field(gt=0, le=2**63 - 1)
+    quantity: int = Field(gt=0, le=2**31 - 1)
+
+
+class FboDropoff(BaseModel):
+    warehouse_id: int = Field(gt=0, le=2**63 - 1)
+    warehouse_type: Literal[
+        "DELIVERY_POINT",
+        "SORTING_CENTER",
+        "CROSS_DOCK",
+        "ORDERS_RECEIVING_POINT",
+        "FULL_FILLMENT",
+    ]
+
+
+class FboDraft(BaseModel):
+    cluster_id: int = Field(gt=0, le=2**63 - 1)
+    items: list[FboItem] = Field(min_length=1, max_length=5000)
+    dropoff: FboDropoff | None = None
+
+
+class FboPlacement(BaseModel):
+    supply_type: Literal["DIRECT", "CROSSDOCK"]
+    cluster_id: int = Field(gt=0, le=2**63 - 1)
+    warehouse_id: int = Field(ge=0, le=2**63 - 1)
+
+    def upstream(self, draft_id: int) -> dict:
+        if self.supply_type == "DIRECT" and not self.warehouse_id:
+            raise HTTPException(422, "Для прямой поставки выберите склад размещения.")
+        return {
+            "draft_id": draft_id,
+            "supply_type": self.supply_type,
+            "selected_cluster_warehouses": [
+                {
+                    "macrolocal_cluster_id": self.cluster_id,
+                    "storage_warehouse_id": self.warehouse_id,
+                }
+            ],
+        }
+
+
+class FboSlotQuery(FboPlacement):
+    date_from: date
+    date_to: date
+
+
+class FboBooking(FboPlacement):
+    from_in_timezone: datetime
+    to_in_timezone: datetime
+
+
+def require_fbo_writes():
+    if not settings.ozon_allow_fbo_writes:
+        raise HTTPException(403, "Создание поставок и согласование актов FBO отключены.")
+
+
+def fbo_response(value):
+    """Preserve Ozon's int64 identifiers across the browser JSON boundary."""
+    if isinstance(value, dict):
+        return {key: fbo_response(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [fbo_response(item) for item in value]
+    if type(value) is int and abs(value) >= 2**53:
+        return str(value)
+    return value
+
+
+async def fbo_request(path: str, body: dict):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            return fbo_response(await client.post(path, body))
+
+
+@router.get("/fbo/clusters")
+async def fbo_clusters():
+    return await fbo_request("/v1/cluster/list", {"cluster_type": "CLUSTER_TYPE_OZON"})
+
+
+@router.post("/fbo/drafts")
+async def create_fbo_draft(body: FboDraft):
+    require_fbo_writes()
+    if len({item.sku for item in body.items}) != len(body.items):
+        raise HTTPException(422, "Каждый SKU можно добавить в поставку один раз.")
+    payload = {
+        "cluster_info": {
+            "macrolocal_cluster_id": body.cluster_id,
+            "items": [item.model_dump() for item in body.items],
+        },
+        "deletion_sku_mode": "FULL",
+    }
+    if body.dropoff:
+        payload["delivery_info"] = {
+            "type": "DROPOFF",
+            "drop_off_warehouse": body.dropoff.model_dump(),
+        }
+    path = "/v1/draft/crossdock/create" if body.dropoff else "/v1/draft/direct/create"
+    return await fbo_request(path, payload)
+
+
+@router.get("/fbo/drafts/{draft_id}")
+async def fbo_draft_info(draft_id: int):
+    return await fbo_request("/v2/draft/create/info", {"draft_id": draft_id})
+
+
+@router.post("/fbo/drafts/{draft_id}/slots")
+async def fbo_draft_slots(draft_id: int, body: FboSlotQuery):
+    today = datetime.now(MOSCOW).date()
+    if not today <= body.date_from <= body.date_to <= today + timedelta(days=28):
+        raise HTTPException(422, "Укажите даты в пределах ближайших 28 дней.")
+    return await fbo_request(
+        "/v2/draft/timeslot/info",
+        {
+            **body.upstream(draft_id),
+            "date_from": body.date_from.isoformat(),
+            "date_to": body.date_to.isoformat(),
+        },
+    )
+
+
+@router.post("/fbo/drafts/{draft_id}/book")
+async def book_fbo_draft(draft_id: int, body: FboBooking):
+    require_fbo_writes()
+    if (body.from_in_timezone.utcoffset() is None) != (
+        body.to_in_timezone.utcoffset() is None
+    ) or body.from_in_timezone >= body.to_in_timezone:
+        raise HTTPException(422, "Начало таймслота должно предшествовать концу.")
+    return await fbo_request(
+        "/v2/draft/supply/create",
+        {
+            **body.upstream(draft_id),
+            "timeslot": {
+                "from_in_timezone": body.from_in_timezone.isoformat(),
+                "to_in_timezone": body.to_in_timezone.isoformat(),
+            },
+        },
+    )
+
+
+@router.get("/fbo/drafts/{draft_id}/booking")
+async def fbo_booking_status(draft_id: int):
+    return await fbo_request("/v2/draft/supply/create/status", {"draft_id": draft_id})
+
+
+@router.get("/fbo/bundle")
+async def fbo_bundle(
+    bundle_id: str = Query(min_length=1, max_length=255),
+    last_id: str | None = Query(None, max_length=255),
+):
+    return await fbo_request(
+        "/v1/supply-order/bundle",
+        {"bundle_ids": [bundle_id], "last_id": last_id or "", "limit": 100},
+    )
+
+
+@router.get("/fbo/orders/{order_id}/acts")
+async def fbo_order_acts(order_id: int):
+    return await fbo_request("/v1/supply-order/act/summary/get", {"order_id": order_id})
+
+
+@router.get("/fbo/supplies/{supply_id}/acts")
+async def fbo_act_products(supply_id: int):
+    return await fbo_request("/v1/supply-order/act/product/get", {"supply_id": supply_id})
+
+
+@router.post("/fbo/orders/{order_id}/acts/{act_id}/approve")
+async def approve_fbo_act(order_id: int, act_id: int):
+    require_fbo_writes()
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            summary = await client.post(
+                "/v1/supply-order/act/summary/get", {"order_id": order_id}
+            )
+            pending = any(
+                act.get("act_id") == act_id
+                and act.get("act_state") == "AWAITING_APPROVAL_BY_SELLER"
+                for supply in summary.get("supplies_acts") or []
+                for act in supply.get("supply_acts") or []
+            )
+            if not pending:
+                raise HTTPException(409, "Акт этой заявки больше не ожидает согласования.")
+            return await client.post("/v1/supply-order/act/accept", {"act_id": act_id})
+
+
+@router.get("/fbo/acts/approval")
+async def fbo_approval_status(operation_id: str = Query(min_length=1, max_length=255)):
+    return await fbo_request("/v1/supply-order/act/accept/status", {"operation_id": operation_id})
 
 
 @router.get("/actions")
@@ -1878,6 +2131,33 @@ async def match_payout(
         return {"transaction_id": txn.id}
 
 
+@router.delete("/payout/{period}/{index}/match")
+async def clear_changed_payout(
+    period: str,
+    index: int,
+    transaction_id: int = Query(gt=0),
+    session: AsyncSession = Depends(get_session),
+):
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.CASH_FLOW, period, locked=True)
+        link = await session.scalar(
+            select(OzonPayoutLink).where(
+                OzonPayoutLink.record_id == record.id,
+                OzonPayoutLink.payment_index == index,
+            )
+        )
+        if link is None:
+            return {"cleared": False}
+        payments = record.payload.get("payments") or []
+        if link.transaction_id != transaction_id or (
+            0 <= index < len(payments) and payments[index] == link.payment_snapshot
+        ):
+            raise ValueError("Связь актуальна или изменилась. Обновите период сверки.")
+        await session.delete(link)
+        await session.commit()
+        return {"cleared": True}
+
+
 @router.get("/payout/{period}/{index}/candidates")
 async def payout_candidates(
     period: str,
@@ -1917,3 +2197,154 @@ async def payout_candidates(
             }
             for row in rows
         ]
+
+
+class PayoutPlanRequest(BaseModel):
+    bank_account_id: int = Field(gt=0)
+    payer_inn: str = Field(pattern=r"^(?:[0-9]{10}|[0-9]{12})$")
+    start: date
+    end: date
+
+
+class PayoutPlanLine(BaseModel):
+    payment_index: int = Field(ge=0)
+    transaction_id: int = Field(gt=0)
+
+
+class PayoutApplyRequest(PayoutPlanRequest):
+    matches: list[PayoutPlanLine] = Field(min_length=1, max_length=1000)
+
+
+@router.get("/payout/bank-accounts")
+async def payout_bank_accounts(session: AsyncSession = Depends(get_session)):
+    rows = (
+        await session.scalars(
+            select(BankAccount)
+            .where(BankAccount.is_active.is_(True))
+            .order_by(BankAccount.bank_name)
+        )
+    ).all()
+    return [{"id": row.id, "name": row.bank_name, "number": row.account_number} for row in rows]
+
+
+@router.post("/payout/{period}/plan")
+async def preview_payout_plan(
+    period: str, body: PayoutPlanRequest, session: AsyncSession = Depends(get_session)
+):
+    if not body.start <= body.end <= body.start + timedelta(days=62):
+        raise HTTPException(422, "Выберите период выписки продолжительностью не больше 63 дней.")
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.CASH_FLOW, period)
+        return await payout_plan(
+            session, record, body.bank_account_id, body.payer_inn, body.start, body.end
+        )
+
+
+@router.post("/payout/{period}/apply")
+async def apply_payout_plan(
+    period: str,
+    body: PayoutApplyRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    if not body.start <= body.end <= body.start + timedelta(days=62):
+        raise HTTPException(422, "Выберите период выписки продолжительностью не больше 63 дней.")
+    with workflow_errors():
+        record = await get_record(session, account_id(), Dataset.CASH_FLOW, period, locked=True)
+        plan = await payout_plan(
+            session,
+            record,
+            body.bank_account_id,
+            body.payer_inn,
+            body.start,
+            body.end,
+            lock_transactions=True,
+        )
+        ready = {
+            (row["payment_index"], row["transaction_id"])
+            for row in plan
+            if row["status"] == "ready"
+        }
+        payments = record.payload.get("payments") or []
+        reviewed = {(row.payment_index, row.transaction_id) for row in body.matches}
+        saved = {
+            (row.payment_index, row.transaction_id)
+            for row in await session.scalars(
+                select(OzonPayoutLink).where(OzonPayoutLink.record_id == record.id)
+            )
+            if row.payment_index < len(payments)
+            and payments[row.payment_index] == row.payment_snapshot
+        }
+        if len(reviewed) != len(body.matches) or not reviewed <= (ready | saved):
+            raise ValueError("Состав совпадений изменился. Повторите предварительную сверку.")
+        session.add_all(
+            [
+                OzonPayoutLink(
+                    record_id=record.id,
+                    payment_index=index,
+                    transaction_id=txn,
+                    user_id=user.id,
+                    payment_snapshot=payments[index],
+                )
+                for index, txn in reviewed - saved
+            ]
+        )
+        await session.commit()
+        return {"matched": len(reviewed)}
+
+
+@router.get("/payout/{period}/bank-export")
+async def payout_bank_export(
+    period: str,
+    bank_account_id: int = Query(gt=0),
+    session: AsyncSession = Depends(get_session),
+):
+    with workflow_errors():
+        account = account_id()
+        record = await get_record(session, account, Dataset.CASH_FLOW, period)
+        bank = await session.get(BankAccount, bank_account_id)
+        company = await session.scalar(
+            select(CompanyProfile).where(CompanyProfile.ozon_account_id == account)
+        )
+        if (
+            not bank
+            or bank.currency != "RUB"
+            or not company
+            or not company.inn
+            or (company.bank_account and company.bank_account != bank.account_number)
+        ):
+            raise ValueError(
+                "Для выгрузки укажите рублёвый счёт и заполните реквизиты юрлица Ozon."
+            )
+        rows = (
+            await session.execute(
+                select(OzonPayoutLink, BankTransaction)
+                .join(BankTransaction, OzonPayoutLink.transaction_id == BankTransaction.id)
+                .join(BankStatement, BankTransaction.statement_id == BankStatement.id)
+                .where(
+                    OzonPayoutLink.record_id == record.id,
+                    BankStatement.bank_account_id == bank_account_id,
+                    BankTransaction.currency == "RUB",
+                    BankTransaction.direction == BankTxnDirection.INCOMING,
+                )
+                .order_by(BankTransaction.value_date, BankTransaction.id)
+            )
+        ).all()
+        payments = record.payload.get("payments") or []
+        if not rows:
+            raise ValueError("На выбранном счёте нет сверенных выплат за этот период.")
+        if any(
+            link.payment_index >= len(payments)
+            or payments[link.payment_index] != link.payment_snapshot
+            or txn.amount != decimal_amount(link.payment_snapshot.get("payment"))
+            for link, txn in rows
+        ):
+            raise ValueError(
+                "Сверенная выплата изменилась. Проверьте отчёт и банковскую выписку."
+            )
+        content = bank_exchange(bank, company, [txn for _, txn in rows])
+    return Response(
+        content,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="ozon-payouts-1c.txt"'},
+    )
