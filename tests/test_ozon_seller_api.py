@@ -1890,3 +1890,18 @@ async def test_seller_info_and_fbo_warehouses(async_client, ozon_mock):
     found = await async_client.get("/ozon/fbo-warehouses", params={"search": "Хор"})
     assert found.json()["data"]["search"][0]["name"] == "Хоругвино"
     assert sent["/v1/warehouse/fbo/list"]["search"] == "Хор"
+
+
+async def test_compensation_reports(async_client, ozon_mock):
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        return httpx.Response(200, json={"result": {"url": "https://f/x.csv"}})
+
+    ozon_mock(handler)
+    for name in ("compensation", "decompensation"):
+        got = await async_client.get(f"/ozon/{name}", params={"month": "2026-11"})
+        assert got.json()["data"]["url"] == "https://f/x.csv"
+        assert sent[f"/v1/finance/{name}"] == {"date": "2026-11", "language": "DEFAULT"}
+    assert (await async_client.get("/ozon/compensation", params={"month": "11"})).status_code == 422

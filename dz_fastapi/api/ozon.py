@@ -1301,6 +1301,18 @@ async def fbo_warehouses(search: str = Query("", max_length=100)):
     return await raw_section("/v1/warehouse/fbo/list", body)
 
 
+@router.get("/compensation")
+async def finance_compensation(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
+    return await raw_section("/v1/finance/compensation", {"date": month, "language": "DEFAULT"})
+
+
+@router.get("/decompensation")
+async def finance_decompensation(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
+    return await raw_section(
+        "/v1/finance/decompensation", {"date": month, "language": "DEFAULT"}
+    )
+
+
 @router.get("/product-limits")
 async def product_limits():
     return await raw_section("/v1/product/info/limit", {})
