@@ -1666,3 +1666,73 @@ async def test_catalog_archive_photos_supplies_and_actions(
     assert (await async_client.post("/ozon/actions/9/deactivate", json=body)).json() == {
         "deactivated": True
     }
+
+
+async def test_content_rating_barcodes_seller_rating_and_labels(
+    async_client, ozon_mock, monkeypatch
+):
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "offer_id": "P1",
+                            "product_id": 7,
+                            "stocks": [{"type": "fbs", "present": 1, "reserved": 0, "sku": 55}],
+                        }
+                    ],
+                    "cursor": "",
+                },
+            )
+        if path == "/v1/product/rating-by-sku":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {"sku": 55, "rating": 71.5, "groups": [{"name": "Фото", "rating": 50}]}
+                    ]
+                },
+            )
+        if path == "/v1/product/attributes/update":
+            return httpx.Response(200, json={"task_id": 99})
+        if path == "/v1/barcode/generate":
+            return httpx.Response(200, json={"errors": []})
+        if path == "/v1/rating/summary":
+            return httpx.Response(
+                200,
+                json={
+                    "groups": [
+                        {"group_name": "Доставка", "items": [{"name": "Вовремя", "rating": "ok"}]}
+                    ]
+                },
+            )
+        if path == "/v1/delivery-method/list":
+            return httpx.Response(
+                200, json={"result": [{"id": 3, "name": "Курьер", "status": "ACTIVE"}]}
+            )
+        assert path == "/v2/posting/fbs/package-label"
+        return httpx.Response(200, content=b"%PDF-1.4 x")
+
+    ozon_mock(handler)
+    await async_client.post("/ozon/sync/products", json={})
+    rating = (await async_client.get("/ozon/content-rating")).json()["items"][0]
+    assert rating["offer_id"] == "P1" and rating["groups"][0]["name"] == "Фото"
+    assert (await async_client.post("/ozon/content/P1", json={"name": "N"})).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    response = await async_client.post("/ozon/content/P1", json={"name": "N", "description": "D"})
+    assert response.json() == {"task_id": 99}
+    ids = [a["id"] for a in sent["/v1/product/attributes/update"]["items"][0]["attributes"]]
+    assert ids == [4180, 4191]
+    assert (await async_client.post("/ozon/content/P1", json={})).status_code == 502
+    assert (await async_client.post("/ozon/barcodes/P1")).json() == {"generated": True}
+    assert sent["/v1/barcode/generate"] == {"product_ids": [7]}
+    assert (await async_client.get("/ozon/seller-rating")).json()["groups"][0]["name"] == "Доставка"
+    assert (await async_client.get("/ozon/delivery-methods")).json()["items"][0]["name"] == "Курьер"
+    labels = await async_client.get("/ozon/labels", params=[("numbers", "A-1"), ("numbers", "A-2")])
+    assert labels.content.startswith(b"%PDF-")
+    assert sent["/v2/posting/fbs/package-label"] == {"posting_number": ["A-1", "A-2"]}

@@ -427,6 +427,49 @@ class OzonSeller:
         result = response.get("result")
         return objects(result, "pictures") if isinstance(result, dict) else []
 
+    async def content_rating(self, skus: list[int]) -> list[dict]:
+        response = await self.post("/v1/product/rating-by-sku", {"skus": skus})
+        return objects(response, "products")
+
+    async def update_content(self, offer_id: str, name: str | None, description: str | None) -> int:
+        """Меняет только название (атрибут 4180) и аннотацию (4191), остальное не трогает."""
+        attributes = []
+        for attribute_id, value in ((4180, name), (4191, description)):
+            if value:
+                attributes.append(
+                    {"id": attribute_id, "complex_id": 0, "values": [{"value": value}]}
+                )
+        if not attributes:
+            raise OzonError("Нечего менять: укажите название или описание.")
+        response = await self.post(
+            "/v1/product/attributes/update",
+            {"items": [{"offer_id": offer_id, "attributes": attributes}]},
+        )
+        task_id = response.get("task_id")
+        if not isinstance(task_id, int):
+            raise OzonError("Ozon не вернул номер задачи обновления товара.")
+        return task_id
+
+    async def generate_barcodes(self, product_ids: list[int]) -> list[dict]:
+        response = await self.post("/v1/barcode/generate", {"product_ids": product_ids})
+        return objects(response, "errors")
+
+    async def seller_rating(self) -> list[dict]:
+        response = await self.post("/v1/rating/summary", {})
+        return objects(response, "groups")
+
+    async def delivery_methods(self) -> list[dict]:
+        response = await self.post(
+            "/v1/delivery-method/list", {"filter": {}, "limit": 50, "offset": 0}
+        )
+        return objects(response, "result")
+
+    async def labels(self, numbers: list[str]) -> bytes:
+        response = await self.request("/v2/posting/fbs/package-label", {"posting_number": numbers})
+        if not response.content.startswith(b"%PDF-"):
+            raise OzonError("Ozon ещё не подготовил PDF-этикетки. Повторите позже.")
+        return response.content
+
     async def supply_orders(self) -> list[dict]:
         states = [
             "DATA_FILLING", "READY_TO_SUPPLY", "ACCEPTED_AT_SUPPLY_WAREHOUSE", "IN_TRANSIT",

@@ -919,6 +919,132 @@ async def send_photos(offer_id: str, session: AsyncSession = Depends(get_session
     return {"sent": len(urls), "pictures": len(pictures)}
 
 
+class ContentChange(BaseModel):
+    name: str | None = Field(None, max_length=500)
+    description: str | None = Field(None, max_length=6000)
+
+
+@router.get("/content-rating")
+async def content_rating(session: AsyncSession = Depends(get_session)):
+    """Рейтинг контента карточек Ozon (первые 100 SKU)."""
+    account = account_id()
+    rows = (
+        await session.scalars(
+            select(OzonRecord)
+            .where(*scope(account, Dataset.PRODUCTS))
+            .order_by(OzonRecord.external_id)
+        )
+    ).all()
+    skus = {}
+    for row in rows:
+        for stock in row.payload.get("stocks") or []:
+            if str(stock.get("sku") or "").isdigit():
+                skus[int(stock["sku"])] = row.external_id
+    chosen = list(skus)[:100]
+    if not chosen:
+        raise HTTPException(409, "Сначала загрузите товары на вкладке «Товары и остатки».")
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            items = await client.content_rating(chosen)
+    return {
+        "items": [
+            {
+                "sku": item.get("sku"),
+                "offer_id": skus.get(sku_number(item)),
+                "rating": item.get("rating"),
+                "groups": [
+                    {"name": group.get("name"), "rating": group.get("rating")}
+                    for group in item.get("groups") or []
+                    if isinstance(group, dict)
+                ],
+            }
+            for item in items
+        ]
+    }
+
+
+@router.post("/content/{offer_id:path}")
+async def update_content(
+    offer_id: str, change: ContentChange, session: AsyncSession = Depends(get_session)
+):
+    """Меняет название и/или описание товара в Ozon. Остальные характеристики не трогает."""
+    require_catalog_writes()
+    account = account_id()
+    await get_record(session, account, Dataset.PRODUCTS, offer_id)
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            task_id = await client.update_content(offer_id, change.name, change.description)
+    return {"task_id": task_id}
+
+
+@router.post("/barcodes/{offer_id:path}")
+async def generate_barcode(offer_id: str, session: AsyncSession = Depends(get_session)):
+    """Просит Ozon сгенерировать штрихкод для товара."""
+    require_catalog_writes()
+    account = account_id()
+    product_id = await product_id_of(session, account, offer_id)
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            errors = await client.generate_barcodes([product_id])
+    if errors:
+        raise HTTPException(
+            422, str(errors[0].get("error") or "Ozon не сгенерировал штрихкод.")
+        )
+    return {"generated": True}
+
+
+@router.get("/seller-rating")
+async def seller_rating():
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            groups = await client.seller_rating()
+    return {
+        "groups": [
+            {
+                "name": group.get("group_name"),
+                "items": [
+                    {
+                        key: item.get(key)
+                        for key in ("name", "rating", "current_value", "past_value", "status")
+                    }
+                    for item in group.get("items") or []
+                    if isinstance(item, dict)
+                ],
+            }
+            for group in groups
+        ]
+    }
+
+
+@router.get("/delivery-methods")
+async def delivery_methods():
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.delivery_methods()
+    return {
+        "items": [
+            {key: row.get(key) for key in ("id", "name", "status", "warehouse_id", "company_id")}
+            for row in rows
+        ]
+    }
+
+
+@router.get("/labels")
+async def download_labels(numbers: list[str] = Query(..., max_length=20)):
+    """Одна PDF с этикетками нескольких отправлений (до 20)."""
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            data = await client.labels(numbers)
+    return Response(
+        data,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="ozon-labels.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.get("/supplies")
 async def supplies():
     """Заявки на поставку FBO (чтение)."""
