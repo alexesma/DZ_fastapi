@@ -1186,7 +1186,7 @@ async def chat_history(chat_id: str):
     return {
         "items": [
             {
-                "id": row.get("message_id"),
+                "id": str(row.get("message_id")),
                 "at": row.get("created_at"),
                 "user": (row.get("user") or {}).get("type") if isinstance(row.get("user"), dict)
                 else None,

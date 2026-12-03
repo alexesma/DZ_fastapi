@@ -86,12 +86,17 @@ class OzonSeller:
 
     async def post(self, path: str, payload: dict | None, method: str = "POST") -> dict:
         response = await self.request(path, payload, method)
+        if not response.content.strip():
+            return {}
         try:
             data = response.json(parse_float=str)
         except ValueError:
-            raise OzonError("Ozon вернул ответ неожиданного формата.") from None
+            snippet = response.text[:120].replace("\n", " ")
+            raise OzonError(
+                f"Ozon вернул ответ неожиданного формата — {path}: {snippet}"
+            ) from None
         if not isinstance(data, dict):
-            raise OzonError("Ozon вернул ответ неожиданного формата.")
+            raise OzonError(f"Ozon вернул ответ неожиданного формата — {path}.")
         return data
 
     async def check_access(self) -> dict:
@@ -463,12 +468,17 @@ class OzonSeller:
         body = {"filter": {}, "limit": 50, "offset": 0}
         for path in ("/v1/delivery-method/list", "/v2/delivery-method/list"):
             try:
-                response = await self.post(path, body)
+                response = await self.request(path, body)
+                data = response.json()
             except OzonError as exc:
                 if "HTTP 404" in str(exc):
                     continue
                 raise
-            return objects(response, "result")
+            except ValueError:
+                raise OzonError("Ozon вернул ответ неожиданного формата.") from None
+            if isinstance(data, dict):
+                data = data.get("result")
+            return [item for item in data or [] if isinstance(item, dict)]
         raise OzonError("Ozon не отдаёт список способов доставки для этого аккаунта.")
 
     async def labels(self, numbers: list[str]) -> bytes:
