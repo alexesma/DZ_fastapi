@@ -470,6 +470,49 @@ class OzonSeller:
             raise OzonError("Ozon ещё не подготовил PDF-этикетки. Повторите позже.")
         return response.content
 
+    async def create_report(self, kind: str, start: date | None, end: date | None) -> str:
+        if kind == "products":
+            path, body = "/v1/report/products/create", {"language": "DEFAULT", "visibility": "ALL"}
+        elif kind == "postings" and start and end:
+            path = "/v1/report/postings/create"
+            body = {
+                "language": "DEFAULT",
+                "filter": {
+                    "processed_at_from": utc_boundary(start),
+                    "processed_at_to": utc_boundary(end, True),
+                },
+            }
+        else:
+            raise OzonError("Неизвестный тип отчёта или не указан период.")
+        response = await self.post(path, body)
+        code = (response.get("result") or {}).get("code")
+        if not code:
+            raise OzonError("Ozon не вернул код отчёта.")
+        return str(code)
+
+    async def report_info(self, code: str) -> dict:
+        response = await self.post("/v1/report/info", {"code": code})
+        return response.get("result") or {}
+
+    async def report_list(self) -> list[dict]:
+        response = await self.post("/v1/report/list", {"page": 1, "page_size": 30})
+        return objects(response.get("result") or {}, "reports")
+
+    async def rfbs_returns(self) -> list[dict]:
+        response = await self.post("/v2/returns/rfbs/list", {"filter": {}, "limit": 50})
+        data = response.get("returns")
+        if isinstance(data, dict):
+            data = data.get("returns")
+        return [item for item in data or [] if isinstance(item, dict)]
+
+    async def rfbs_action(self, action: str, return_id: int, body: dict) -> None:
+        paths = {
+            "receive": "/v2/returns/rfbs/receive-return",
+            "reject": "/v2/returns/rfbs/reject",
+            "money": "/v2/returns/rfbs/return-money",
+        }
+        await self.post(paths[action], {"return_id": return_id, **body})
+
     async def supply_orders(self) -> list[dict]:
         states = [
             "DATA_FILLING", "READY_TO_SUPPLY", "ACCEPTED_AT_SUPPLY_WAREHOUSE", "IN_TRANSIT",

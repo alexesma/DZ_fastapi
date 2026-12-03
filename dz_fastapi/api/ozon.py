@@ -1045,6 +1045,104 @@ async def download_labels(numbers: list[str] = Query(..., max_length=20)):
     )
 
 
+class ReportRequest(BaseModel):
+    kind: str = Field(pattern="^(products|postings)$")
+    start: date | None = None
+    end: date | None = None
+
+
+@router.post("/reports/create")
+async def create_report(request: ReportRequest):
+    """Запускает формирование отчёта в Ozon. Готовый файл появится в списке."""
+    if request.kind == "postings" and not (request.start and request.end):
+        raise HTTPException(422, "Для отчёта по отправлениям укажите период.")
+    if request.start and request.end and (
+        request.end < request.start or (request.end - request.start).days > 92
+    ):
+        raise HTTPException(422, "Период отчёта: от начала до конца, не больше 92 дней.")
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            code = await client.create_report(request.kind, request.start, request.end)
+    return {"code": code}
+
+
+@router.get("/reports/files")
+async def report_files():
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.report_list()
+    return {
+        "items": [
+            {
+                key: row.get(key)
+                for key in ("code", "report_type", "status", "created_at", "file", "error")
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.get("/reports/files/{code}")
+async def report_file(code: str):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            row = await client.report_info(code)
+    return {key: row.get(key) for key in ("code", "status", "file", "error", "expires_at")}
+
+
+class RfbsAction(BaseModel):
+    comment: str = Field("", max_length=1000)
+    rejection_reason_id: int | None = None
+    refund_amount: Decimal | None = None
+
+
+@router.get("/rfbs-returns")
+async def rfbs_returns():
+    """Возвраты rFBS (отправления, доставляемые продавцом)."""
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.rfbs_returns()
+    return {
+        "items": [
+            {
+                "id": row.get("return_id"),
+                "number": row.get("return_number"),
+                "posting_number": row.get("posting_number"),
+                "state": (row.get("state") or {}).get("state_name")
+                if isinstance(row.get("state"), dict)
+                else row.get("state"),
+                "created_at": row.get("created_at"),
+                "product": (row.get("product") or {}).get("name")
+                if isinstance(row.get("product"), dict)
+                else None,
+                "client": (row.get("client_name") or None),
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.post("/rfbs-returns/{return_id}/{action}")
+async def rfbs_return_action(return_id: int, action: str, body: RfbsAction):
+    """Принять товар, отклонить возврат или вернуть деньги покупателю."""
+    require_catalog_writes()
+    payload: dict = {}
+    if action == "reject":
+        if not body.comment.strip() or body.rejection_reason_id is None:
+            raise HTTPException(422, "Для отказа нужны причина и комментарий.")
+        payload = {"comment": body.comment.strip(), "rejection_reason_id": body.rejection_reason_id}
+    elif action == "money":
+        if body.refund_amount is not None:
+            amount = {"currency_code": "RUB", "price": str(body.refund_amount)}
+            payload = {"return_for_back_way_sum": amount}
+    elif action != "receive":
+        raise HTTPException(404, "Неизвестное действие.")
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.rfbs_action(action, return_id, payload)
+    return {"done": action}
+
+
 @router.get("/supplies")
 async def supplies():
     """Заявки на поставку FBO (чтение)."""

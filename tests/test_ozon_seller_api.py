@@ -1736,3 +1736,55 @@ async def test_content_rating_barcodes_seller_rating_and_labels(
     labels = await async_client.get("/ozon/labels", params=[("numbers", "A-1"), ("numbers", "A-2")])
     assert labels.content.startswith(b"%PDF-")
     assert sent["/v2/posting/fbs/package-label"] == {"posting_number": ["A-1", "A-2"]}
+
+
+async def test_report_creation_and_rfbs_returns(async_client, ozon_mock, monkeypatch):
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        if path in {"/v1/report/products/create", "/v1/report/postings/create"}:
+            return httpx.Response(200, json={"result": {"code": "abc"}})
+        if path == "/v1/report/list":
+            return httpx.Response(
+                200, json={"result": {"reports": [{"code": "abc", "status": "success"}]}}
+            )
+        if path == "/v1/report/info":
+            return httpx.Response(200, json={"result": {"code": "abc", "file": "https://f"}})
+        if path == "/v2/returns/rfbs/list":
+            return httpx.Response(
+                200,
+                json={
+                    "returns": [
+                        {
+                            "return_id": 4,
+                            "posting_number": "P-1",
+                            "state": {"state_name": "Новый"},
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    ozon_mock(handler)
+    reports = "/ozon/reports/create"
+    assert (await async_client.post(reports, json={"kind": "products"})).json() == {"code": "abc"}
+    bad = await async_client.post(reports, json={"kind": "postings"})
+    assert bad.status_code == 422
+    period = {"kind": "postings", "start": "2026-11-01", "end": "2026-11-30"}
+    assert (await async_client.post(reports, json=period)).json() == {"code": "abc"}
+    assert sent["/v1/report/postings/create"]["filter"]["processed_at_from"].startswith("2026-1")
+    assert (await async_client.get("/ozon/reports/files")).json()["items"][0]["status"] == "success"
+    assert (await async_client.get("/ozon/reports/files/abc")).json()["file"] == "https://f"
+    rows = (await async_client.get("/ozon/rfbs-returns")).json()["items"]
+    assert rows[0]["state"] == "Новый" and rows[0]["id"] == 4
+    assert (await async_client.post("/ozon/rfbs-returns/4/receive", json={})).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    assert (await async_client.post("/ozon/rfbs-returns/4/receive", json={})).json() == {
+        "done": "receive"
+    }
+    assert sent["/v2/returns/rfbs/receive-return"] == {"return_id": 4}
+    assert (await async_client.post("/ozon/rfbs-returns/4/reject", json={})).status_code == 422
+    refund = {"refund_amount": "100"}
+    await async_client.post("/ozon/rfbs-returns/4/money", json=refund)
+    assert sent["/v2/returns/rfbs/return-money"]["return_for_back_way_sum"]["price"] == "100"
