@@ -50,13 +50,14 @@ def utc_boundary(day: date, end: bool = False) -> str:
 
 
 def reason(response: httpx.Response) -> str:
+    path = response.request.url.path
     try:
         message = response.json().get("message")
     except (ValueError, AttributeError):
-        return ""
+        return f" — {path}"
     if not isinstance(message, str) or not message.strip():
-        return ""
-    return f" ({message.strip()[:300]}) — {response.request.url.path}"
+        return f" — {path}"
+    return f" ({message.strip()[:300]}) — {path}"
 
 
 class OzonSeller:
@@ -459,10 +460,16 @@ class OzonSeller:
         return objects(response, "groups")
 
     async def delivery_methods(self) -> list[dict]:
-        response = await self.post(
-            "/v1/delivery-method/list", {"filter": {}, "limit": 50, "offset": 0}
-        )
-        return objects(response, "result")
+        body = {"filter": {}, "limit": 50, "offset": 0}
+        for path in ("/v1/delivery-method/list", "/v2/delivery-method/list"):
+            try:
+                response = await self.post(path, body)
+            except OzonError as exc:
+                if "HTTP 404" in str(exc):
+                    continue
+                raise
+            return objects(response, "result")
+        raise OzonError("Ozon не отдаёт список способов доставки для этого аккаунта.")
 
     async def labels(self, numbers: list[str]) -> bytes:
         response = await self.request("/v2/posting/fbs/package-label", {"posting_number": numbers})

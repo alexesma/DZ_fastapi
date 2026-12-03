@@ -1315,9 +1315,7 @@ async def test_kit_card_from_ozon_expands_into_parts_and_limits_published_stock(
     test_session.add(base)
     await test_session.flush()
     test_session.add(
-        StockByLocation(
-            autopart_id=base.id, storage_location_id=created_storage.id, quantity=9
-        )
+        StockByLocation(autopart_id=base.id, storage_location_id=created_storage.id, quantity=9)
     )
     await test_session.commit()
     offer = "TOYOTALEXUS9015960444KIT"
@@ -1417,9 +1415,7 @@ async def test_kit_card_from_ozon_expands_into_parts_and_limits_published_stock(
     assert await test_session.scalar(select(func.count(AutoPartKitComponent.id))) == 1
 
 
-async def test_ozon_legal_entity_is_a_second_company_profile(
-    async_client, ozon_mock, test_session
-):
+async def test_ozon_legal_entity_is_a_second_company_profile(async_client, ozon_mock, test_session):
     from dz_fastapi.models.settings import CompanyProfile
 
     body = {
@@ -1836,7 +1832,7 @@ async def test_finance_extras_discounts_and_cancellations(async_client, ozon_moc
         sent[path] = data
         if path == "/v1/finance/balance":
             return httpx.Response(200, json={"total": {"closing_balance": {"value": 5}}})
-        if path == "/v1/product/info/limit":
+        if path == "/v4/product/info/limit":
             return httpx.Response(200, json={"daily_create": {"limit": 10, "usage": 1}})
         if path == "/v1/actions/discounts-task/list":
             return httpx.Response(200, json={"result": [{"id": 3, "requested_price": 90}]})
@@ -1855,7 +1851,7 @@ async def test_finance_extras_discounts_and_cancellations(async_client, ozon_moc
     assert (await get("/ozon/balance", params=long)).status_code == 422
     limits = (await get("/ozon/product-limits")).json()
     assert limits["data"]["daily_create"]["limit"] == 10
-    assert (await get("/ozon/discount-requests")).json()["items"][0]["id"] == 3
+    assert (await get("/ozon/discount-requests")).json()["items"][0]["id"] == "3"
     assert (await get("/ozon/cancellations")).json()["items"][0]["cancellation_id"] == 8
     marked = await async_client.post(
         "/ozon/reports/create", json={"kind": "marked", "start": "2026-11-01"}
@@ -1887,9 +1883,11 @@ async def test_seller_info_and_fbo_warehouses(async_client, ozon_mock):
     ozon_mock(handler)
     info = (await async_client.get("/ozon/seller-info")).json()
     assert info["data"]["company"]["name"] == "ИП"
-    found = await async_client.get("/ozon/fbo-warehouses", params={"search": "Хор"})
+    found = await async_client.get("/ozon/fbo-warehouses", params={"search": "Хоруг"})
     assert found.json()["data"]["search"][0]["name"] == "Хоругвино"
-    assert sent["/v1/warehouse/fbo/list"]["search"] == "Хор"
+    assert sent["/v1/warehouse/fbo/list"]["search"] == "Хоруг"
+    short = await async_client.get("/ozon/fbo-warehouses", params={"search": "Хо"})
+    assert short.status_code == 422
 
 
 async def test_compensation_reports(async_client, ozon_mock):
@@ -1905,3 +1903,41 @@ async def test_compensation_reports(async_client, ozon_mock):
         assert got.json()["data"]["url"] == "https://f/x.csv"
         assert sent[f"/v1/finance/{name}"] == {"date": "2026-11", "language": "DEFAULT"}
     assert (await async_client.get("/ozon/compensation", params={"month": "11"})).status_code == 422
+
+
+async def test_report_code_polling_not_found_and_big_ids(async_client, ozon_mock):
+    def handler(path, data):
+        if path == "/v1/finance/compensation":
+            return httpx.Response(200, json={"result": {"code": "C1"}})
+        if path == "/v1/report/info":
+            return httpx.Response(
+                200, json={"result": {"code": "C1", "status": "success", "file": "https://f"}}
+            )
+        if path == "/v1/finance/decompensation":
+            return httpx.Response(404, json={"message": "rpc error: code = NotFound desc = x"})
+        if path == "/v1/actions/discounts-task/list":
+            return httpx.Response(
+                200,
+                text='{"result": [{"id": 165801770108455468, "sku": 1}]}',
+                headers={"content-type": "application/json"},
+            )
+        if path == "/v3/chat/list":
+            return httpx.Response(
+                200,
+                json={
+                    "chats": [
+                        {"chat": {"chat_id": "c9", "chat_status": "Opened"}, "unread_count": 3}
+                    ]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    ozon_mock(handler)
+    done = (await async_client.get("/ozon/compensation", params={"month": "2026-11"})).json()
+    assert done["data"] == {"code": "C1", "status": "success", "file": "https://f", "error": None}
+    missing = await async_client.get("/ozon/decompensation", params={"month": "2026-11"})
+    assert missing.status_code == 502 and "документа нет" in missing.json()["detail"]
+    ids = (await async_client.get("/ozon/discount-requests")).json()["items"]
+    assert ids[0]["id"] == "165801770108455468"
+    chat = (await async_client.get("/ozon/chats")).json()["items"][0]
+    assert chat["chat_id"] == "c9" and chat["unread_count"] == 3

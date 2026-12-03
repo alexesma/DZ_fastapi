@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from collections import defaultdict
 from contextlib import contextmanager
@@ -51,7 +52,7 @@ from dz_fastapi.services.ozon_operations import (
     refresh_split_fbs,
     workflow_data,
 )
-from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, utc_boundary
+from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record
 from dz_fastapi.services.ozon_split import package_postings
 from dz_fastapi.services.ozon_sync import (
     OzonBusy,
@@ -1159,9 +1160,22 @@ async def premium_list(method: str, keys: tuple[str, ...]) -> dict:
 
 @router.get("/chats")
 async def chats():
-    return await premium_list(
-        "chats", ("chat_id", "chat_status", "chat_type", "created_at", "unread_count")
-    )
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.chats()
+    items = []
+    for row in rows:
+        chat = row.get("chat") if isinstance(row.get("chat"), dict) else row
+        items.append(
+            {
+                "chat_id": chat.get("chat_id"),
+                "chat_status": chat.get("chat_status"),
+                "chat_type": chat.get("chat_type"),
+                "created_at": chat.get("created_at"),
+                "unread_count": row.get("unread_count"),
+            }
+        )
+    return {"items": items}
 
 
 @router.get("/chats/{chat_id}/history")
@@ -1250,16 +1264,41 @@ async def arbitration(body: ArbitrationBody):
     return {"opened": len(body.numbers)}
 
 
-async def raw_section(path: str, body: dict) -> dict:
+async def raw_section(path: str, body: dict, fallbacks: tuple[str, ...] = ()) -> dict:
+    """Ответ Ozon как есть. Пробует запасные пути при 404 и дожидается готового отчёта."""
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
-            return {"data": await client.raw(path, body)}
+            for candidate in (path, *fallbacks):
+                try:
+                    data = await client.raw(candidate, body)
+                    break
+                except OzonError as exc:
+                    text = str(exc)
+                    if "HTTP 404" not in text:
+                        raise
+                    if "notfound" in text.lower().replace(" ", ""):
+                        raise OzonError("Ozon: за выбранный период документа нет.") from None
+            else:
+                raise OzonError("Ozon не поддерживает этот метод для вашего аккаунта (HTTP 404).")
+            if isinstance(data, dict) and list(data) == ["code"]:
+                for _ in range(4):
+                    info = await client.report_info(data["code"])
+                    if info.get("file") or info.get("error"):
+                        break
+                    await asyncio.sleep(1.5)
+                data = {
+                    "code": data["code"],
+                    "status": info.get("status"),
+                    "file": info.get("file"),
+                    "error": info.get("error"),
+                }
+            return {"data": data}
 
 
 def period_body(start: date, end: date) -> dict:
     if end < start or (end - start).days > 92:
         raise HTTPException(422, "Период: от начала до конца, не больше 92 дней.")
-    return {"date_from": utc_boundary(start), "date_to": utc_boundary(end, True)}
+    return {"date_from": start.isoformat(), "date_to": end.isoformat()}
 
 
 @router.get("/balance")
@@ -1294,6 +1333,8 @@ async def seller_info():
 @router.get("/fbo-warehouses")
 async def fbo_warehouses(search: str = Query("", max_length=100)):
     """Склады Ozon для FBO (поиск по названию или адресу)."""
+    if len(search.strip()) < 4:
+        raise HTTPException(422, "Введите не менее 4 символов названия склада.")
     body = {
         "filter_by_supply_type": ["CREATE_TYPE_DIRECT", "CREATE_TYPE_CROSSDOCK"],
         "search": search.strip(),
@@ -1315,7 +1356,7 @@ async def finance_decompensation(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
 
 @router.get("/product-limits")
 async def product_limits():
-    return await raw_section("/v1/product/info/limit", {})
+    return await raw_section("/v4/product/info/limit", {}, ("/v1/product/info/limit",))
 
 
 class Decision(BaseModel):
@@ -1331,7 +1372,8 @@ async def discount_requests():
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
             rows = await client.discount_requests()
-    return {"items": rows}
+    # Идентификаторы заявок длиннее безопасного целого JavaScript, отдаём строкой.
+    return {"items": [{**row, "id": str(row.get("id"))} for row in rows]}
 
 
 @router.post("/discount-requests/{task_id}/{decision}")
