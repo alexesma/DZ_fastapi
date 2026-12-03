@@ -1143,6 +1143,111 @@ async def rfbs_return_action(return_id: int, action: str, body: RfbsAction):
     return {"done": action}
 
 
+class TextBody(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    sku: int | None = None
+
+
+async def premium_list(method: str, keys: tuple[str, ...]) -> dict:
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await getattr(client, method)()
+    return {"items": [{key: row.get(key) for key in keys} for row in rows]}
+
+
+@router.get("/chats")
+async def chats():
+    return await premium_list(
+        "chats", ("chat_id", "chat_status", "chat_type", "created_at", "unread_count")
+    )
+
+
+@router.get("/chats/{chat_id}/history")
+async def chat_history(chat_id: str):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.chat_history(chat_id)
+    return {
+        "items": [
+            {
+                "id": row.get("message_id"),
+                "at": row.get("created_at"),
+                "user": (row.get("user") or {}).get("type") if isinstance(row.get("user"), dict)
+                else None,
+                "text": "\n".join(str(x) for x in row.get("data") or [])
+                if isinstance(row.get("data"), list)
+                else row.get("data"),
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.post("/chats/{chat_id}/send")
+async def send_chat(chat_id: str, body: TextBody):
+    require_catalog_writes()
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.send_chat_message(chat_id, body.text.strip())
+    return {"sent": True}
+
+
+@router.get("/reviews")
+async def reviews():
+    return await premium_list(
+        "reviews",
+        ("id", "sku", "text", "rating", "status", "published_at", "comments_amount"),
+    )
+
+
+@router.post("/reviews/{review_id}/answer")
+async def answer_review(review_id: str, body: TextBody):
+    require_catalog_writes()
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.answer_review(review_id, body.text.strip())
+    return {"sent": True}
+
+
+@router.get("/questions")
+async def questions():
+    return await premium_list(
+        "questions", ("id", "sku", "text", "status", "published_at", "answers_count")
+    )
+
+
+@router.post("/questions/{question_id}/answer")
+async def answer_question(question_id: str, body: TextBody):
+    require_catalog_writes()
+    if body.sku is None:
+        raise HTTPException(422, "Не указан SKU товара.")
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.answer_question(question_id, body.sku, body.text.strip())
+    return {"sent": True}
+
+
+@router.get("/passes")
+async def passes():
+    return await premium_list(
+        "passes", ("id", "driver_name", "car_number", "arrival_time", "status")
+    )
+
+
+class ArbitrationBody(BaseModel):
+    numbers: list[str] = Field(min_length=1, max_length=50)
+
+
+@router.post("/arbitration")
+async def arbitration(body: ArbitrationBody):
+    """Открывает арбитраж по отправлениям, не принятым на складе Ozon."""
+    require_catalog_writes()
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.arbitration(body.numbers)
+    return {"opened": len(body.numbers)}
+
+
 @router.get("/supplies")
 async def supplies():
     """Заявки на поставку FBO (чтение)."""

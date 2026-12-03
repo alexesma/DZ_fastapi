@@ -513,6 +513,66 @@ class OzonSeller:
         }
         await self.post(paths[action], {"return_id": return_id, **body})
 
+    async def premium(self, path: str, payload: dict) -> dict:
+        """Запрос к разделу, доступному только на платном тарифе Ozon (Premium Plus)."""
+        try:
+            return await self.post(path, payload)
+        except OzonError as exc:
+            text = str(exc).lower()
+            if any(mark in text for mark in ("отклонил доступ", "premium", "подписк", "тариф")):
+                raise OzonError(
+                    "Раздел доступен только на платном тарифе Ozon (Premium Plus) "
+                    "или у ключа нет нужных прав. Проверьте подписку в кабинете Ozon."
+                ) from None
+            raise
+
+    async def chats(self) -> list[dict]:
+        response = await self.premium(
+            "/v3/chat/list",
+            {"filter": {"chat_status": "All", "unread_only": False}, "limit": 30, "cursor": ""},
+        )
+        return objects(response, "chats")
+
+    async def chat_history(self, chat_id: str) -> list[dict]:
+        response = await self.premium(
+            "/v3/chat/history", {"chat_id": chat_id, "direction": "Backward", "limit": 50}
+        )
+        return objects(response, "messages")
+
+    async def send_chat_message(self, chat_id: str, text: str) -> None:
+        await self.premium("/v1/chat/send/message", {"chat_id": chat_id, "text": text})
+
+    async def reviews(self) -> list[dict]:
+        response = await self.premium(
+            "/v1/review/list", {"limit": 50, "sort_dir": "DESC", "status": "ALL", "last_id": ""}
+        )
+        return objects(response, "reviews")
+
+    async def answer_review(self, review_id: str, text: str) -> None:
+        await self.premium(
+            "/v1/review/comment/create",
+            {"review_id": review_id, "text": text, "mark_review_as_processed": True},
+        )
+
+    async def questions(self) -> list[dict]:
+        response = await self.premium(
+            "/v1/question/list", {"filter": {"status": "ALL"}, "last_id": ""}
+        )
+        return objects(response, "questions")
+
+    async def answer_question(self, question_id: str, sku: int, text: str) -> None:
+        await self.premium(
+            "/v1/question/answer/create",
+            {"question_id": question_id, "sku": sku, "text": text},
+        )
+
+    async def passes(self) -> list[dict]:
+        response = await self.premium("/v1/pass/list", {"cursor": "", "limit": 50})
+        return objects(response, "arrival_passes")
+
+    async def arbitration(self, numbers: list[str]) -> None:
+        await self.premium("/v2/posting/fbs/arbitration", {"posting_number": numbers})
+
     async def supply_orders(self) -> list[dict]:
         states = [
             "DATA_FILLING", "READY_TO_SUPPLY", "ACCEPTED_AT_SUPPLY_WAREHOUSE", "IN_TRANSIT",

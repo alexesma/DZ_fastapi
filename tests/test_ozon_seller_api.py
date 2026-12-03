@@ -1788,3 +1788,42 @@ async def test_report_creation_and_rfbs_returns(async_client, ozon_mock, monkeyp
     refund = {"refund_amount": "100"}
     await async_client.post("/ozon/rfbs-returns/4/money", json=refund)
     assert sent["/v2/returns/rfbs/return-money"]["return_for_back_way_sum"]["price"] == "100"
+
+
+async def test_premium_sections_and_paid_tariff_message(async_client, ozon_mock, monkeypatch):
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        if path == "/v1/review/list":
+            return httpx.Response(403, json={"message": "Premium Plus required"})
+        if path == "/v3/chat/list":
+            return httpx.Response(200, json={"chats": [{"chat_id": "c1", "unread_count": 2}]})
+        if path == "/v3/chat/history":
+            return httpx.Response(
+                200,
+                json={
+                    "messages": [{"message_id": 1, "user": {"type": "Customer"}, "data": ["Hi"]}]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    ozon_mock(handler)
+    rows = (await async_client.get("/ozon/chats")).json()["items"]
+    assert rows[0]["chat_id"] == "c1"
+    history = (await async_client.get("/ozon/chats/c1/history")).json()["items"]
+    assert history[0]["text"] == "Hi" and history[0]["user"] == "Customer"
+    paid = await async_client.get("/ozon/reviews")
+    assert paid.status_code == 502 and "платном тарифе" in paid.json()["detail"]
+    body = {"text": "Спасибо"}
+    assert (await async_client.post("/ozon/chats/c1/send", json=body)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    assert (await async_client.post("/ozon/chats/c1/send", json=body)).json() == {"sent": True}
+    assert sent["/v1/chat/send/message"] == {"chat_id": "c1", "text": "Спасибо"}
+    answer = await async_client.post("/ozon/questions/q1/answer", json=body)
+    assert answer.status_code == 422
+    await async_client.post("/ozon/questions/q1/answer", json={**body, "sku": 5})
+    assert sent["/v1/question/answer/create"]["sku"] == 5
+    await async_client.post("/ozon/reviews/r1/answer", json=body)
+    opened = await async_client.post("/ozon/arbitration", json={"numbers": ["A-1"]})
+    assert opened.json() == {"opened": 1}
