@@ -472,7 +472,11 @@ class OzonSeller:
 
     async def create_report(self, kind: str, start: date | None, end: date | None) -> str:
         if kind == "products":
-            path, body = "/v1/report/products/create", {"language": "DEFAULT", "visibility": "ALL"}
+            path = "/v1/report/products/create"
+            body = {"language": "DEFAULT", "visibility": "ALL"}
+        elif kind == "marked" and start:
+            path = "/v1/report/marked-products-sales/create"
+            body = {"date": start.strftime("%Y-%m")}
         elif kind == "postings" and start and end:
             path = "/v1/report/postings/create"
             body = {
@@ -572,6 +576,34 @@ class OzonSeller:
 
     async def arbitration(self, numbers: list[str]) -> None:
         await self.premium("/v2/posting/fbs/arbitration", {"posting_number": numbers})
+
+    async def raw(self, path: str, body: dict) -> dict:
+        """Ответ Ozon как есть (без обёртки result), для разделов с нестабильной схемой."""
+        response = await self.post(path, body)
+        result = response.get("result")
+        return result if isinstance(result, (dict, list)) else response
+
+    async def discount_requests(self) -> list[dict]:
+        response = await self.post(
+            "/v1/actions/discounts-task/list", {"status": "NEW", "page": 1, "limit": 50}
+        )
+        return objects(response, "result")
+
+    async def discount_decision(self, approve: bool, task: dict) -> None:
+        path = "/v1/actions/discounts-task/" + ("approve" if approve else "decline")
+        await self.post(path, {"tasks": [task]})
+
+    async def cancellations(self) -> list[dict]:
+        response = await self.post(
+            "/v2/conditional-cancellation/list", {"filters": {}, "limit": 50, "last_id": 0}
+        )
+        return objects(response, "result")
+
+    async def cancellation_decision(
+        self, approve: bool, cancellation_id: int, comment: str
+    ) -> None:
+        path = "/v2/conditional-cancellation/" + ("approve" if approve else "reject")
+        await self.post(path, {"cancellation_id": cancellation_id, "comment": comment})
 
     async def supply_orders(self) -> list[dict]:
         states = [

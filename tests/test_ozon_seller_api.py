@@ -1827,3 +1827,49 @@ async def test_premium_sections_and_paid_tariff_message(async_client, ozon_mock,
     await async_client.post("/ozon/reviews/r1/answer", json=body)
     opened = await async_client.post("/ozon/arbitration", json={"numbers": ["A-1"]})
     assert opened.json() == {"opened": 1}
+
+
+async def test_finance_extras_discounts_and_cancellations(async_client, ozon_mock, monkeypatch):
+    sent = {}
+
+    def handler(path, data):
+        sent[path] = data
+        if path == "/v1/finance/balance":
+            return httpx.Response(200, json={"total": {"closing_balance": {"value": 5}}})
+        if path == "/v1/product/info/limit":
+            return httpx.Response(200, json={"daily_create": {"limit": 10, "usage": 1}})
+        if path == "/v1/actions/discounts-task/list":
+            return httpx.Response(200, json={"result": [{"id": 3, "requested_price": 90}]})
+        if path == "/v2/conditional-cancellation/list":
+            return httpx.Response(200, json={"result": [{"cancellation_id": 8}]})
+        if path == "/v1/report/marked-products-sales/create":
+            return httpx.Response(200, json={"result": {"code": "mk"}})
+        return httpx.Response(200, json={})
+
+    ozon_mock(handler)
+    get = async_client.get
+    query = {"start": "2026-11-01", "end": "2026-11-30"}
+    balance = (await get("/ozon/balance", params=query)).json()
+    assert balance["data"]["total"]["closing_balance"]["value"] == 5
+    long = {"start": "2026-01-01", "end": "2026-11-30"}
+    assert (await get("/ozon/balance", params=long)).status_code == 422
+    limits = (await get("/ozon/product-limits")).json()
+    assert limits["data"]["daily_create"]["limit"] == 10
+    assert (await get("/ozon/discount-requests")).json()["items"][0]["id"] == 3
+    assert (await get("/ozon/cancellations")).json()["items"][0]["cancellation_id"] == 8
+    marked = await async_client.post(
+        "/ozon/reports/create", json={"kind": "marked", "start": "2026-11-01"}
+    )
+    assert marked.json() == {"code": "mk"}
+    assert sent["/v1/report/marked-products-sales/create"] == {"date": "2026-11"}
+    post = async_client.post
+    decline = {"comment": "нет"}
+    assert (await post("/ozon/discount-requests/3/decline", json=decline)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    assert (await post("/ozon/discount-requests/3/approve", json={})).status_code == 422
+    await post("/ozon/discount-requests/3/approve", json={"price": "95"})
+    assert sent["/v1/actions/discounts-task/approve"]["tasks"][0]["approved_price"] == 95.0
+    await post("/ozon/discount-requests/3/decline", json=decline)
+    assert sent["/v1/actions/discounts-task/decline"]["tasks"][0]["seller_comment"] == "нет"
+    await post("/ozon/cancellations/8/reject", json=decline)
+    assert sent["/v2/conditional-cancellation/reject"] == {"cancellation_id": 8, "comment": "нет"}

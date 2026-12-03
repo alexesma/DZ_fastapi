@@ -51,7 +51,7 @@ from dz_fastapi.services.ozon_operations import (
     refresh_split_fbs,
     workflow_data,
 )
-from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record
+from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, utc_boundary
 from dz_fastapi.services.ozon_split import package_postings
 from dz_fastapi.services.ozon_sync import (
     OzonBusy,
@@ -1046,7 +1046,7 @@ async def download_labels(numbers: list[str] = Query(..., max_length=20)):
 
 
 class ReportRequest(BaseModel):
-    kind: str = Field(pattern="^(products|postings)$")
+    kind: str = Field(pattern="^(products|postings|marked)$")
     start: date | None = None
     end: date | None = None
 
@@ -1054,6 +1054,8 @@ class ReportRequest(BaseModel):
 @router.post("/reports/create")
 async def create_report(request: ReportRequest):
     """Запускает формирование отчёта в Ozon. Готовый файл появится в списке."""
+    if request.kind == "marked" and not request.start:
+        raise HTTPException(422, "Для отчёта по маркировке укажите месяц.")
     if request.kind == "postings" and not (request.start and request.end):
         raise HTTPException(422, "Для отчёта по отправлениям укажите период.")
     if request.start and request.end and (
@@ -1246,6 +1248,105 @@ async def arbitration(body: ArbitrationBody):
         async with open_seller(account_id()) as client:
             await client.arbitration(body.numbers)
     return {"opened": len(body.numbers)}
+
+
+async def raw_section(path: str, body: dict) -> dict:
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            return {"data": await client.raw(path, body)}
+
+
+def period_body(start: date, end: date) -> dict:
+    if end < start or (end - start).days > 92:
+        raise HTTPException(422, "Период: от начала до конца, не больше 92 дней.")
+    return {"date_from": utc_boundary(start), "date_to": utc_boundary(end, True)}
+
+
+@router.get("/balance")
+async def finance_balance(start: date, end: date):
+    return await raw_section("/v1/finance/balance", period_body(start, end))
+
+
+@router.get("/buyout")
+async def finance_buyout(start: date, end: date):
+    return await raw_section("/v1/finance/products/buyout", period_body(start, end))
+
+
+@router.get("/settlement")
+async def finance_settlement(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
+    return await raw_section("/v1/finance/mutual-settlement", {"date": month})
+
+
+@router.get("/realization-postings")
+async def realization_postings(
+    month: int = Query(ge=1, le=12), year: int = Query(ge=2020, le=2100)
+):
+    return await raw_section(
+        "/v1/finance/realization/posting", {"month": month, "year": year}
+    )
+
+
+@router.get("/product-limits")
+async def product_limits():
+    return await raw_section("/v1/product/info/limit", {})
+
+
+class Decision(BaseModel):
+    comment: str = Field("", max_length=1000)
+    price: Decimal | None = None
+    quantity_min: int | None = Field(None, ge=1)
+    quantity_max: int | None = Field(None, ge=1)
+
+
+@router.get("/discount-requests")
+async def discount_requests():
+    """Заявки покупателей на скидку (статус «новые»)."""
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.discount_requests()
+    return {"items": rows}
+
+
+@router.post("/discount-requests/{task_id}/{decision}")
+async def discount_decision(task_id: int, decision: str, body: Decision):
+    require_catalog_writes()
+    if decision not in {"approve", "decline"}:
+        raise HTTPException(404, "Неизвестное решение.")
+    task: dict = {"id": task_id, "seller_comment": body.comment.strip()}
+    if decision == "approve":
+        if body.price is None:
+            raise HTTPException(422, "Укажите цену, которую вы согласны установить.")
+        task["approved_price"] = float(body.price.quantize(Decimal("0.01")))
+        if body.quantity_min:
+            task["approved_quantity_min"] = body.quantity_min
+        if body.quantity_max:
+            task["approved_quantity_max"] = body.quantity_max
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.discount_decision(decision == "approve", task)
+    return {"done": decision}
+
+
+@router.get("/cancellations")
+async def cancellations():
+    """Заявки на условную отмену rFBS."""
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.cancellations()
+    return {"items": rows}
+
+
+@router.post("/cancellations/{cancellation_id}/{decision}")
+async def cancellation_decision(cancellation_id: int, decision: str, body: Decision):
+    require_catalog_writes()
+    if decision not in {"approve", "reject"}:
+        raise HTTPException(404, "Неизвестное решение.")
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            await client.cancellation_decision(
+                decision == "approve", cancellation_id, body.comment.strip()
+            )
+    return {"done": decision}
 
 
 @router.get("/supplies")
