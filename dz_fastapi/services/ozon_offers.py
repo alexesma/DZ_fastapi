@@ -175,4 +175,6 @@ async def suggest_parts(session: AsyncSession, offer_id: str, limit: int = 10) -
                         and variant == offer_id,
                     },
                 )
-    return sorted(found.values(), key=lambda item: not item["exact"])[:limit]
+    # Сам комплект (артикул с суффиксом KIT) не может быть своей же деталью.
+    parts = [item for item in found.values() if not item["oem_number"].upper().endswith(KIT_SUFFIX)]
+    return sorted(parts, key=lambda item: not item["exact"])[:limit]

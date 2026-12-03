@@ -482,7 +482,16 @@ class OzonSeller:
         raise OzonError("Ozon не отдаёт список способов доставки для этого аккаунта.")
 
     async def labels(self, numbers: list[str]) -> bytes:
-        response = await self.request("/v2/posting/fbs/package-label", {"posting_number": numbers})
+        try:
+            response = await self.request(
+                "/v2/posting/fbs/package-label", {"posting_number": numbers}
+            )
+        except OzonError as exc:
+            if "INVALID_ARGUMENT" in str(exc):
+                raise OzonError(
+                    "Ozon не выдаёт этикетку: отправление не собрано или уже передано в доставку."
+                ) from None
+            raise
         if not response.content.startswith(b"%PDF-"):
             raise OzonError("Ozon ещё не подготовил PDF-этикетки. Повторите позже.")
         return response.content
@@ -749,10 +758,7 @@ class OzonSeller:
         return result
 
     async def label(self, number: str) -> bytes:
-        response = await self.request("/v2/posting/fbs/package-label", {"posting_number": [number]})
-        if not response.content.startswith(b"%PDF-"):
-            raise OzonError("Ozon ещё не подготовил PDF-этикетку. Повторите позже.")
-        return response.content
+        return await self.labels([number])
 
     async def create_carriage(self, method_id: int) -> int:
         response = await self.post("/v1/carriage/create", {"delivery_method_id": method_id})
