@@ -70,7 +70,10 @@ async def test_fbs_sync_is_idempotent_and_account_scoped(async_client, ozon_mock
             return httpx.Response(
                 200,
                 json={
-                    "postings": [{"posting_number": "002", "status": "delivered"}],
+                    "postings": [{
+                        "posting_number": "002", "status": "delivered",
+                        "in_process_at": "2026-12-03T20:59:59Z",
+                    }],
                     "has_next": False,
                 },
             )
@@ -81,6 +84,8 @@ async def test_fbs_sync_is_idempotent_and_account_scoped(async_client, ozon_mock
                     {
                         "posting_number": "001",
                         "status": first_status,
+                        "created_at": "2026-12-03T21:00:00Z",
+                        "in_process_at": "2026-12-03T20:00:00Z",
                         "customer": {"name": "hidden"},
                         "products": [{"sku": 100, "offer_id": "DZ-01", "quantity": 2}],
                     }
@@ -100,6 +105,12 @@ async def test_fbs_sync_is_idempotent_and_account_scoped(async_client, ozon_mock
     assert rows["total"] == 1
     assert rows["items"][0]["id"] == "001"
     assert "customer" not in rows["items"][0]["data"]
+    path = "/ozon/records/fbs"
+    filtered = await async_client.get(f"{path}?date_field=created&date_from=2026-12-04")
+    assert [row["id"] for row in filtered.json()["items"]] == ["001"]
+    assert filtered.json()["statuses"] == ["delivered", "delivering"]
+    ordered = await async_client.get(f"{path}?sort=created&direction=asc")
+    assert [row["id"] for row in ordered.json()["items"]] == ["002", "001"]
     monkeypatch.setattr(settings, "ozon_client_id", "321")
     assert (await async_client.get("/ozon/records/fbs")).json()["total"] == 0
 

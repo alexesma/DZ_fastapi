@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import DateTime, cast, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -138,17 +138,50 @@ async def check():
             return await client.check_access()
 
 
+def record_date_columns(dataset: Dataset) -> dict:
+    def timestamp(key: str):
+        return func.nullif(OzonRecord.payload[key].as_string(), "")
+
+    columns = {"updated": OzonRecord.synced_at}
+    if dataset in {Dataset.FBS, Dataset.FBO}:
+        columns["created"] = cast(
+            func.coalesce(timestamp("created_at"), timestamp("in_process_at")),
+            DateTime(timezone=True),
+        )
+        columns["shipment"] = cast(timestamp("shipment_date"), DateTime(timezone=True))
+    elif dataset == Dataset.RETURNS:
+        columns["status_changed"] = cast(timestamp("status_changed_at"), DateTime(timezone=True))
+    return columns
+
+
 @router.get("/records/{dataset}")
 async def records(
     dataset: Dataset,
     q: str = Query("", max_length=255),
     exact: bool = False,
     status_filter: str = Query("", alias="status", max_length=128),
+    date_field: Literal["created", "shipment", "status_changed", "updated"] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    sort: Literal["created", "shipment", "status_changed", "updated", "status"] | None = None,
+    direction: Literal["asc", "desc"] = "desc",
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
 ):
-    filters = list(scope(account_id(), dataset))
+    account = account_id()
+    filters = list(scope(account, dataset))
+    columns = record_date_columns(dataset)
+    if date_field is not None and date_field not in columns:
+        raise HTTPException(422, "Эта дата недоступна на выбранной вкладке.")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "Начало периода должно предшествовать концу.")
+    date_column = columns[date_field or ("created" if "created" in columns else "updated")]
+    if date_from:
+        filters.append(date_column >= datetime.combine(date_from, datetime.min.time(), MOSCOW))
+    if date_to and date_to < date.max:
+        until = datetime.combine(date_to + timedelta(days=1), datetime.min.time(), MOSCOW)
+        filters.append(date_column < until)
     if q and exact:
         filters.append(OzonRecord.external_id == q)
     elif q:
@@ -159,12 +192,27 @@ async def records(
     if status_filter:
         filters.append(OzonRecord.status == status_filter)
     total = await session.scalar(select(func.count()).select_from(OzonRecord).where(*filters))
-    order_column = OzonRecord.synced_at if dataset == Dataset.STOCK else OzonRecord.external_id
+    order_columns = {**columns, "status": OzonRecord.status}
+    if sort is not None and sort not in order_columns:
+        raise HTTPException(422, "Эта сортировка недоступна на выбранной вкладке.")
+    order_column = order_columns.get(sort)
+    if order_column is None:
+        order_column = columns.get("created", OzonRecord.external_id)
+        if dataset == Dataset.STOCK:
+            order_column = OzonRecord.synced_at
+    order_by = order_column.asc() if direction == "asc" else order_column.desc()
+    statuses = []
+    if not exact:
+        statuses = list(await session.scalars(
+            select(OzonRecord.status).distinct()
+            .where(*scope(account, dataset), OzonRecord.status != "")
+            .order_by(OzonRecord.status)
+        ))
     rows = (
         await session.scalars(
             select(OzonRecord)
             .where(*filters)
-            .order_by(order_column.desc(), OzonRecord.id.desc())
+            .order_by(order_by.nulls_last(), OzonRecord.id.desc())
             .offset(offset)
             .limit(limit)
         )
@@ -186,6 +234,7 @@ async def records(
         )
     return {
         "offers": names,
+        "statuses": statuses,
         "total": total,
         "items": [
             {
@@ -919,6 +968,22 @@ async def archive_product(
         async with open_seller(account) as client:
             await client.archive_products([product_id], change.archive)
     return {"archived": change.archive}
+
+
+@router.get("/photos/{offer_id:path}")
+async def product_photos(offer_id: str):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            response = await client.post("/v3/product/info/list", {"offer_id": [offer_id]})
+        items = objects(response, "items")
+    urls = []
+    for item in items:
+        for key in ("primary_image", "images"):
+            value = item.get(key)
+            urls.extend(value if isinstance(value, list) else [value])
+    return {"items": list(dict.fromkeys(
+        url for url in urls if isinstance(url, str) and url.startswith(("https://", "http://"))
+    ))}
 
 
 @router.post("/photos/{offer_id:path}")
