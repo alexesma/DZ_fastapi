@@ -2450,6 +2450,7 @@ async def list_supplier_receipts_endpoint(
     posted: Optional[bool] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    search: Optional[str] = None,
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -2459,6 +2460,7 @@ async def list_supplier_receipts_endpoint(
         posted=posted,
         date_from=date_from,
         date_to=date_to,
+        search=search,
     )
     await check_receipts_marking_local(session, receipts)
     return [

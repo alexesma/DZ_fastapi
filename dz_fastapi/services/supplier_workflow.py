@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -747,6 +747,7 @@ async def list_supplier_receipts(
     posted: Optional[bool] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    search: Optional[str] = None,
 ) -> list[SupplierReceipt]:
     stmt = (
         select(SupplierReceipt)
@@ -764,6 +765,14 @@ async def list_supplier_receipts(
         stmt = stmt.where(SupplierReceipt.posted_at.is_not(None))
     elif posted is False:
         stmt = stmt.where(SupplierReceipt.posted_at.is_(None))
+    term = (search or '').strip()
+    if term:
+        conditions = [
+            SupplierReceipt.document_number.ilike(f'%{term}%'),
+        ]
+        if term.isdigit() and len(term) <= 9:
+            conditions.append(SupplierReceipt.id == int(term))
+        stmt = stmt.where(or_(*conditions))
     if date_from is not None:
         stmt = stmt.where(
             SupplierReceipt.created_at >= datetime.combine(date_from, datetime.min.time())
