@@ -7,6 +7,7 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
+from dz_fastapi.api.ozon import daily_accruals
 from dz_fastapi.core.config import settings
 from dz_fastapi.main import app
 from dz_fastapi.models.finance import BankAccount, BankStatement, BankTransaction, BankTxnDirection
@@ -84,6 +85,11 @@ async def test_fbs_sync_is_idempotent_and_account_scoped(async_client, ozon_mock
                     {
                         "posting_number": "001",
                         "status": first_status,
+                        "cancellation": {
+                            "cancellation_initiator": "Клиент",
+                            "cancel_reason": "Покупатель передумал",
+                            "extra": "не сохраняется",
+                        },
                         "created_at": "2026-12-03T21:00:00Z",
                         "in_process_at": "2026-12-03T20:00:00Z",
                         "customer": {"name": "hidden"},
@@ -111,6 +117,13 @@ async def test_fbs_sync_is_idempotent_and_account_scoped(async_client, ozon_mock
     assert filtered.json()["statuses"] == ["delivered", "delivering"]
     ordered = await async_client.get(f"{path}?sort=created&direction=asc")
     assert [row["id"] for row in ordered.json()["items"]] == ["002", "001"]
+    first_status = "cancelled"
+    assert (await async_client.post(endpoint, json={})).status_code == 200
+    cancelled = (await async_client.get(f"{path}?status=cancelled")).json()["items"][0]
+    assert cancelled["data"]["cancellation"] == {
+        "cancellation_initiator": "Клиент",
+        "cancel_reason": "Покупатель передумал",
+    }
     monkeypatch.setattr(settings, "ozon_client_id", "321")
     assert (await async_client.get("/ozon/records/fbs")).json()["total"] == 0
 
@@ -128,6 +141,43 @@ async def test_broken_pagination_writes_no_orders(async_client, ozon_mock):
     )
     assert (await async_client.post("/ozon/sync/fbs", json={})).status_code == 502
     assert (await async_client.get("/ozon/records/fbs")).json()["total"] == 0
+
+
+async def test_product_stock_filters_and_sort_work_before_pagination(async_client, ozon_mock):
+    def seller_stock(path, data):
+        assert path == "/v4/product/info/stocks"
+        return httpx.Response(200, json={"items": [
+            {"offer_id": "P1", "stocks": [
+                {"type": "fbs", "present": 12, "reserved": 3},
+                {"source": "FBS", "present": 4, "reserved": 2},
+                {"type": "fbo", "present": 2, "reserved": 2},
+            ]},
+            {"offer_id": "P2", "stocks": [
+                {"type": "fbo", "present": 7, "reserved": 1},
+                {"type": "fbs", "present": 1, "reserved": 3},
+            ]},
+            {"offer_id": "P3", "stocks": [
+                {"type": "fbo", "present": 5, "reserved": 2},
+                {"type": "rfbs", "present": 30, "reserved": 1},
+            ]},
+            {"offer_id": "P4", "stocks": [{"type": "fbs", "present": 4, "reserved": 1}]},
+        ], "cursor": ""})
+
+    ozon_mock(seller_stock)
+    assert (await async_client.post("/ozon/sync/products", json={})).status_code == 200
+    path = "/ozon/records/products"
+    ordered = (await async_client.get(f"{path}?sort=stock_fbs&direction=asc")).json()["items"]
+    assert [row["id"] for row in ordered] == ["P2", "P4", "P1", "P3"]
+    assert ordered[2]["data"]["stock_by_scheme"]["fbs"] == {
+        "present": 16, "reserved": 5, "available": 11,
+    }
+    assert "fbs" not in ordered[3]["data"]["stock_by_scheme"]
+    page = (await async_client.get(f"{path}?sort=stock_fbo&direction=desc&limit=1&offset=1")).json()
+    assert page["total"] == 4 and [row["id"] for row in page["items"]] == ["P3"]
+    both = (await async_client.get(f"{path}?stock_fbo=in_stock&stock_fbs=out_of_stock")).json()
+    assert both["total"] == 1 and both["items"][0]["id"] == "P2"
+    unknown = (await async_client.get(f"{path}?stock_fbs=unknown")).json()
+    assert [row["id"] for row in unknown["items"]] == ["P3"]
 
 
 async def test_stock_write_requires_flag_and_audits_confirmation(
@@ -1523,7 +1573,14 @@ async def test_prices_cancel_and_finance_reports(
             return httpx.Response(200, json={"result": True})
         if path == "/v3/posting/fbs/get":
             return httpx.Response(
-                200, json={"result": {"posting_number": "C-1", "status": "cancelled"}}
+                200, json={"result": {
+                    "posting_number": "C-1",
+                    "status": "cancelled",
+                    "cancellation": {
+                        "cancellation_initiator": "Продавец",
+                        "cancel_reason": "Товар закончился",
+                    },
+                }}
             )
         if path == "/v4/posting/fbs/list":
             return httpx.Response(
@@ -1568,6 +1625,8 @@ async def test_prices_cancel_and_finance_reports(
     assert (await async_client.post("/ozon/fbs/C-1/cancel", json=cancel)).json() == {
         "status": "cancelled"
     }
+    rows = (await async_client.get("/ozon/records/fbs?status=cancelled")).json()["items"]
+    assert rows[0]["data"]["cancellation"]["cancellation_initiator"] == "Продавец"
     legacy_report = await async_client.get("/ozon/reports/transactions")
     assert legacy_report.status_code == 410 and "Начисления" in legacy_report.json()["detail"]
     realization = (await async_client.get("/ozon/reports/realization?month=11&year=2026")).json()
@@ -1703,9 +1762,9 @@ async def test_content_rating_barcodes_seller_rating_and_labels(
                     ]
                 },
             )
-        if path == "/v1/delivery-method/list":
+        if path == "/v2/delivery-method/list":
             return httpx.Response(
-                200, json={"result": [{"id": 3, "name": "Курьер", "status": "ACTIVE"}]}
+                200, json={"delivery_methods": [{"id": 3, "name": "Курьер", "status": "ACTIVE"}]}
             )
         assert path == "/v2/posting/fbs/package-label"
         return httpx.Response(200, content=b"%PDF-1.4 x")
@@ -2174,3 +2233,71 @@ async def test_payout_plan_blocks_ambiguity_and_exports_only_matches(
     assert not parsed.errors
     assert [txn.amount for txn in parsed.transactions] == [Decimal("123.45")]
     assert parsed.account_number == bank.account_number
+
+
+def test_daily_accruals_summarize_signed_amounts_per_currency():
+    assert daily_accruals([
+        {"amount": "900.05"}, {"amount": "-120.10"},
+        {"amount": {"amount": "12.34", "currency_code": "USD"}},
+        {"amount": {"amount": "-2.00", "currency_code": "USD"}},
+    ]) == {
+        "count": 4,
+        "totals": [
+            {"currency": "RUB", "credits": "900.05", "debits": "-120.10", "net": "779.95"},
+            {"currency": "USD", "credits": "12.34", "debits": "-2.00", "net": "10.34"},
+        ],
+    }
+
+
+async def test_warehouse_details_and_disabled_rename(async_client, ozon_mock, monkeypatch):
+    id_fbs = 9007199254740993
+    address = {"address": "Москва", "latitude": 55.7, "longitude": 37.6}
+    calls = []
+
+    def handler(path, data):
+        calls.append(path)
+        if path == "/v2/warehouse/list":
+            return httpx.Response(200, json={
+                "warehouses": [
+                    {
+                        "warehouse_id": id_fbs, "name": "Основной", "is_rfbs": False,
+                        "status": "ACTIVE", "address_info": address,
+                        "first_mile": {"type": "DROP_OFF"}, "working_days": ["MONDAY"],
+                    },
+                    {"warehouse_id": 25, "is_rfbs": True, "address_info": address},
+                ],
+                "has_next": False,
+            })
+        if path == "/v1/warehouse/fbs/update":
+            assert data == {
+                "warehouse_id": id_fbs, "name": "Новое название",
+                "address_coordinates": {"latitude": 55.7, "longitude": 37.6},
+            }
+            return httpx.Response(200, json={"operation_id": "op-id"})
+        if path == "/v1/warehouse/operation/status":
+            assert data["operation_id"] == "op-id"
+            return httpx.Response(200, json={"status": "SUCCESS"})
+        assert path == "/v2/delivery-method/list"
+        assert data["filter"] == {"warehouse_ids": ["25"]}
+        return httpx.Response(
+            200, json={"delivery_methods": [{"id": id_fbs, "warehouse_id": 25}], "has_next": False}
+        )
+
+    ozon_mock(handler)
+    assert (await async_client.post("/ozon/sync/warehouses", json={})).status_code == 200
+    rows = (await async_client.get("/ozon/records/warehouses")).json()["items"]
+    warehouse = next(row for row in rows if row["id"] == str(id_fbs))
+    assert warehouse["data"]["address_info"]["address"] == "Москва"
+    assert warehouse["data"]["first_mile"]["type"] == "DROP_OFF"
+    rename = f"/ozon/warehouses/{id_fbs}/rename"
+    body = {"name": "Новое название"}
+    monkeypatch.setattr(settings, "ozon_allow_warehouse_writes", False)
+    assert (await async_client.post(rename, json=body)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_warehouse_writes", True)
+    assert (await async_client.post("/ozon/warehouses/25/rename", json=body)).status_code == 422
+    assert "/v1/warehouse/fbs/update" not in calls
+    assert (await async_client.post(rename, json=body)).json() == {"operation_id": "op-id"}
+    status = await async_client.get("/ozon/warehouses/operation-status?operation_id=op-id")
+    assert status.json()["status"] == "SUCCESS"
+    methods = (await async_client.get("/ozon/delivery-methods?warehouse_id=25")).json()["items"]
+    assert methods[0]["id"] == str(id_fbs) and methods[0]["warehouse_id"] == "25"

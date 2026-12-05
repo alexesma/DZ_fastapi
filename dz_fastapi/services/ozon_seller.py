@@ -430,22 +430,14 @@ class OzonSeller:
         response = await self.post("/v1/rating/summary", {})
         return objects(response, "groups")
 
-    async def delivery_methods(self) -> list[dict]:
-        body = {"filter": {}, "limit": 50, "offset": 0}
-        for path in ("/v1/delivery-method/list", "/v2/delivery-method/list"):
-            try:
-                response = await self.request(path, body)
-                data = response.json()
-            except OzonError as exc:
-                if "HTTP 404" in str(exc):
-                    continue
-                raise
-            except ValueError:
-                raise OzonError("Ozon вернул ответ неожиданного формата.") from None
-            if isinstance(data, dict):
-                data = data.get("result")
-            return [item for item in data or [] if isinstance(item, dict)]
-        raise OzonError("Ozon не отдаёт список способов доставки для этого аккаунта.")
+    async def delivery_methods(self, warehouse_id: str | None = None) -> list[dict]:
+        filter_by = {"warehouse_ids": [warehouse_id]} if warehouse_id else {}
+        return await self.paginate(
+            "/v2/delivery-method/list",
+            {"filter": filter_by, "limit": 50, "cursor": ""},
+            "delivery_methods",
+            "cursor",
+        )
 
     async def labels(self, numbers: list[str]) -> bytes:
         try:
@@ -884,6 +876,17 @@ def compact_record(dataset: Dataset, item: dict) -> tuple[str, str, dict]:
             "shipment_date",
             "delivering_date",
         )
+        cancellation = item.get("cancellation")
+        if payload.get("status") == "cancelled" and isinstance(cancellation, dict):
+            details = {
+                name: value.strip()
+                for name, value in fields(
+                    cancellation, "cancellation_initiator", "cancel_reason"
+                ).items()
+                if isinstance(value, str) and value.strip()
+            }
+            if details:
+                payload["cancellation"] = details
         if item.get("parent_posting_number"):
             payload["parent_posting_number"] = item["parent_posting_number"]
         delivery = item.get("delivery_method") or {}
@@ -920,7 +923,14 @@ def compact_record(dataset: Dataset, item: dict) -> tuple[str, str, dict]:
         ]
     elif dataset == Dataset.WAREHOUSES:
         key = item.get("warehouse_id")
-        payload = fields(item, "name", "status", "is_rfbs", "is_archived")
+        payload = fields(
+            item, "name", "status", "is_rfbs", "is_archived", "warehouse_type",
+            "created_at", "updated_at", "cut_in_time", "working_days", "postings_limit",
+            "has_postings_limit", "is_auto_assembly", "is_waybill_enabled", "is_express",
+        )
+        for field in ("address_info", "first_mile", "timetable"):
+            if isinstance(item.get(field), dict):
+                payload[field] = item[field]
     elif dataset == Dataset.CASH_FLOW:
         key = item.get("id")
         payload = item

@@ -3,13 +3,13 @@ import logging
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, cast, func, select
+from sqlalchemy import JSON, BigInteger, DateTime, case, cast, column, func, literal, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -128,6 +128,7 @@ async def status():
         "fbs_assembly": settings.ozon_allow_fbs_assembly,
         "product_writes": settings.ozon_allow_product_writes,
         "fbo_writes": settings.ozon_allow_fbo_writes,
+        "warehouse_writes": settings.ozon_allow_warehouse_writes,
     }
 
 
@@ -154,6 +155,65 @@ def record_date_columns(dataset: Dataset) -> dict:
     return columns
 
 
+def daily_accruals(entries: list[dict]) -> dict:
+    by_currency = {}
+    for entry in entries:
+        amount = entry.get("amount")
+        currency = "RUB"
+        if isinstance(amount, dict):
+            currency = amount.get("currency_code") or amount.get("currency") or currency
+            amount = amount.get("amount")
+        try:
+            value = Decimal(str(amount))
+        except InvalidOperation:
+            continue
+        if not value.is_finite():
+            continue
+        totals = by_currency.setdefault(currency, {"credits": Decimal(0), "debits": Decimal(0)})
+        totals["credits" if value >= 0 else "debits"] += value
+    return {
+        "count": len(entries),
+        "totals": [
+            {
+                "currency": currency,
+                "credits": str(totals["credits"]),
+                "debits": str(totals["debits"]),
+                "net": str(totals["credits"] + totals["debits"]),
+            }
+            for currency, totals in sorted(by_currency.items())
+        ],
+    }
+
+
+STOCK_SCHEMES = ("fbo", "fbs")
+StockFilter = Literal["in_stock", "out_of_stock", "unknown"]
+
+
+def product_stock_totals():
+    raw = OzonRecord.payload["stocks"]
+    safe_array = case((func.json_typeof(raw) == "array", raw), else_=cast(literal("[]"), JSON))
+    entry = func.json_array_elements(safe_array).table_valued(column("value", JSON)).alias("stock")
+    scheme = func.lower(func.coalesce(
+        func.nullif(func.btrim(entry.c.value["type"].as_string()), ""),
+        func.btrim(entry.c.value["source"].as_string()),
+    ))
+
+    def quantity(key):
+        value = entry.c.value[key].as_string()
+        return case((value.op("~")(r"^-?[0-9]{1,18}$"), cast(value, BigInteger)))
+
+    present = quantity("present")
+    reserved = func.coalesce(quantity("reserved"), 0)
+    totals = []
+    for name in STOCK_SCHEMES:
+        matches = (scheme == name) & present.is_not(None)
+        totals.extend([
+            func.sum(present).filter(matches).label(f"{name}_present"),
+            func.sum(reserved).filter(matches).label(f"{name}_reserved"),
+        ])
+    return select(*totals).select_from(entry).correlate(OzonRecord).lateral("product_stock")
+
+
 @router.get("/records/{dataset}")
 async def records(
     dataset: Dataset,
@@ -163,7 +223,11 @@ async def records(
     date_field: Literal["created", "shipment", "status_changed", "updated"] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
-    sort: Literal["created", "shipment", "status_changed", "updated", "status"] | None = None,
+    sort: Literal[
+        "created", "shipment", "status_changed", "updated", "status", "stock_fbo", "stock_fbs"
+    ] | None = None,
+    stock_fbo: StockFilter | None = None,
+    stock_fbs: StockFilter | None = None,
     direction: Literal["asc", "desc"] = "desc",
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -191,10 +255,31 @@ async def records(
         filters.append(matches)
     if status_filter:
         filters.append(OzonRecord.status == status_filter)
-    total = await session.scalar(select(func.count()).select_from(OzonRecord).where(*filters))
     order_columns = {**columns, "status": OzonRecord.status}
+    result_query = select(OzonRecord)
+    count_query = select(func.count()).select_from(OzonRecord)
+    stock_totals = None
+    if dataset == Dataset.PRODUCTS:
+        stock_totals = product_stock_totals()
+        result_query = result_query.add_columns(*stock_totals.c).join(stock_totals, true())
+        if stock_fbo or stock_fbs:
+            count_query = count_query.join(stock_totals, true())
+        for scheme, selected in zip(STOCK_SCHEMES, (stock_fbo, stock_fbs), strict=True):
+            present = stock_totals.c[f"{scheme}_present"]
+            reserved = stock_totals.c[f"{scheme}_reserved"]
+            available = case((present.is_not(None), func.greatest(present - reserved, 0)))
+            order_columns[f"stock_{scheme}"] = available
+            if selected == "in_stock":
+                filters.append(available > 0)
+            elif selected == "out_of_stock":
+                filters.append(available == 0)
+            elif selected == "unknown":
+                filters.append(available.is_(None))
+    elif stock_fbo or stock_fbs:
+        raise HTTPException(422, "Фильтры остатков доступны на вкладке товаров.")
     if sort is not None and sort not in order_columns:
         raise HTTPException(422, "Эта сортировка недоступна на выбранной вкладке.")
+    total = await session.scalar(count_query.where(*filters))
     order_column = order_columns.get(sort)
     if order_column is None:
         order_column = columns.get("created", OzonRecord.external_id)
@@ -208,16 +293,28 @@ async def records(
             .where(*scope(account, dataset), OzonRecord.status != "")
             .order_by(OzonRecord.status)
         ))
-    rows = (
-        await session.scalars(
-            select(OzonRecord)
-            .where(*filters)
+    records_page = (
+        await session.execute(
+            result_query.where(*filters)
             .order_by(order_by.nulls_last(), OzonRecord.id.desc())
             .offset(offset)
             .limit(limit)
         )
     ).all()
-    links = await record_links(session, account_id(), dataset, rows)
+    rows = [item[0] for item in records_page]
+    stock_by_record = {}
+    if stock_totals is not None:
+        for record, *values in records_page:
+            totals = {}
+            for index, scheme in enumerate(STOCK_SCHEMES):
+                present, reserved = values[index * 2:index * 2 + 2]
+                if present is not None:
+                    totals[scheme] = {
+                        "present": int(present), "reserved": int(reserved),
+                        "available": int(max(0, present - reserved)),
+                    }
+            stock_by_record[record.id] = totals
+    links = await record_links(session, account, dataset, rows)
     names = {}
     if dataset in {Dataset.FBS, Dataset.FBO}:
         names = await offer_names(
@@ -242,8 +339,10 @@ async def records(
                 "status": row.status,
                 "synced_at": row.synced_at,
                 "data": (
-                    {"count": len(row.payload["accruals"])}
+                    daily_accruals(row.payload["accruals"])
                     if dataset == Dataset.FINANCE
+                    else {**row.payload, "stock_by_scheme": stock_by_record[row.id]}
+                    if row.id in stock_by_record
                     else row.payload
                 ),
                 "workflow": links.get(row.id),
@@ -396,7 +495,7 @@ async def finance(day: date, session: AsyncSession = Depends(get_session)):
     )
     if record is None:
         raise HTTPException(404, "Начисления за выбранный день ещё не загружены.")
-    return {"items": record.payload["accruals"]}
+    return {"items": record.payload["accruals"], **daily_accruals(record.payload["accruals"])}
 
 
 @router.post("/sync/{dataset}")
@@ -810,7 +909,10 @@ async def cancel_posting(
             await client.cancel_posting(number, cancel.reason_id, cancel.message)
             remote = await client.posting_detail(number)
     if isinstance(remote.get("status"), str):
-        record.status = remote["status"][:128]
+        _, record.status, updated = compact_record(Dataset.FBS, remote)
+        record.payload = {**record.payload, "status": record.status}
+        if updated.get("cancellation"):
+            record.payload["cancellation"] = updated["cancellation"]
         record.synced_at = datetime.now(timezone.utc)
     await session.commit()
     return {"status": record.status}
@@ -1114,14 +1216,81 @@ async def seller_rating():
     }
 
 
-@router.get("/delivery-methods")
-async def delivery_methods():
+class WarehouseRename(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+
+
+@router.post("/warehouses/{warehouse_id}/rename")
+async def rename_warehouse(warehouse_id: int, body: WarehouseRename):
+    if not settings.ozon_allow_warehouse_writes:
+        raise HTTPException(403, "Изменение складов Ozon отключено на сервере.")
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "Укажите название склада.")
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
-            rows = await client.delivery_methods()
+            response = await client.post("/v2/warehouse/list", {
+                "warehouse_ids": [str(warehouse_id)], "limit": 1,
+            })
+            data = next(
+                (row for row in objects(response, "warehouses")
+                 if str(row.get("warehouse_id")) == str(warehouse_id)),
+                None,
+            )
+            if data is None:
+                raise HTTPException(404, "Ozon не нашёл склад.")
+            if data.get("is_rfbs") is True or (
+                data.get("is_rfbs") is not False
+                and str(data.get("warehouse_type", "")).lower() != "fbs"
+            ):
+                raise HTTPException(422, "В DragonZap переименование доступно для склада FBS.")
+            status = str(data.get("status", "")).lower()
+            if data.get("is_archived") or status in {"archive", "archived"}:
+                raise HTTPException(422, "Склад находится в архиве.")
+            address = data.get("address_info") or {}
+            try:
+                latitude, longitude = float(address["latitude"]), float(address["longitude"])
+            except (TypeError, ValueError, KeyError):
+                raise HTTPException(422, "Ozon не вернул координаты склада.") from None
+            if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+                raise HTTPException(422, "Ozon вернул некорректные координаты склада.")
+            response = await client.post("/v1/warehouse/fbs/update", {
+                "warehouse_id": warehouse_id,
+                "name": name,
+                "address_coordinates": {"latitude": latitude, "longitude": longitude},
+            })
+        operation = response.get("operation_id")
+        if not isinstance(operation, str) or not operation:
+            raise OzonError("Ozon не вернул номер операции изменения склада.")
+    return {"operation_id": operation}
+
+
+@router.get("/warehouses/operation-status")
+async def warehouse_operation_status(operation_id: str = Query(min_length=1, max_length=255)):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            response = await client.post("/v1/warehouse/operation/status", {
+                "operation_id": operation_id,
+            })
+    return {"status": response.get("status"), "error": response.get("error")}
+
+
+@router.get("/delivery-methods")
+async def delivery_methods(warehouse_id: str | None = Query(None, pattern=r"^[0-9]{1,19}$")):
+    with translate_ozon_errors():
+        async with open_seller(account_id()) as client:
+            rows = await client.delivery_methods(warehouse_id)
     return {
         "items": [
-            {key: row.get(key) for key in ("id", "name", "status", "warehouse_id", "company_id")}
+            {
+                key: (
+                    str(row[key])
+                    if key.endswith("id") and row.get(key) is not None
+                    else row.get(key)
+                )
+                for key in ("id", "name", "status", "warehouse_id", "company_id", "provider_id",
+                            "tpl_integration_type", "cutoff")
+            }
             for row in rows
         ]
     }

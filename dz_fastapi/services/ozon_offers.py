@@ -123,15 +123,17 @@ async def offer_names(session: AsyncSession, account: str, offers: list[str]) ->
         return {}
     rows = (
         await session.execute(
-            select(OzonOfferLink.offer_id, AutoPart.id, AutoPart.oem_number, Brand.name)
+            select(
+                OzonOfferLink.offer_id, AutoPart.id, AutoPart.oem_number, Brand.name, AutoPart.name
+            )
             .join(AutoPart, AutoPart.id == OzonOfferLink.autopart_id)
             .join(Brand, Brand.id == AutoPart.brand_id)
             .where(OzonOfferLink.account_id == account, OzonOfferLink.offer_id.in_(offers))
         )
     ).all()
     return {
-        offer: {"autopart_id": part_id, "oem": oem, "brand": brand}
-        for offer, part_id, oem, brand in rows
+        offer: {"autopart_id": part_id, "oem": oem, "brand": brand, "name": name}
+        for offer, part_id, oem, brand, name in rows
     }
 
 
