@@ -11,6 +11,8 @@ from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import StockLot
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent, OneCExchangeEventStatus
 from dz_fastapi.models.partner import (
+    CUSTOMER_ORDER_STATUS,
+    ClientContract,
     CustomerOrder,
     Provider,
     SupplierOrder,
@@ -554,6 +556,65 @@ async def test_history_backfill_is_idempotent_and_isolated_from_json_queue(
         test_session, channel=CHANNEL_JSON, entity_types=["supplier_receipt"]
     )
     assert batch is None
+
+
+@pytest.mark.asyncio
+async def test_order_payload_uses_customer_contract_added_after_enqueue(
+    test_session, created_customers
+):
+    customer = created_customers[0]
+    order = CustomerOrder(
+        customer_id=customer.id,
+        order_number="contract-ed-order",
+        status=CUSTOMER_ORDER_STATUS.PROCESSED,
+    )
+    test_session.add(order)
+    await test_session.flush()
+    event = _event(order.id)
+    event.entity_type = "customer_order"
+    event.payload = {"document_id": order.id, "customer": {"id": customer.id}}
+    with pytest.raises(ValueError, match="не задан основной договор"):
+        await dispatch.current_event_payload(test_session, event)
+
+    customer.one_c_contract_number = "17"
+    customer.one_c_contract_date = date(2026, 2, 1)
+    payload = await dispatch.current_event_payload(test_session, event)
+
+    assert payload["customer"]["one_c_contract"]["number"] == "17"
+    assert "one_c_contract" not in event.payload["customer"]
+
+
+@pytest.mark.asyncio
+async def test_receipt_payload_prefers_selected_contract_over_provider_default(
+    test_session, created_providers
+):
+    provider = created_providers[0]
+    provider.one_c_contract_name = "Основной договор"
+    provider.one_c_contract_number = "1"
+    provider.one_c_contract_date = date(2026, 1, 1)
+    contract = ClientContract(
+        client_id=provider.id, role="supplier", number="2", contract_date=date(2026, 2, 1)
+    )
+    test_session.add(contract)
+    await test_session.flush()
+    receipt = SupplierReceipt(
+        provider_id=provider.id,
+        contract_id=contract.id,
+        document_number="CONTRACT-ED-2",
+        document_date=date(2026, 11, 5),
+        posted_at=now_moscow(),
+    )
+    test_session.add(receipt)
+    await test_session.flush()
+    event = _event(receipt.id)
+    event.payload = {"provider": {"id": provider.id}}
+
+    payload = await dispatch.current_event_payload(test_session, event, repair_receipt=False)
+
+    selected = payload["provider"]["one_c_contract"]
+    assert selected["id"] == contract.id
+    assert selected["number"] == "2"
+    assert selected["name"] == contract.label
 
 
 @pytest.mark.asyncio

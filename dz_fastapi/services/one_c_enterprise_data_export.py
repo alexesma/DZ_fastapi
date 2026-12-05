@@ -159,7 +159,12 @@ def _supplier_contract_key(
     contract = provider.get("one_c_contract") or {}
     name = _required(contract.get("name"), "договор 1С у поставщика")
     provider_id = _required(provider.get("id"), "ID поставщика для договора 1С")
-    _add(parent, "Ссылка", contract.get("guid") or _guid("supplier-contract", provider_id))
+    generated_ref = (
+        _guid("supplier-document-contract", contract["id"])
+        if contract.get("id")
+        else _guid("supplier-contract", provider_id)
+    )
+    _add(parent, "Ссылка", contract.get("guid") or generated_ref)
     _add(parent, "ВидДоговора", "СПоставщиком")
     _organization(parent, company)
     _counterparty_key(_add(parent, "Контрагент"), provider, "provider")
@@ -172,7 +177,7 @@ def _supplier_contract_key(
 def _customer_contract(customer: dict[str, Any]) -> dict[str, Any] | None:
     """Договор покупателя, если он задан в карточке клиента."""
     contract = customer.get("one_c_contract") or {}
-    if contract.get("guid") or contract.get("name"):
+    if contract.get("guid") or contract.get("name") or contract.get("number"):
         return contract
     return None
 
@@ -482,6 +487,8 @@ def serialize_object(
 
     if object_type == "Документ.ЗаказКлиента":
         _currency(node)
+        if _customer_contract(payload["customer"]) is not None:
+            _customer_settlements(node, payload["customer"], company)
         _add(node, "Сумма", _decimal(_amount(payload.get("items") or [])))
         _warehouse(node, payload.get("warehouse"))
         _counterparty_key(_add(node, "Контрагент"), payload["customer"], "customer")
@@ -710,7 +717,7 @@ def event_body_objects(
         )
     if party_key == "provider" and not (payload[party_key].get("one_c_contract") or {}).get("guid"):
         add_reference("Справочник.Договоры", payload[party_key])
-    if object_type == "Документ.РеализацияТоваровУслуг":
+    if object_type in {"Документ.ЗаказКлиента", "Документ.РеализацияТоваровУслуг"}:
         contract = _customer_contract(payload["customer"])
         # Договор без ссылки УНФ создаём сами — раньше, чем на него сошлётся документ.
         if contract is not None and not contract.get("guid"):

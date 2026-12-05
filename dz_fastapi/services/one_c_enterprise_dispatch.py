@@ -34,6 +34,7 @@ from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
 from dz_fastapi.models.partner import (
     CUSTOMER_ORDER_STATUS,
     SUPPLIER_ORDER_STATUS,
+    ClientContract,
     Customer,
     CustomerOrder,
     Provider,
@@ -414,12 +415,35 @@ async def _current_payload(
                     "проверьте авто-черновик и исходное письмо"
                 )
         party = event.payload.get("provider") or {}
-        provider = await session.get(Provider, party.get("id")) if party.get("id") else None
+        provider = await session.get(Provider, receipt.provider_id) if receipt.provider_id else None
         if provider is None:
             raise ValueError("Поставщик поступления не найден")
-        if ensure_provider_contract(provider):
-            session.add(provider)
-            await session.flush()
+        if receipt.contract_id is not None:
+            contract = await session.get(ClientContract, receipt.contract_id)
+            if contract is None or contract.client_id != provider.id or contract.role != "supplier":
+                raise ValueError(f"В поступлении №{receipt.id} указан договор другого контрагента")
+            matches_main = (
+                contract.number == provider.one_c_contract_number
+                and contract.contract_date == provider.one_c_contract_date
+            )
+            contract_data = {
+                "id": contract.id,
+                "name": contract.name or contract.label,
+                "number": contract.number,
+                "date": contract.contract_date,
+                "guid": contract.one_c_guid
+                or (provider.one_c_contract_guid if matches_main else None),
+            }
+        else:
+            if ensure_provider_contract(provider):
+                session.add(provider)
+                await session.flush()
+            contract_data = {
+                "name": provider.one_c_contract_name,
+                "number": provider.one_c_contract_number,
+                "date": provider.one_c_contract_date,
+                "guid": provider.one_c_contract_guid,
+            }
         if repair_receipt:
             from dz_fastapi.services.inventory_stock import ensure_posted_receipt_stock
 
@@ -430,12 +454,7 @@ async def _current_payload(
             **current,
             "provider": {
                 **(current.get("provider") or party),
-                "one_c_contract": {
-                    "name": provider.one_c_contract_name,
-                    "number": provider.one_c_contract_number,
-                    "date": provider.one_c_contract_date,
-                    "guid": provider.one_c_contract_guid,
-                },
+                "one_c_contract": contract_data,
             },
         }
     if event.entity_type == ENTITY_SHIPMENT:
@@ -456,7 +475,27 @@ async def _current_payload(
             CUSTOMER_ORDER_STATUS.SENT,
         }:
             raise ValueError("Заказ клиента не готов к передаче в УНФ")
-        return event.payload
+        customer = await session.get(Customer, order.customer_id)
+        if customer is None:
+            raise ValueError(f"Покупатель заказа №{order.id} не найден")
+        if not (
+            customer.one_c_contract_guid
+            or customer.one_c_contract_name
+            or customer.one_c_contract_number
+        ):
+            raise ValueError(f"У покупателя заказа №{order.id} не задан основной договор для УНФ")
+        return {
+            **event.payload,
+            "customer": {
+                **event.payload["customer"],
+                "one_c_contract": {
+                    "name": customer.one_c_contract_name,
+                    "number": customer.one_c_contract_number,
+                    "date": customer.one_c_contract_date,
+                    "guid": customer.one_c_contract_guid,
+                },
+            },
+        }
     if event.entity_type == ENTITY_SUPPLIER_ORDER:
         if event.event_type == EVENT_CANCELLED:
             return event.payload

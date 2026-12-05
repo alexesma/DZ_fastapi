@@ -308,6 +308,38 @@ def test_receipt_carries_the_supplier_document_number_and_date():
     ) is None
 
 
+def test_customer_order_references_contract_without_changing_document_identity():
+    customer = {**PARTY, "one_c_contract": {"number": "7", "date": "2026-02-01"}}
+    objects = event_body_objects(
+        "customer_order", "posted", {**DOCUMENT, "customer": customer}, COMPANY
+    )
+    contract, order = objects[1], objects[-1]
+    assert _value(contract, "КлючевыеСвойства/ВидДоговора") == "СПокупателем"
+    assert _value(order, "ДанныеВзаиморасчетов/Договор/Номер") == "7"
+    assert _value(order, "ДанныеВзаиморасчетов/Договор/Ссылка") == _value(
+        contract, "КлючевыеСвойства/Ссылка"
+    )
+    assert _value(order, "КлючевыеСвойства/Ссылка") == event_document_ref("customer_order", 123)
+
+
+def test_supplier_document_contracts_have_distinct_references():
+    references = []
+    for contract_id in (1, 2):
+        provider = {
+            **PROVIDER,
+            "one_c_contract": {**PROVIDER["one_c_contract"], "id": contract_id},
+        }
+        objects = event_body_objects(
+            "supplier_receipt", "posted", {**DOCUMENT, "provider": provider}, COMPANY
+        )
+        contract, receipt = objects[1], objects[-1]
+        reference = _value(contract, "КлючевыеСвойства/Ссылка")
+        assert reference
+        assert _value(receipt, "ДанныеВзаиморасчетов/Договор/Ссылка") == reference
+        references.append(reference)
+    assert references[0] != references[1]
+
+
 def test_sale_references_the_customer_contract_and_order():
     customer = {
         **PARTY,
