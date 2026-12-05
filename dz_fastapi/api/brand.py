@@ -118,8 +118,27 @@ async def get_brands(
 ):
     brands = await brand_crud.get_multi_with_synonyms(session)
     selected = _canonical_brands(brands) if canonical_only else brands
+    # Семьи синонимов считаем в памяти по уже загруженным связям: по запросу
+    # на каждый бренд (рекурсивный CTE) список из тысяч брендов грузился секундами.
+    family_by_id: dict[int, list[Brand]] = {}
+    for component in brand_crud.get_connected_brand_components(brands):
+        for member in component:
+            family_by_id[member.id] = component
     return [
-        await _serialize_brand_for_response(brand, session)
+        BrandCreateInDB(
+            id=brand.id,
+            name=brand.name,
+            description=brand.description,
+            main_brand=bool(brand.main_brand),
+            website=brand.website,
+            country_of_origin=brand.country_of_origin,
+            logo=brand.logo,
+            synonyms=[
+                {"id": syn.id, "name": syn.name}
+                for syn in family_by_id.get(brand.id, [])
+                if syn.id != brand.id
+            ],
+        )
         for brand in selected
     ]
 

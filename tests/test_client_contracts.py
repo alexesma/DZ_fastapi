@@ -120,3 +120,77 @@ async def test_contract_crud_main_sync_and_receipt_fields(
         json={"contract_id": 999999},
     )
     assert foreign.status_code == 400
+
+
+def _upd_with_contract(buyer_inn: str = "7701234567") -> bytes:
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<Файл ВерсФорм="5.03"><Документ КНД="1115131">
+<СвСчФакт НомерДок="5" ДатаДок="01.12.2026">
+<СвПрод><ИдСвед><СвЮЛУч НаимОрг="Мы" ИННЮЛ="1111111111"/></ИдСвед></СвПрод>
+<СвПокуп><ИдСвед>
+<СвЮЛУч НаимОрг="Клиент" ИННЮЛ="{buyer_inn}" КПП="770101001"/>
+</ИдСвед></СвПокуп>
+</СвСчФакт>
+<ТаблСчФакт><СведТов НомСтр="1" НаимТов="X" КолТов="1" НалСт="20%" СтТовУчНал="120"/></ТаблСчФакт>
+<СвПродПер><СвПер>
+<ОснПер НаимОсн="Договор поставки" НомОсн="ДП-77" ДатаОсн="05.03.2025"/>
+</СвПер></СвПродПер>
+</Документ></Файл>""".encode()
+
+
+def test_extract_contract_info_from_basis_and_text_fields():
+    from dz_fastapi.services.upd_xml import extract_contract_info
+
+    ref = extract_contract_info(_upd_with_contract())
+    assert ref.number == "ДП-77"
+    assert str(ref.contract_date) == "2025-03-05"
+    assert ref.vat_rate == 20.0
+
+    text_variant = """<?xml version="1.0"?><Файл><Документ>
+<ИнфПолФХЖ1><ТекстИнф Идентиф="ДоговорНаПоставку_Номер" Значен="К-9"/>
+<ТекстИнф Идентиф="ДоговорНаПоставку_Дата" Значен="01.02.2024"/></ИнфПолФХЖ1>
+</Документ></Файл>""".encode()
+    ref = extract_contract_info(text_variant)
+    assert ref.number == "К-9" and str(ref.contract_date) == "2024-02-01"
+    assert extract_contract_info(b"<a/>") is None
+
+
+@pytest.mark.asyncio
+async def test_import_customer_contracts_from_outgoing_documents(
+    test_session, created_customers, tmp_path
+):
+    from sqlalchemy import select
+
+    from dz_fastapi.models.diadoc import DiadocOutgoingDocument
+    from dz_fastapi.models.partner import ClientContract
+    from dz_fastapi.services.client_contracts import import_customer_contracts_from_outgoing
+
+    customer = created_customers[0]
+    customer.inn = "7701234567"
+    xml_path = tmp_path / "out.xml"
+    xml_path.write_bytes(_upd_with_contract(buyer_inn="7701234567"))
+    for idx in range(2):  # два документа с одним договором → один договор
+        test_session.add(
+            DiadocOutgoingDocument(
+                environment="prod",
+                from_box_id_guid="a",
+                to_box_id_guid="b",
+                customer_id=None,  # покупатель определяется по ИНН
+                file_name=f"out{idx}.xml",
+                local_file_path=str(xml_path),
+            )
+        )
+    await test_session.commit()
+
+    dry = await import_customer_contracts_from_outgoing(test_session, apply=False)
+    assert len(dry["created"]) == 1
+    assert (await test_session.execute(select(ClientContract))).first() is None
+
+    applied = await import_customer_contracts_from_outgoing(test_session, apply=True)
+    assert len(applied["created"]) == 1
+    contract = (await test_session.execute(select(ClientContract))).scalar_one()
+    assert contract.client_id == customer.id and contract.role == "customer"
+    assert contract.number == "ДП-77" and contract.is_main is True
+
+    again = await import_customer_contracts_from_outgoing(test_session, apply=True)
+    assert again["created"] == [] and again["existing"] == 1

@@ -373,6 +373,71 @@ def parse_upd_xml(payload: bytes) -> UpdXmlDocument:
 
 
 @dataclass(slots=True)
+class ContractRef:
+    number: str
+    contract_date: Optional[date] = None
+    name: Optional[str] = None
+    # Ставка НДС строк документа в процентах (0 — без НДС).
+    vat_rate: Optional[float] = None
+
+
+def _parse_vat_percent(value: Optional[str]) -> Optional[float]:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if "без" in text:
+        return 0.0
+    match = re.search(r"(\d+(?:[.,]\d+)?)", text)
+    return float(match.group(1).replace(",", ".")) if match else None
+
+
+def extract_contract_info(payload: bytes) -> Optional[ContractRef]:
+    """Договор из УПД/ТОРГ-12: основание передачи или текстовые поля.
+
+    Ищем в ОснПер/Основание (НаимОсн «Договор…», НомОсн, ДатаОсн) и в
+    текстовых полях (ТекстИнф «ДоговорНаПоставку_Номер/_Дата»). Если договор
+    в документе не указан — None.
+    """
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return None
+    number = name = None
+    contract_date: Optional[date] = None
+    text_fields: dict[str, str] = {}
+    vat_rate: Optional[float] = None
+    for node in root.iter():
+        tag = _local_name(node.tag)
+        attrs = dict(node.attrib)
+        base_name = str(attrs.get("НаимОсн") or "")
+        if attrs.get("НомОсн") and "договор" in base_name.lower() and not number:
+            number = str(attrs["НомОсн"]).strip()
+            name = base_name.strip() or None
+            contract_date = _parse_upd_date(attrs.get("ДатаОсн"))
+        elif tag == "ТекстИнф":
+            ident = str(attrs.get("Идентиф") or "")
+            if "договор" in ident.lower() and attrs.get("Значен"):
+                text_fields[ident.lower()] = str(attrs["Значен"]).strip()
+        elif tag == "СведТов" and vat_rate is None:
+            vat_rate = _parse_vat_percent(attrs.get("НалСт"))
+    if not number:
+        for ident, value in text_fields.items():
+            if "номер" in ident or ident.endswith("_н") or ident.endswith("номер"):
+                number = value
+        for ident, value in text_fields.items():
+            if "дата" in ident:
+                contract_date = contract_date or _parse_upd_date(value)
+    if not number:
+        return None
+    return ContractRef(
+        number=number[:100],
+        contract_date=contract_date,
+        name=name,
+        vat_rate=vat_rate,
+    )
+
+
+@dataclass(slots=True)
 class DocumentParties:
     seller_inn: Optional[str] = None
     seller_kpp: Optional[str] = None
