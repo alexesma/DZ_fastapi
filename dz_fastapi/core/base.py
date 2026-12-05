@@ -110,9 +110,9 @@ from dz_fastapi.models.ozon import (  # noqa
     OzonRecord,
     OzonReturnLink,
 )
-from dz_fastapi.models.partner import (
+from dz_fastapi.models.partner import (  # noqa
     Client,
-    ClientContract,  # noqa: F401
+    ClientContract,
     Customer,
     CustomerExternalReference,
     CustomerOrder,
