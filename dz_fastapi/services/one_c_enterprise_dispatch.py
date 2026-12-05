@@ -686,6 +686,7 @@ async def _ensure_configured_events(
                 OneCExchangeEvent.entity_type == entity_type,
                 OneCExchangeEvent.entity_id == model.id,
             )
+            .correlate(model)
             .scalar_subquery()
         )
         latest_is_cancelled = exists(

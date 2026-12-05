@@ -9,8 +9,9 @@ from sqlalchemy import select
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import StockLot
-from dz_fastapi.models.one_c import OneCExchangeEvent, OneCExchangeEventStatus
+from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent, OneCExchangeEventStatus
 from dz_fastapi.models.partner import (
+    CustomerOrder,
     Provider,
     SupplierOrder,
     SupplierOrderItem,
@@ -31,6 +32,32 @@ def _event(index: int) -> OneCExchangeEvent:
         idempotency_key=f"enterprise-test:{index}",
         status=OneCExchangeEventStatus.PENDING,
     )
+
+
+@pytest.mark.asyncio
+async def test_customer_order_cancellation_is_queued_once(test_session, created_customers):
+    order = CustomerOrder(
+        customer_id=created_customers[0].id,
+        order_number="cancelled-ed-order",
+        deleted_at=now_moscow(),
+    )
+    test_session.add(order)
+    await test_session.flush()
+    posted = _event(order.id)
+    posted.entity_type = "customer_order"
+    posted.payload = {"document_id": order.id}
+    test_session.add(posted)
+    await test_session.flush()
+
+    config = OneCEnterpriseConfig(
+        send_customer_orders=True, send_supplier_orders=True, send_returns=True,
+    )
+    [cancelled_id] = await dispatch._ensure_configured_events(test_session, config)
+    cancelled = await test_session.get(OneCExchangeEvent, cancelled_id)
+    assert cancelled.entity_id == order.id
+    assert cancelled.event_type == "cancelled"
+    assert cancelled.ed_only is True
+    assert await dispatch._ensure_configured_events(test_session, config) == []
 
 
 @pytest.mark.asyncio
