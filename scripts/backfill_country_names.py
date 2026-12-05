@@ -33,6 +33,10 @@ from dz_fastapi.services.countries import (
     reload_directory,
 )
 
+# Код 796 в УПД — это ОКЕИ «штука», а в ОКСМ он же «Теркс и Кайкос». Если он попал
+# в поле страны, это почти наверняка ошибка разбора, поэтому название не ставим.
+SUSPICIOUS_CODES = {"796"}
+
 TARGETS = (
     (SupplierReceiptItem, "country_code", "country_name"),
     (StockLot, "country_code", "country_name"),
@@ -60,8 +64,13 @@ async def main() -> None:
                 )
             ).all()
             fixable = {
-                code: count for code, count in rows if normalize_country_code(code) == code
+                code: count
+                for code, count in rows
+                if normalize_country_code(code) == code and code not in SUSPICIOUS_CODES
             }
+            skipped = {code: count for code, count in rows if code in SUSPICIOUS_CODES}
+            if skipped:
+                print(f"  пропущены подозрительные коды (не страна?): {skipped}")
             total = sum(fixable.values())
             print(f"{model.__tablename__}: без названия {total} строк, коды {sorted(fixable)}")
             if args.apply:
