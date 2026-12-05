@@ -18,6 +18,7 @@ import json
 
 from dotenv import load_dotenv
 
+import dz_fastapi.core.base  # noqa: F401  (регистрирует все модели SQLAlchemy)
 from dz_fastapi.core.db import get_async_session
 from dz_fastapi.services.client_contracts import import_customer_contracts_from_outgoing
 
