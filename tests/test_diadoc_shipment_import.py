@@ -598,3 +598,59 @@ async def test_customer_article_is_found_in_todays_order_even_if_catalogue_artic
     assert item.autopart_id == actual.id  # фактическая позиция заказа, а не каталожная копия
     assert item.import_match == "order"
     assert item.customer_order_item_id == new_item.id  # сегодняшний заказ, вчерашний уже отгружен
+
+
+@pytest.mark.asyncio
+async def test_review_line_creates_part_and_match_endpoint_returns_card(
+    test_session, tmp_path, async_client
+):
+    customer, outgoing = await _setup(test_session, tmp_path)
+    brand = (await test_session.execute(select(Brand))).scalars().one()
+    await import_shipment_from_outgoing_upd(test_session, outgoing, our_inn="7701234567")
+    await test_session.commit()
+    shipment = (await test_session.execute(select(ShipmentDocument))).scalars().one()
+    assert len(shipment.import_review) == 1
+
+    response = await async_client.post(
+        f"/inventory/shipments/{shipment.id}/import-review/0/create",
+        json={"brand_id": brand.id},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert not body["import_review"]
+    created = [i for i in body["items"] if i["import_match"] == "manual"]
+    assert len(created) == 1
+    assert created[0]["stock_autopart_oem"] == "UNKNOWN1"
+    assert created[0]["stock_autopart_name"] == "Колодки"
+    parts = (
+        (await test_session.execute(select(AutoPart).where(AutoPart.oem_number == "UNKNOWN1")))
+        .scalars()
+        .all()
+    )
+    assert len(parts) == 1
+
+    # Повтор по несуществующей строке — понятная ошибка, ничего не создаётся.
+    again = await async_client.post(
+        f"/inventory/shipments/{shipment.id}/import-review/0/create",
+        json={"brand_id": brand.id},
+    )
+    assert again.status_code == 400
+    assert again.json()["detail"] == "Строка не найдена"
+
+
+@pytest.mark.asyncio
+async def test_match_endpoint_returns_updated_card(test_session, tmp_path, async_client):
+    customer, outgoing = await _setup(test_session, tmp_path)
+    brand = (await test_session.execute(select(Brand))).scalars().one()
+    other = AutoPart(brand_id=brand.id, oem_number="HAND2", name="Деталь")
+    test_session.add(other)
+    await test_session.commit()
+    await import_shipment_from_outgoing_upd(test_session, outgoing, our_inn="7701234567")
+    await test_session.commit()
+    shipment = (await test_session.execute(select(ShipmentDocument))).scalars().one()
+    response = await async_client.post(
+        f"/inventory/shipments/{shipment.id}/import-review/0/match",
+        json={"autopart_id": other.id},
+    )
+    assert response.status_code == 200, response.text
+    assert not response.json()["import_review"]

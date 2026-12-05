@@ -748,6 +748,7 @@ async def list_supplier_receipts(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     search: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> list[SupplierReceipt]:
     stmt = (
         select(SupplierReceipt)
@@ -781,6 +782,8 @@ async def list_supplier_receipts(
         stmt = stmt.where(
             SupplierReceipt.created_at <= datetime.combine(date_to, datetime.max.time())
         )
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return (await session.execute(stmt)).scalars().unique().all()
 
 

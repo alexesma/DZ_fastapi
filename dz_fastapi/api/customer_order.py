@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select
@@ -2451,6 +2451,7 @@ async def list_supplier_receipts_endpoint(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     search: Optional[str] = None,
+    limit: int = Query(1000, ge=1, le=5000),
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -2461,6 +2462,7 @@ async def list_supplier_receipts_endpoint(
         date_from=date_from,
         date_to=date_to,
         search=search,
+        limit=limit,
     )
     await check_receipts_marking_local(session, receipts)
     return [

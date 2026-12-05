@@ -130,6 +130,7 @@ from dz_fastapi.schemas.inventory import (
     ShipmentDocumentListItem,
     ShipmentDocumentOut,
     ShipmentDocumentUpdate,
+    ShipmentImportCreateRequest,
     ShipmentImportMatchRequest,
     ShipmentOrderRef,
     ShipmentPostResult,
@@ -3925,8 +3926,45 @@ async def match_imported_shipment_line(
         await session.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
     await session.commit()
-    await session.refresh(doc)
-    return await _shipment_to_out_with_orders(session, doc)
+    session.expire_all()
+    return await _shipment_to_out_with_orders(session, await _load_shipment(session, doc_id))
+
+
+@router.post(
+    "/shipments/{doc_id}/import-review/{index}/create",
+    response_model=ShipmentDocumentOut,
+    summary="Создать позицию номенклатуры из строки УПД и сопоставить с ней",
+)
+async def create_part_for_imported_shipment_line(
+    doc_id: int,
+    index: int,
+    data: ShipmentImportCreateRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.services.diadoc_shipment_import import (
+        create_part_for_review_line,
+        resolve_review_line,
+    )
+
+    doc = await session.get(ShipmentDocument, doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Накладная не найдена")
+    try:
+        part = await create_part_for_review_line(
+            session,
+            doc,
+            index=index,
+            brand_id=data.brand_id,
+            name=data.name,
+            oem_number=data.oem_number,
+        )
+        await resolve_review_line(session, doc, index=index, autopart_id=part.id)
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    await session.commit()
+    session.expire_all()
+    return await _shipment_to_out_with_orders(session, await _load_shipment(session, doc_id))
 
 
 class ShipmentImportStockStart(BaseModel):

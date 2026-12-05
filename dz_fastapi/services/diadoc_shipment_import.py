@@ -743,6 +743,42 @@ async def resolve_review_line(
     return item
 
 
+async def create_part_for_review_line(
+    session: AsyncSession,
+    shipment: ShipmentDocument,
+    *,
+    index: int,
+    brand_id: int,
+    name: Optional[str] = None,
+    oem_number: Optional[str] = None,
+) -> AutoPart:
+    """Создаёт позицию номенклатуры по строке «на сопоставление» и связывает с ней.
+
+    Артикул и название берутся из строки УПД (их можно переопределить). Если
+    такая пара «бренд + артикул» уже есть, новая карточка не создаётся.
+    """
+    lines = list(shipment.import_review or [])
+    if not 0 <= index < len(lines):
+        raise ValueError("Строка не найдена")
+    if await session.get(Brand, brand_id) is None:
+        raise ValueError("Бренд не найден")
+    line = lines[index]
+    article = preprocess_oem_number(oem_number or line.get("article") or "")
+    if not article:
+        raise ValueError("В строке нет артикула: укажите его вручную")
+    title = (name or line.get("name") or article).strip().strip('"').strip()[:255] or article
+    part = (
+        await session.execute(
+            select(AutoPart).where(AutoPart.brand_id == brand_id, AutoPart.oem_number == article)
+        )
+    ).scalar_one_or_none()
+    if part is None:
+        part = AutoPart(brand_id=brand_id, oem_number=article, name=title)
+        session.add(part)
+        await session.flush()
+    return part
+
+
 async def load_recent_order_items(
     session: AsyncSession, customer_id: Optional[int], moment: datetime
 ) -> dict[int, list[dict[str, Any]]]:

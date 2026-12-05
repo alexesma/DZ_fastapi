@@ -946,6 +946,14 @@ class ShipmentImportMatchRequest(BaseModel):
     autopart_id: int
 
 
+class ShipmentImportCreateRequest(BaseModel):
+    """Создать позицию номенклатуры из строки УПД и связать с ней строку."""
+
+    brand_id: int
+    name: Optional[str] = None
+    oem_number: Optional[str] = None
+
+
 class ShipmentDocumentListItem(BaseModel):
     """Облегчённая строка для списка накладных."""
 
