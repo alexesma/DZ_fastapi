@@ -2030,7 +2030,7 @@ def _parse_upd_xml_attachment(
         rows.append(
             ParsedSupplierResponseRow(
                 oem_number=oem_value,
-                brand_name=None,
+                brand_name=getattr(item, "brand_name", None),
                 confirmed_quantity=item.quantity,
                 response_price=price_value,
                 response_comment=None,

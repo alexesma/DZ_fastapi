@@ -50,6 +50,8 @@ class UpdXmlItem:
     country_code: Optional[str] = None
     country_name: Optional[str] = None
     marking_codes: list[str] = field(default_factory=list)
+    # Производитель/бренд, если поставщик передал его в строке УПД.
+    brand_name: Optional[str] = None
 
 
 @dataclass(slots=True)
@@ -142,6 +144,44 @@ def _extract_article(item_el: ET.Element) -> Optional[str]:
             if article:
                 return article
     return _first_attr(item_el, "АртикулТов", "КодТов")
+
+
+_BRAND_IDENT_RE = re.compile(
+    r"производител|изготовител|бренд|торгов\w*\s+марк|марка|brand|manufacturer",
+    re.IGNORECASE,
+)
+_BRAND_VALUE_RE = re.compile(
+    r"(?:производител\w*|изготовител\w*|бренд|торгов\w*\s+марк\w*|марка)\s*[:=\-–]\s*"
+    r"([^;,\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_brand(item_el: ET.Element) -> Optional[str]:
+    """Производитель строки (в печатной форме Диадок: «Производитель: X»).
+
+    Формат у поставщиков разный, поэтому ищем в нескольких местах: в
+    текстовых полях строки (ИнфПолФХЖ2/ТекстИнф с идентификатором
+    «Производитель»), в значениях вида «Производитель: X» и в атрибутах
+    ДопСведТов.
+    """
+    for node in item_el.iter():
+        tag = _local_name(node.tag)
+        attrs = dict(node.attrib)
+        if tag in ("ТекстИнф", "ИнфПолФХЖ2", "ИнфПолФХЖ1"):
+            ident = str(attrs.get("Идентиф") or "")
+            value = str(attrs.get("Значен") or "").strip()
+            if value and _BRAND_IDENT_RE.search(ident):
+                return value[:120]
+        if tag == "ДопСведТов":
+            for key, value in attrs.items():
+                if _BRAND_IDENT_RE.search(key) and str(value).strip():
+                    return str(value).strip()[:120]
+        for value in attrs.values():
+            match = _BRAND_VALUE_RE.search(str(value))
+            if match and match.group(1).strip():
+                return match.group(1).strip()[:120]
+    return None
 
 
 def _extract_customs_info(
@@ -307,6 +347,7 @@ def parse_upd_xml(payload: bytes) -> UpdXmlDocument:
             country_code=country_code,
             country_name=country_name,
             marking_codes=_extract_marking_codes(item_el),
+            brand_name=_extract_brand(item_el),
         )
         if not article:
             document.items_without_article += 1

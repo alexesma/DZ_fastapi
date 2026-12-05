@@ -133,3 +133,34 @@ def test_attachment_conversion_skips_non_upd():
         "price.xml",
     )
     assert rows == []
+
+
+def _upd_with_line_info(info_xml: str, name: str = "Стекло зеркала") -> bytes:
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<Файл ВерсФорм="5.03"><Документ КНД="1115131">
+<СвСчФакт НомерДок="1" ДатаДок="01.12.2026"/>
+<ТаблСчФакт>
+<СведТов НомСтр="1" НаимТов="{name}" КолТов="3" ЦенаТов="10" СтТовУчНал="30">
+<ДопСведТов АртикулТов="HDLJPJB021R"/>{info_xml}
+</СведТов></ТаблСчФакт></Документ></Файл>""".encode()
+
+
+@pytest.mark.parametrize(
+    "info_xml",
+    [
+        '<ИнфПолФХЖ2 Идентиф="Производитель" Значен="SAILING"/>',
+        '<ИнфПолФХЖ2 Идентиф="Доп" Значен="Производитель: SAILING"/>',
+    ],
+)
+def test_upd_line_brand_from_manufacturer_info(info_xml):
+    document = parse_upd_xml(_upd_with_line_info(info_xml))
+    assert document.items[0].brand_name == "SAILING"
+    rows = _parse_upd_xml_attachment(
+        _upd_with_line_info(info_xml), "ON_NSCHFDOPPR_x.xml"
+    )
+    assert rows[0].brand_name == "SAILING"
+
+
+def test_upd_line_without_manufacturer_has_no_brand():
+    document = parse_upd_xml(_upd_with_line_info(""))
+    assert document.items[0].brand_name is None
