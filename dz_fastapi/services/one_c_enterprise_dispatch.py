@@ -858,11 +858,13 @@ async def dispatch_next(
     seen_references: set[tuple[str, str | bytes]] = set()
     events: list[OneCExchangeEvent] = []
     blocked_event_ids: list[int] = []
+    # A full replay (including a resumed replay) must not create stock for old receipts.
+    repair_receipt = config.activation_mode != "history" and config.first_event_id != 1
     for event in candidates:
         if len(events) >= batch_size:
             break
         try:
-            payload = await _current_payload(session, event)
+            payload = await _current_payload(session, event, repair_receipt=repair_receipt)
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
         except (KeyError, TypeError, ValueError) as exc:
             event.ed_last_error = str(exc)

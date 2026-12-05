@@ -53,7 +53,7 @@ async def test_auto_dispatch_waits_for_read_and_does_not_mark_event_succeeded(
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
     sent = []
 
-    async def payload(_session, _event):
+    async def payload(_session, _event, *, repair_receipt):
         return {"document_id": 1}
 
     async def company(_session):
@@ -124,7 +124,7 @@ async def test_production_chain_requires_posting_confirmation_in_order(test_sess
     await test_session.commit()
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
 
-    async def payload(_session, event):
+    async def payload(_session, event, *, repair_receipt):
         return event.payload
 
     async def company(_session):
@@ -180,7 +180,8 @@ async def test_batch_dispatch_deduplicates_references_and_recovers_all_events(
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
     sent = []
 
-    async def payload(_session, event):
+    async def payload(_session, event, *, repair_receipt):
+        assert repair_receipt is False
         return {"document_id": event.entity_id}
 
     async def company(_session):
@@ -244,7 +245,7 @@ async def test_invalid_event_is_quarantined_without_blocking_next_document(
 
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
 
-    async def payload(_session, event):
+    async def payload(_session, event, *, repair_receipt):
         if event.entity_id == 40:
             raise ValueError("нет цены")
         return {"document_id": event.entity_id}
@@ -333,7 +334,7 @@ async def test_dispatch_skips_quarantined_event(test_session, monkeypatch):
         lambda: {"incoming_files": [], "pending_body": None, "last_confirmed_body": None},
     )
 
-    async def payload(*_args):
+    async def payload(*_args, repair_receipt):
         return {"document_id": ready.entity_id}
 
     monkeypatch.setattr(dispatch, "_current_payload", payload)
@@ -632,7 +633,7 @@ async def test_resend_unread_event_rebuilds_file_instead_of_rebinding_old_one(
     }
     sent = []
 
-    async def payload(_session, _event):
+    async def payload(_session, _event, *, repair_receipt):
         return {"document_id": 2}
 
     async def company(_session):
@@ -685,7 +686,7 @@ async def test_confirmed_event_can_be_sent_again_only_as_new_message(
     }
     sent = []
 
-    async def payload(_session, _event):
+    async def payload(_session, _event, *, repair_receipt):
         return {"document_id": 3}
 
     async def company(_session):
