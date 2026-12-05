@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Optional
 
+from dz_fastapi.services.countries import complete_country
+
 logger = logging.getLogger("dz_fastapi")
 
 UPD_FILENAME_PREFIXES = (
@@ -206,6 +208,8 @@ def _extract_customs_info(
             country_name = country_name or _first_attr(
                 child, "КрНаимСтрПр", "НаимСтрПр"
             )
+    # В УПД обычно только код ОКСМ; название достраиваем по справочнику.
+    country_code, country_name = complete_country(country_code, country_name)
     return gtd_code, country_code, country_name
 
 

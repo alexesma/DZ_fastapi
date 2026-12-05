@@ -16,6 +16,7 @@ from dz_fastapi.api.autopart import router as autopart_router
 from dz_fastapi.api.brand import router as brand_router
 from dz_fastapi.api.certificate import router as certificate_router
 from dz_fastapi.api.client_contracts import router as client_contracts_router
+from dz_fastapi.api.countries import router as countries_router
 from dz_fastapi.api.cross import router as cross_router
 from dz_fastapi.api.customer_assembly import router as customer_assembly_router
 from dz_fastapi.api.customer_order import router as customer_order_router
@@ -117,6 +118,13 @@ async def lifespan(app: FastAPI):
             await ensure_admin_user(session)
     except Exception as e:
         logger.error(f"Failed to ensure admin user: {e}")
+    try:
+        from dz_fastapi.services.countries import reload_directory
+
+        async with app.state.session_factory() as session:
+            await reload_directory(session)
+    except Exception as e:
+        logger.error(f"Failed to load country directory: {e}")
     # 2) Стартуем планировщик, если он включён в этом процессе
     app.state.scheduler = None
     if ENABLE_SCHEDULER:
@@ -209,6 +217,7 @@ app.include_router(brand_router, dependencies=AUTH_REQUIRED)
 app.include_router(cross_router, dependencies=AUTH_REQUIRED)
 app.include_router(partner_router, dependencies=AUTH_REQUIRED)
 app.include_router(client_contracts_router, dependencies=AUTH_REQUIRED)
+app.include_router(countries_router, dependencies=AUTH_REQUIRED)
 app.include_router(order_router, dependencies=AUTH_REQUIRED)
 app.include_router(order_status_mapping_router, dependencies=AUTH_REQUIRED)
 app.include_router(customer_assembly_router, dependencies=AUTH_REQUIRED)

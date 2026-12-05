@@ -36,6 +36,7 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.models.user import User
+from dz_fastapi.services.countries import complete_country
 from dz_fastapi.services.cross_docking import (
     ensure_cross_docking_labels,
     reset_cross_docking_acceptance,
@@ -1373,8 +1374,7 @@ def _serialize_receipt_item(item: SupplierReceiptItem) -> dict:
         "marking_codes": list(item.marking_codes or []),
         "marking_check": item.marking_check,
         "gtd_code": item.gtd_code,
-        "country_code": item.country_code,
-        "country_name": item.country_name,
+        **_country_fields(item.country_code, item.country_name),
         "comment": item.comment,
         "warehouse_id": item.warehouse_id,
         "warehouse_name": (
@@ -1389,6 +1389,12 @@ def _serialize_receipt_item(item: SupplierReceiptItem) -> dict:
         "accepted_by_user_id": item.accepted_by_user_id,
         "ready_at": item.ready_at,
     }
+
+
+def _country_fields(code, name) -> dict:
+    """Код и название страны; недостающее достраиваем по справочнику ОКСМ."""
+    full_code, full_name = complete_country(code, name)
+    return {"country_code": full_code, "country_name": full_name}
 
 
 def _receipt_contract(receipt: SupplierReceipt, attr: str):
@@ -1563,6 +1569,10 @@ async def update_supplier_receipt_item(
         if key in allowed:
             # warehouse_id may be explicitly set to None to clear the override
             setattr(item, key, value)
+    if "country_code" in fields or "country_name" in fields:
+        item.country_code, item.country_name = complete_country(
+            item.country_code, item.country_name
+        )
     await session.commit()
     await _refresh_receipt_links(
         session,
@@ -1644,8 +1654,7 @@ async def add_supplier_receipt_items(
             price=payload.get("price"),
             total_price_with_vat=payload.get("total_price_with_vat"),
             gtd_code=payload.get("gtd_code"),
-            country_code=payload.get("country_code"),
-            country_name=payload.get("country_name"),
+            **_country_fields(payload.get("country_code"), payload.get("country_name")),
             comment=payload.get("comment"),
             warehouse_id=payload.get("warehouse_id"),
         )
@@ -1786,8 +1795,7 @@ async def create_manual_supplier_receipt(
             price=payload.get("price"),
             total_price_with_vat=payload.get("total_price_with_vat"),
             gtd_code=payload.get("gtd_code"),
-            country_code=payload.get("country_code"),
-            country_name=payload.get("country_name"),
+            **_country_fields(payload.get("country_code"), payload.get("country_name")),
             comment=payload.get("comment"),
         )
         if matched_site_order_item is not None and new_item.autopart_id is None:

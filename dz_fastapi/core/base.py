@@ -19,6 +19,7 @@ from dz_fastapi.models.certificate import (  # noqa
     CertificationExemptionRule,
     autopart_certificate_association,
 )
+from dz_fastapi.models.country import Country  # noqa
 from dz_fastapi.models.cross import (  # noqa
     AutoPartCross,
     AutoPartInvalidCross,
