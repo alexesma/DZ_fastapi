@@ -1552,6 +1552,50 @@ class SupplierOrderAttachment(Base):
     )
 
 
+class ClientContract(Base):
+    """Договор с поставщиком или покупателем.
+
+    Один контрагент может иметь несколько договоров; основной помечен
+    ``is_main`` и используется по умолчанию в документах и при обмене с УНФ.
+    """
+
+    client_id = Column(
+        Integer,
+        ForeignKey("client.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # 'supplier' | 'customer'
+    role = Column(String(16), nullable=False, default="supplier", index=True)
+    number = Column(String(100), nullable=False)
+    contract_date = Column(Date, nullable=True)
+    name = Column(String(255), nullable=True)
+    # Ставка НДС по договору в процентах; None — не задана, 0 — без НДС.
+    vat_rate = Column(DECIMAL(7, 3), nullable=True)
+    prices_include_vat = Column(Boolean, nullable=False, default=True, server_default="true")
+    currency = Column(String(8), nullable=False, default="RUB", server_default="RUB")
+    valid_until = Column(Date, nullable=True)
+    is_main = Column(Boolean, nullable=False, default=False, server_default="false")
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    one_c_guid = Column(String(36), nullable=True)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now_moscow)
+    updated_at = Column(DateTime(timezone=True), default=now_moscow, onupdate=now_moscow)
+
+    client = relationship("Client", foreign_keys=[client_id])
+
+    __table_args__ = (
+        Index("ix_clientcontract_client_number", "client_id", "number"),
+    )
+
+    @property
+    def label(self) -> str:
+        parts = [f"№ {self.number}"]
+        if self.contract_date:
+            parts.append(f"от {self.contract_date.strftime('%d.%m.%Y')}")
+        return " ".join(parts)
+
+
 class SupplierReceipt(Base):
     provider_id = Column(Integer, ForeignKey("provider.id"), nullable=False)
     warehouse_id = Column(
@@ -1573,6 +1617,15 @@ class SupplierReceipt(Base):
     created_at = Column(DateTime(timezone=True), default=now_moscow)
     posted_at = Column(DateTime(timezone=True), nullable=True)
     comment = Column(Text, nullable=True)
+    # Договор, по которому оформлено поступление (в Диадок это обязательный
+    # реквизит), и ставка НДС документа в процентах (0 — без НДС).
+    contract_id = Column(
+        Integer,
+        ForeignKey("clientcontract.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    vat_rate = Column(DECIMAL(7, 3), nullable=True)
     # Технический приход под реализацию из УПД, когда настоящего поступления
     # ещё нет. Остатки он двигает, но не проводится как документ (posted_at
     # пуст), поэтому в УНФ и в списки проведённых поступлений не попадает.
@@ -1581,6 +1634,7 @@ class SupplierReceipt(Base):
     replaced_at = Column(DateTime(timezone=True), nullable=True)
 
     provider = relationship("Provider")
+    contract = relationship("ClientContract", foreign_keys=[contract_id])
     warehouse = relationship("Warehouse", back_populates="receipts")
     supplier_order = relationship("SupplierOrder", back_populates="receipts")
     source_message = relationship(

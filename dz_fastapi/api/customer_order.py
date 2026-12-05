@@ -2951,6 +2951,8 @@ async def create_manual_supplier_receipt_endpoint(
             document_number=payload.document_number,
             document_date=payload.document_date,
             comment=payload.comment,
+            contract_id=payload.contract_id,
+            vat_rate=payload.vat_rate,
         )
     except (LookupError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2974,10 +2976,15 @@ async def update_supplier_receipt_endpoint(
     current_user: User = Depends(get_current_user),
 ):
     try:
+        changes = payload.model_dump(exclude_none=True)
+        # Договор и НДС можно явно очистить, поэтому смотрим на переданные поля.
+        for key in ("contract_id", "vat_rate"):
+            if key in payload.model_fields_set:
+                changes[key] = getattr(payload, key)
         receipt = await update_supplier_receipt(
             session=session,
             receipt_id=receipt_id,
-            **payload.model_dump(exclude_none=True),
+            **changes,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

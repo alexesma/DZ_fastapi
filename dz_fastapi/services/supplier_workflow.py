@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -21,6 +21,7 @@ from dz_fastapi.models.partner import (
     TYPE_ORDER_ITEM_STATUS,
     TYPE_PRICES,
     TYPE_STATUS_ORDER,
+    ClientContract,
     CustomerOrder,
     CustomerOrderItem,
     Order,
@@ -1390,6 +1391,15 @@ def _serialize_receipt_item(item: SupplierReceiptItem) -> dict:
     }
 
 
+def _receipt_contract(receipt: SupplierReceipt, attr: str):
+    # contract подгружается только в детальной выборке; в списках не трогаем
+    # lazy-атрибут, чтобы не получить MissingGreenlet.
+    if "contract" not in receipt.__dict__:
+        return None
+    contract = receipt.__dict__["contract"]
+    return getattr(contract, attr) if contract is not None else None
+
+
 def serialize_supplier_receipt(receipt: SupplierReceipt) -> dict:
     return {
         "id": receipt.id,
@@ -1402,6 +1412,15 @@ def serialize_supplier_receipt(receipt: SupplierReceipt) -> dict:
         "source_message_id": receipt.source_message_id,
         "document_number": _normalize_receipt_document_number(receipt.document_number),
         "document_date": receipt.document_date,
+        "contract_id": receipt.contract_id,
+        "contract_number": _receipt_contract(receipt, "number"),
+        "contract_date": _receipt_contract(receipt, "contract_date"),
+        "contract_vat_rate": _receipt_contract(receipt, "vat_rate"),
+        "vat_rate": (
+            receipt.vat_rate
+            if receipt.vat_rate is not None
+            else _receipt_contract(receipt, "vat_rate")
+        ),
         "created_by_user_id": receipt.created_by_user_id,
         "created_by_email": (receipt.created_by_user.email if receipt.created_by_user else None),
         "created_at": receipt.created_at,
@@ -1424,6 +1443,7 @@ async def get_supplier_receipt_detail(
         select(SupplierReceipt)
         .options(
             joinedload(SupplierReceipt.provider),
+            joinedload(SupplierReceipt.contract),
             joinedload(SupplierReceipt.warehouse),
             joinedload(SupplierReceipt.created_by_user),
             selectinload(SupplierReceipt.items)
@@ -1445,6 +1465,9 @@ async def _reload_receipt_detail(session: AsyncSession, receipt_id: int) -> Supp
     return await get_supplier_receipt_detail(session, receipt_id=receipt_id)
 
 
+_UNSET = object()
+
+
 async def update_supplier_receipt(
     session: AsyncSession,
     *,
@@ -1453,6 +1476,9 @@ async def update_supplier_receipt(
     document_number: Optional[str] = None,
     document_date: Optional[date] = None,
     comment: Optional[str] = None,
+    contract_id=_UNSET,
+    vat_rate=_UNSET,
+    apply_warehouse_to_items: bool = False,
 ) -> SupplierReceipt:
     stmt = select(SupplierReceipt).where(SupplierReceipt.id == receipt_id)
     receipt = (await session.execute(stmt)).scalar_one_or_none()
@@ -1467,12 +1493,31 @@ async def update_supplier_receipt(
             explicit_warehouse_id=warehouse_id,
         )
         receipt.warehouse_id = warehouse.id
+        if apply_warehouse_to_items:
+            # Склад всего документа — и склад каждой позиции.
+            await session.execute(
+                update(SupplierReceiptItem)
+                .where(SupplierReceiptItem.receipt_id == receipt.id)
+                .values(warehouse_id=warehouse.id)
+            )
     if document_number is not None:
         receipt.document_number = document_number or None
     if document_date is not None:
         receipt.document_date = document_date
     if comment is not None:
         receipt.comment = comment or None
+    if contract_id is not _UNSET:
+        if contract_id is None:
+            receipt.contract_id = None
+        else:
+            contract = await session.get(ClientContract, int(contract_id))
+            if contract is None or contract.client_id != receipt.provider_id:
+                raise ValueError("Договор не относится к поставщику документа")
+            receipt.contract_id = contract.id
+            if vat_rate is _UNSET and receipt.vat_rate is None:
+                receipt.vat_rate = contract.vat_rate
+    if vat_rate is not _UNSET:
+        receipt.vat_rate = vat_rate
     await session.commit()
     return await _reload_receipt_detail(session, receipt_id)
 
@@ -1662,15 +1707,25 @@ async def create_manual_supplier_receipt(
     document_number: Optional[str] = None,
     document_date: Optional[date] = None,
     comment: Optional[str] = None,
+    contract_id: Optional[int] = None,
+    vat_rate=None,
 ) -> SupplierReceipt:
     warehouse = await resolve_warehouse_for_provider(
         session,
         provider_id=provider_id,
         explicit_warehouse_id=warehouse_id,
     )
+    if contract_id is not None:
+        contract = await session.get(ClientContract, int(contract_id))
+        if contract is None or contract.client_id != provider_id:
+            raise ValueError("Договор не относится к поставщику документа")
+        if vat_rate is None:
+            vat_rate = contract.vat_rate
     receipt = SupplierReceipt(
         provider_id=provider_id,
         warehouse_id=warehouse.id,
+        contract_id=contract_id,
+        vat_rate=vat_rate,
         document_number=document_number or None,
         document_date=document_date or now_moscow().date(),
         created_by_user_id=user.id,

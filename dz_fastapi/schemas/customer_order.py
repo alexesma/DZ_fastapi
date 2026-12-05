@@ -813,6 +813,8 @@ class SupplierReceiptCreateItem(BaseModel):
 class SupplierReceiptCreate(BaseModel):
     provider_id: int
     warehouse_id: Optional[int] = None
+    contract_id: Optional[int] = None
+    vat_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
     post_now: bool = Field(default=False)
     document_number: Optional[str] = Field(default=None, max_length=120)
     document_date: Optional[date] = None
@@ -822,6 +824,10 @@ class SupplierReceiptCreate(BaseModel):
 
 class SupplierReceiptUpdate(BaseModel):
     warehouse_id: Optional[int] = None
+    # Применить склад документа ко всем его позициям.
+    apply_warehouse_to_items: bool = False
+    contract_id: Optional[int] = None
+    vat_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
     document_number: Optional[str] = Field(default=None, max_length=120)
     document_date: Optional[date] = None
     comment: Optional[str] = None
@@ -847,6 +853,8 @@ class SupplierReceiptManualItem(BaseModel):
 class SupplierReceiptManualCreate(BaseModel):
     provider_id: int
     warehouse_id: Optional[int] = None
+    contract_id: Optional[int] = None
+    vat_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
     post_now: bool = Field(default=False)
     document_number: Optional[str] = Field(default=None, max_length=120)
     document_date: Optional[date] = None
@@ -918,6 +926,11 @@ class SupplierReceiptResponse(BaseModel):
     source_message_id: Optional[int] = None
     document_number: Optional[str] = None
     document_date: Optional[date] = None
+    contract_id: Optional[int] = None
+    contract_number: Optional[str] = None
+    contract_date: Optional[date] = None
+    contract_vat_rate: Optional[Decimal] = None
+    vat_rate: Optional[Decimal] = None
     created_by_user_id: Optional[int] = None
     created_by_email: Optional[str] = None
     created_at: datetime

@@ -112,6 +112,7 @@ from dz_fastapi.models.ozon import (  # noqa
 )
 from dz_fastapi.models.partner import (
     Client,
+    ClientContract,  # noqa: F401
     Customer,
     CustomerExternalReference,
     CustomerOrder,
