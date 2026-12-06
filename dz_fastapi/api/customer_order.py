@@ -2805,6 +2805,49 @@ async def relink_supplier_receipt_endpoint(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.get("/supplier-receipts/{receipt_id}/partssoft-candidates")
+async def partssoft_candidates_endpoint(
+    receipt_id: int,
+    session: AsyncSession = Depends(get_session),
+):
+    """Позиции клиентов из Parts-Soft, к которым можно привязать строки документа."""
+    from dz_fastapi.services.partssoft_receipt_link import get_partssoft_candidates
+
+    try:
+        return await get_partssoft_candidates(session, receipt_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+class ReceiptItemCustomerLinkIn(BaseModel):
+    customer_order_item_id: Optional[int] = None
+
+
+@router.post("/supplier-receipts/{receipt_id}/items/{item_id}/customer-item")
+async def link_receipt_item_customer_item_endpoint(
+    receipt_id: int,
+    item_id: int,
+    payload: ReceiptItemCustomerLinkIn,
+    session: AsyncSession = Depends(get_session),
+):
+    """Привязать строку документа к позиции клиента (или снять привязку)."""
+    from dz_fastapi.services.partssoft_receipt_link import link_receipt_item_to_customer_item
+
+    try:
+        await link_receipt_item_to_customer_item(
+            session,
+            receipt_id=receipt_id,
+            receipt_item_id=item_id,
+            customer_order_item_id=payload.customer_order_item_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    receipt = await get_supplier_receipt_detail(session, receipt_id=receipt_id)
+    return SupplierReceiptResponse.model_validate(serialize_supplier_receipt(receipt))
+
+
 @router.post(
     "/supplier-receipts-relink",
     status_code=status.HTTP_200_OK,

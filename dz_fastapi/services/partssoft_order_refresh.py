@@ -25,6 +25,23 @@ from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE
 logger = logging.getLogger("dz_fastapi")
 
 REFRESH_DAYS = 10
+# Статусы строк заказа в Parts-Soft (справочник «Статусы заказов» админки).
+PARTSSOFT_ITEM_STATUS_NAMES = {
+    1: "Заказан",
+    3: "Выдано",
+    4: "Отказ",
+    5: "Снят",
+    17: "Подтвержден",
+    52: "Принят к обработке",
+    58: "Пришло на склад",
+    59: "В работе",
+    60: "Размещено у поставщика",
+    61: "В пути",
+    63: "Товар к выдаче",
+    64: "Обрабатывается менеджером",
+    65: "Ожидает оплаты",
+    66: "Оприходовано на складе",
+}
 _STATE_KEYS = (
     "status_id",
     "supplier_status_name",
@@ -47,6 +64,8 @@ _STATE_KEYS = (
 def extract_item_state(remote_item: dict[str, Any]) -> dict[str, Any]:
     """Оставляет только значимые поля состояния строки из ответа Parts-Soft."""
     state = {key: remote_item.get(key) for key in _STATE_KEYS}
+    status_id = _integer(remote_item.get("status_id"))
+    state["status_name"] = PARTSSOFT_ITEM_STATUS_NAMES.get(status_id) if status_id else None
     sys_info = remote_item.get("sys_info")
     if isinstance(sys_info, dict):
         state["visible_sup_logo"] = sys_info.get("visible_sup_logo")

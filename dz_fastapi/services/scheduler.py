@@ -114,6 +114,7 @@ from dz_fastapi.services.partssoft_order_reconciliation import (
     sync_partssoft_suppliers,
 )
 from dz_fastapi.services.partssoft_order_refresh import refresh_partssoft_orders
+from dz_fastapi.services.partssoft_receipt_link import auto_link_recent_receipts
 from dz_fastapi.services.placed_orders import (
     cleanup_old_tracking_history,
     sync_site_tracking_statuses,
@@ -562,6 +563,7 @@ async def refresh_partssoft_orders_task(app: FastAPI):
     ) as trace:
         async with new_session_from_app(app) as session:
             result = await refresh_partssoft_orders(session)
+            result["receipt_links"] = await auto_link_recent_receipts(session)
             trace.details.update(result)
             logger.info("Parts-Soft order refresh completed: %s", result)
 
