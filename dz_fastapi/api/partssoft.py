@@ -1,13 +1,13 @@
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.api.deps import get_session, require_admin
 from dz_fastapi.models.autopart import AutoPart
-from dz_fastapi.models.partner import ProviderExternalReference
-from dz_fastapi.models.partssoft import PartsSoftDocumentSnapshot
+from dz_fastapi.models.partner import CustomerOrderItem, Provider, ProviderExternalReference
+from dz_fastapi.models.partssoft import PartsSoftDocumentSnapshot, PartsSoftPriceSupplier
 from dz_fastapi.services.partssoft_exchange import (
     document_sync_status,
     enqueue_all_local_products,
@@ -23,6 +23,7 @@ from dz_fastapi.services.partssoft_order_reconciliation import (
     sync_partssoft_products,
     sync_partssoft_suppliers,
 )
+from dz_fastapi.services.partssoft_order_refresh import refresh_partssoft_orders
 from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE
 
 router = APIRouter(prefix="/integrations/partssoft", tags=["partssoft"])
@@ -286,3 +287,92 @@ async def sync_products(
         ) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/orders/refresh", dependencies=[Depends(require_admin)])
+async def refresh_orders(
+    days: int = Query(default=10, ge=1, le=MAX_RECONCILIATION_DAYS * 4),
+    session: AsyncSession = Depends(get_session),
+):
+    """Подтянуть статусы, количества и сроки по уже загруженным заказам."""
+    try:
+        return await refresh_partssoft_orders(session, days=days)
+    except aiohttp.ClientResponseError as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Parts-Soft API returned HTTP {exc.status}"
+        ) from exc
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        raise HTTPException(status_code=502, detail="Parts-Soft API is unavailable") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+class PartsSoftPriceSupplierIn(BaseModel):
+    provider_id: int | None = Field(default=None, gt=0)
+    price_name: str | None = Field(default=None, max_length=255)
+
+
+@router.get("/prices", dependencies=[Depends(require_admin)])
+async def list_price_suppliers(session: AsyncSession = Depends(get_session)):
+    """Прайсы Parts-Soft и соответствующие им поставщики."""
+    price_key = CustomerOrderItem.source_payload["partssoft_price_id"].as_string()
+    usage = dict(
+        (
+            await session.execute(
+                select(price_key, func.count(CustomerOrderItem.id))
+                .where(price_key.is_not(None))
+                .group_by(price_key)
+            )
+        ).all()
+    )
+    rows = (
+        await session.execute(
+            select(PartsSoftPriceSupplier, Provider.name)
+            .outerjoin(Provider, Provider.id == PartsSoftPriceSupplier.provider_id)
+            .order_by(PartsSoftPriceSupplier.price_id)
+        )
+    ).all()
+    return [
+        {
+            "price_id": row.price_id,
+            "price_name": row.price_name,
+            "provider_id": row.provider_id,
+            "provider_name": provider_name,
+            "items_count": int(usage.get(str(row.price_id), 0)),
+        }
+        for row, provider_name in rows
+    ]
+
+
+@router.put("/prices/{price_id}", dependencies=[Depends(require_admin)])
+async def set_price_supplier(
+    price_id: int,
+    payload: PartsSoftPriceSupplierIn,
+    session: AsyncSession = Depends(get_session),
+):
+    """Связать прайс с поставщиком и проставить его уже загруженным строкам."""
+    if payload.provider_id is not None and await session.get(Provider, payload.provider_id) is None:
+        raise HTTPException(status_code=404, detail="Поставщик не найден")
+    row = await session.scalar(
+        select(PartsSoftPriceSupplier).where(PartsSoftPriceSupplier.price_id == price_id)
+    )
+    if row is None:
+        row = PartsSoftPriceSupplier(price_id=price_id)
+        session.add(row)
+    row.provider_id = payload.provider_id
+    if payload.price_name is not None:
+        row.price_name = payload.price_name or None
+    updated = 0
+    if payload.provider_id is not None:
+        result = await session.execute(
+            update(CustomerOrderItem)
+            .where(
+                CustomerOrderItem.supplier_id.is_(None),
+                CustomerOrderItem.source_payload["partssoft_price_id"].as_string()
+                == str(price_id),
+            )
+            .values(supplier_id=payload.provider_id)
+        )
+        updated = int(result.rowcount or 0)
+    await session.commit()
+    return {"price_id": price_id, "provider_id": payload.provider_id, "items_updated": updated}

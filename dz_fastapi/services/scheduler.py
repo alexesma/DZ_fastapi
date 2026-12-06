@@ -113,6 +113,7 @@ from dz_fastapi.services.partssoft_order_reconciliation import (
     sync_partssoft_products,
     sync_partssoft_suppliers,
 )
+from dz_fastapi.services.partssoft_order_refresh import refresh_partssoft_orders
 from dz_fastapi.services.placed_orders import (
     cleanup_old_tracking_history,
     sync_site_tracking_statuses,
@@ -187,6 +188,10 @@ PROVIDER_PRICELIST_RSS_SOFT_LIMIT_MB = max(
 PARTSSOFT_ORDER_SYNC_MINUTES = max(
     1,
     int(os.getenv("PARTSSOFT_ORDER_SYNC_MINUTES", "10")),
+)
+PARTSSOFT_ORDER_REFRESH_MINUTES = max(
+    5,
+    int(os.getenv("PARTSSOFT_ORDER_REFRESH_MINUTES", "20")),
 )
 PARTSSOFT_ORDER_SYNC_ENABLED = os.getenv("PARTSSOFT_ORDER_SYNC_ENABLED", "1").strip().lower() in {
     "1",
@@ -548,6 +553,19 @@ async def sync_partssoft_orders_task(app: FastAPI):
             logger.info("Parts-Soft order sync completed: %s", result)
 
 
+async def refresh_partssoft_orders_task(app: FastAPI):
+    async with tracked_execution(
+        app,
+        trace_type="scheduler_job",
+        job_key="partssoft_order_refresh",
+        job_name="Refresh Parts-Soft order states",
+    ) as trace:
+        async with new_session_from_app(app) as session:
+            result = await refresh_partssoft_orders(session)
+            trace.details.update(result)
+            logger.info("Parts-Soft order refresh completed: %s", result)
+
+
 async def sync_partssoft_products_task(app: FastAPI):
     async with tracked_execution(
         app,
@@ -744,6 +762,17 @@ def start_scheduler(app: FastAPI):
             id="partssoft_order_sync",
             name="Sync Parts-Soft orders for the last 24 hours",
             minutes=PARTSSOFT_ORDER_SYNC_MINUTES,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            func=refresh_partssoft_orders_task,
+            trigger="interval",
+            args=[app],
+            id="partssoft_order_refresh",
+            name="Refresh states of recent Parts-Soft orders",
+            minutes=PARTSSOFT_ORDER_REFRESH_MINUTES,
             replace_existing=True,
             max_instances=1,
             coalesce=True,

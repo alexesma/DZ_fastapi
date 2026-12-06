@@ -254,6 +254,8 @@ class CustomerOrderItemResponse(BaseModel):
     price_diff_pct: Optional[float]
     reject_reason_code: Optional[str] = None
     reject_reason_text: Optional[str] = None
+    external_state: Optional[dict] = None
+    external_state_synced_at: Optional[datetime] = None
     credit_warning: Optional[dict] = None
     # Справочные поля для экрана заказа; считаются в API, в БД не хранятся.
     stock_physical: Optional[int] = None

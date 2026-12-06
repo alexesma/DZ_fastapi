@@ -1377,6 +1377,10 @@ class CustomerOrderItem(Base):
     price_diff_pct = Column(Float, nullable=True)
     reject_reason_code = Column(String(64), nullable=True)
     reject_reason_text = Column(String(500), nullable=True)
+    # Актуальное состояние строки во внешней системе (Parts-Soft): статус,
+    # заказано/подтверждено/принято/пришло, сроки. Обновляется периодически.
+    external_state = Column(JSON, nullable=True)
+    external_state_synced_at = Column(DateTime(timezone=True), nullable=True)
 
     order = relationship("CustomerOrder", back_populates="items")
     supplier = relationship("Provider")

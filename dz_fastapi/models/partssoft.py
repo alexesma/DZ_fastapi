@@ -75,3 +75,27 @@ class PartsSoftDocumentSnapshot(Base):
             name="uq_partssoft_document_type_external_id",
         ),
     )
+
+
+class PartsSoftPriceSupplier(Base):
+    """Какому нашему поставщику соответствует прайс Parts-Soft.
+
+    В строках заказов Parts-Soft указан только номер прайса (price_id), а не
+    поставщик, поэтому соответствие ведём сами и правим вручную.
+    """
+
+    price_id = Column(Integer, nullable=False, unique=True, index=True)
+    price_name = Column(String(255), nullable=True)
+    provider_id = Column(
+        Integer,
+        ForeignKey("provider.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    created_at = Column(DateTime(timezone=True), default=now_moscow, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=now_moscow,
+        onupdate=now_moscow,
+        nullable=False,
+    )

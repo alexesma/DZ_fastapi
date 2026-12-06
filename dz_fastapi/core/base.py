@@ -160,7 +160,11 @@ from dz_fastapi.models.partner import (  # noqa
     SupplierResponseConfig,
     TelegramOutbox,
 )
-from dz_fastapi.models.partssoft import PartsSoftDocumentSnapshot, PartsSoftProductOutbox  # noqa
+from dz_fastapi.models.partssoft import (  # noqa
+    PartsSoftDocumentSnapshot,
+    PartsSoftPriceSupplier,
+    PartsSoftProductOutbox,
+)
 from dz_fastapi.models.price_control import (
     CustomerPriceListOverride,
     PriceControlConfig,

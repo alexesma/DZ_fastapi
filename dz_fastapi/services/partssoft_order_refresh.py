@@ -1,0 +1,169 @@
+"""Периодическое обновление загруженных заказов Parts-Soft.
+
+Заказ забирается один раз в момент создания, а дальше Parts-Soft сам ведёт
+его: меняются статус, количества (заказано, подтверждено, принято, пришло),
+сроки, отказы. Здесь мы подтягиваем это состояние в строки наших заказов и
+определяем поставщика по номеру прайса.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from dz_fastapi.core.base import CustomerOrder
+from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.partssoft import PartsSoftPriceSupplier
+from dz_fastapi.services.partssoft_order_reconciliation import _fetch_orders, _integer, _text
+from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE
+
+logger = logging.getLogger("dz_fastapi")
+
+REFRESH_DAYS = 10
+_STATE_KEYS = (
+    "status_id",
+    "supplier_status_name",
+    "qnt",
+    "qnt_ordered",
+    "qnt_confirmed",
+    "qnt_accept",
+    "qnt_income",
+    "supplier_order_item_id",
+    "inwork_at",
+    "min_delivery_day",
+    "max_delivery_day",
+    "first_cost",
+    "cost",
+    "price_id",
+    "updated_at",
+)
+
+
+def extract_item_state(remote_item: dict[str, Any]) -> dict[str, Any]:
+    """Оставляет только значимые поля состояния строки из ответа Parts-Soft."""
+    state = {key: remote_item.get(key) for key in _STATE_KEYS}
+    sys_info = remote_item.get("sys_info")
+    if isinstance(sys_info, dict):
+        state["visible_sup_logo"] = sys_info.get("visible_sup_logo")
+    return state
+
+
+async def load_price_suppliers(session: AsyncSession) -> dict[int, int]:
+    rows = (
+        await session.execute(
+            select(PartsSoftPriceSupplier.price_id, PartsSoftPriceSupplier.provider_id).where(
+                PartsSoftPriceSupplier.provider_id.is_not(None)
+            )
+        )
+    ).all()
+    return {int(price_id): int(provider_id) for price_id, provider_id in rows}
+
+
+async def register_seen_prices(
+    session: AsyncSession, seen: dict[int, str | None]
+) -> int:
+    """Заводит записи для прайсов, которых ещё нет в соответствии."""
+    if not seen:
+        return 0
+    known = set(
+        (
+            await session.scalars(
+                select(PartsSoftPriceSupplier.price_id).where(
+                    PartsSoftPriceSupplier.price_id.in_(list(seen))
+                )
+            )
+        ).all()
+    )
+    created = 0
+    for price_id, name in seen.items():
+        if price_id in known:
+            continue
+        session.add(PartsSoftPriceSupplier(price_id=price_id, price_name=name or None))
+        created += 1
+    if created:
+        await session.flush()
+    return created
+
+
+async def refresh_partssoft_orders(
+    session: AsyncSession, *, days: int = REFRESH_DAYS
+) -> dict[str, Any]:
+    """Обновляет состояние строк уже загруженных заказов и их поставщика."""
+    start, end, remote_orders = await _fetch_orders(max(1, int(days)), region_id=None)
+    remote_by_id = {_text(order.get("id")): order for order in remote_orders if order.get("id")}
+    counts: Counter[str] = Counter()
+    if not remote_by_id:
+        return {"remote_orders_total": 0, "counts": {}}
+
+    seen_prices: dict[int, str | None] = {}
+    for order in remote_orders:
+        for item in order.get("order_items") or []:
+            price_id = _integer(item.get("price_id"))
+            if price_id is not None and price_id not in seen_prices:
+                seen_prices[price_id] = _text(item.get("price_name")) or None
+    counts["new_prices"] += await register_seen_prices(session, seen_prices)
+    price_suppliers = await load_price_suppliers(session)
+
+    local_orders = (
+        (
+            await session.scalars(
+                select(CustomerOrder)
+                .options(selectinload(CustomerOrder.items))
+                .where(
+                    CustomerOrder.external_source == PARTS_SOFT_SOURCE,
+                    CustomerOrder.external_order_id.in_(list(remote_by_id)),
+                    CustomerOrder.deleted_at.is_(None),
+                )
+            )
+        )
+        .unique()
+        .all()
+    )
+    now = now_moscow()
+    for local in local_orders:
+        remote = remote_by_id.get(_text(local.external_order_id))
+        if remote is None:
+            continue
+        remote_items = {
+            _text(item.get("id")): item
+            for item in remote.get("order_items") or []
+            if item.get("id") is not None
+        }
+        changed = False
+        for item in local.items or []:
+            remote_item = remote_items.get(_text(item.external_order_item_id))
+            if remote_item is None:
+                counts["items_not_found"] += 1
+                continue
+            state = extract_item_state(remote_item)
+            if item.external_state != state:
+                item.external_state = state
+                changed = True
+                counts["items_updated"] += 1
+            item.external_state_synced_at = now
+            price_id = _integer(remote_item.get("price_id"))
+            provider_id = price_suppliers.get(price_id) if price_id is not None else None
+            if provider_id is not None and item.supplier_id is None:
+                item.supplier_id = provider_id
+                changed = True
+                counts["supplier_assigned"] += 1
+            elif price_id is not None and provider_id is None and item.supplier_id is None:
+                counts["supplier_unknown"] += 1
+            session.add(item)
+        if changed:
+            local.external_payload = remote
+            session.add(local)
+        counts["orders_checked"] += 1
+    await session.commit()
+    return {
+        "days": days,
+        "date_from": start.isoformat(),
+        "date_to": end.isoformat(),
+        "remote_orders_total": len(remote_orders),
+        "counts": dict(sorted(counts.items())),
+    }
