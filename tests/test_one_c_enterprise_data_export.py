@@ -320,6 +320,9 @@ def test_customer_order_references_contract_without_changing_document_identity()
         contract, "КлючевыеСвойства/Ссылка"
     )
     assert _value(order, "КлючевыеСвойства/Ссылка") == event_document_ref("customer_order", 123)
+    fields = [child.tag.rsplit("}", 1)[-1] for child in order]
+    settlements = fields.index("ДанныеВзаиморасчетов")
+    assert fields.index("Контрагент") < settlements < fields.index("Товары")
 
 
 def test_supplier_document_contracts_have_distinct_references():

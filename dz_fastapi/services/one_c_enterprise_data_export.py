@@ -487,11 +487,11 @@ def serialize_object(
 
     if object_type == "Документ.ЗаказКлиента":
         _currency(node)
-        if _customer_contract(payload["customer"]) is not None:
-            _customer_settlements(node, payload["customer"], company)
         _add(node, "Сумма", _decimal(_amount(payload.get("items") or [])))
         _warehouse(node, payload.get("warehouse"))
         _counterparty_key(_add(node, "Контрагент"), payload["customer"], "customer")
+        if _customer_contract(payload["customer"]) is not None:
+            _customer_settlements(node, payload["customer"], company)
         _add(node, "СуммаВключаетНДС", "true")
         rows = _add(node, "Товары")
         for item in payload.get("items") or []:
