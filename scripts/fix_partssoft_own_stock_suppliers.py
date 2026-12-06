@@ -14,12 +14,12 @@ import sys
 from sqlalchemy import or_, select, update
 
 import dz_fastapi.core.base  # noqa: F401
-from dz_fastapi.core.db import AsyncSessionLocal
+from dz_fastapi.core.db import get_async_session
 from dz_fastapi.models.partner import CUSTOMER_ORDER_ITEM_STATUS, CustomerOrder, CustomerOrderItem
 
 
 async def main(apply: bool) -> None:
-    async with AsyncSessionLocal() as session:
+    async with get_async_session()() as session:
         local_order_ids = select(CustomerOrder.id).where(CustomerOrder.processing_owner == "LOCAL")
         extra = or_(
             CustomerOrderItem.status == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
