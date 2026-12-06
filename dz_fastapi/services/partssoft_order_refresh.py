@@ -126,6 +126,7 @@ async def refresh_partssoft_orders(
             if price_id is not None and price_id not in seen_prices:
                 seen_prices[price_id] = _text(item.get("price_name")) or None
     counts["new_prices"] += await register_seen_prices(session, seen_prices)
+    await autofill_price_suppliers(session)
     price_suppliers = await load_price_suppliers(session)
 
     local_orders = (
@@ -186,3 +187,59 @@ async def refresh_partssoft_orders(
         "remote_orders_total": len(remote_orders),
         "counts": dict(sorted(counts.items())),
     }
+
+
+async def autofill_price_suppliers(session: AsyncSession) -> dict[str, Any]:
+    """Сопоставляет прайсы Parts-Soft с нашими поставщиками без ручного выбора.
+
+    Поставщик Parts-Soft определяется по снимку из админки, наш поставщик — по
+    внешней ссылке (ProviderExternalReference), а при её отсутствии — по точному
+    совпадению названия. Уже выбранные вручную значения не меняются.
+    """
+    from dz_fastapi.models.partner import Provider, ProviderExternalReference
+    from dz_fastapi.services.partssoft_price_seed import PARTSSOFT_PRICE_SUPPLIERS
+
+    refs = {
+        int(ref.external_supplier_id): int(ref.provider_id)
+        for ref in (
+            await session.scalars(
+                select(ProviderExternalReference).where(
+                    ProviderExternalReference.source_system == PARTS_SOFT_SOURCE,
+                    ProviderExternalReference.external_supplier_id.is_not(None),
+                    ProviderExternalReference.is_active.is_(True),
+                )
+            )
+        ).all()
+    }
+    names: dict[str, list[int]] = {}
+    for provider_id, name in (await session.execute(select(Provider.id, Provider.name))).all():
+        names.setdefault(_text(name).casefold(), []).append(int(provider_id))
+    rows = {
+        int(row.price_id): row
+        for row in (await session.scalars(select(PartsSoftPriceSupplier))).all()
+    }
+    counts: Counter[str] = Counter()
+    unresolved: list[str] = []
+    for price_id, (supplier_name, external_id) in PARTSSOFT_PRICE_SUPPLIERS.items():
+        row = rows.get(price_id)
+        if row is None:
+            row = PartsSoftPriceSupplier(price_id=price_id)
+            session.add(row)
+            rows[price_id] = row
+            counts["created"] += 1
+        if not row.price_name:
+            row.price_name = supplier_name
+        if row.provider_id is not None:
+            continue
+        provider_id = refs.get(external_id)
+        if provider_id is None:
+            same_name = names.get(_text(supplier_name).casefold(), [])
+            provider_id = same_name[0] if len(same_name) == 1 else None
+        if provider_id is None:
+            counts["unresolved"] += 1
+            unresolved.append(f"{price_id}: {supplier_name} ({external_id})")
+            continue
+        row.provider_id = provider_id
+        counts["assigned"] += 1
+    await session.commit()
+    return {"counts": dict(sorted(counts.items())), "unresolved": unresolved}

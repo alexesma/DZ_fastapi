@@ -164,3 +164,35 @@ async def test_receipt_items_link_to_partssoft_customer_items(test_session, monk
     )
     await test_session.refresh(good)
     assert good.customer_order_item_id is None
+
+
+@pytest.mark.asyncio
+async def test_autofill_price_suppliers_uses_external_reference(test_session):
+    from dz_fastapi.models.partner import ProviderExternalReference
+
+    provider = Provider(name="Мотекс локальный")
+    test_session.add(provider)
+    await test_session.flush()
+    test_session.add(
+        ProviderExternalReference(
+            provider_id=provider.id,
+            source_system="PARTS_SOFT",
+            external_supplier_id=909,
+            is_active=True,
+        )
+    )
+    await test_session.commit()
+
+    result = await refresh.autofill_price_suppliers(test_session)
+    assert result["counts"]["assigned"] == 1
+    row = await test_session.scalar(
+        select(PartsSoftPriceSupplier).where(PartsSoftPriceSupplier.price_id == 418)
+    )
+    assert row.provider_id == provider.id
+    assert row.price_name == "МоТехС-РУС"
+
+    # Повторный запуск ничего не меняет и не затирает ручной выбор.
+    row.provider_id = None
+    await test_session.commit()
+    again = await refresh.autofill_price_suppliers(test_session)
+    assert again["counts"].get("assigned") == 1

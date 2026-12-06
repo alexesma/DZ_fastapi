@@ -23,7 +23,10 @@ from dz_fastapi.services.partssoft_order_reconciliation import (
     sync_partssoft_products,
     sync_partssoft_suppliers,
 )
-from dz_fastapi.services.partssoft_order_refresh import refresh_partssoft_orders
+from dz_fastapi.services.partssoft_order_refresh import (
+    autofill_price_suppliers,
+    refresh_partssoft_orders,
+)
 from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE
 
 router = APIRouter(prefix="/integrations/partssoft", tags=["partssoft"])
@@ -342,6 +345,34 @@ async def list_price_suppliers(session: AsyncSession = Depends(get_session)):
         }
         for row, provider_name in rows
     ]
+
+
+@router.post("/prices/autofill", dependencies=[Depends(require_admin)])
+async def autofill_prices(session: AsyncSession = Depends(get_session)):
+    """Автоматически сопоставить прайсы Parts-Soft с нашими поставщиками."""
+    result = await autofill_price_suppliers(session)
+    price_key = CustomerOrderItem.source_payload["partssoft_price_id"].as_string()
+    mappings = (
+        await session.execute(
+            select(PartsSoftPriceSupplier.price_id, PartsSoftPriceSupplier.provider_id).where(
+                PartsSoftPriceSupplier.provider_id.is_not(None)
+            )
+        )
+    ).all()
+    updated = 0
+    for price_id, provider_id in mappings:
+        res = await session.execute(
+            update(CustomerOrderItem)
+            .where(
+                CustomerOrderItem.supplier_id.is_(None),
+                price_key == str(price_id),
+            )
+            .values(supplier_id=provider_id)
+        )
+        updated += int(res.rowcount or 0)
+    await session.commit()
+    result["items_updated"] = updated
+    return result
 
 
 @router.put("/prices/{price_id}", dependencies=[Depends(require_admin)])
