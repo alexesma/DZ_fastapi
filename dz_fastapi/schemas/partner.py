@@ -11,6 +11,20 @@ from dz_fastapi.models.inventory import StockLotRole
 from dz_fastapi.schemas.autopart import AutoPartPricelist, AutoPartResponse
 
 
+def _split_order_emails(value):
+    """Адреса, записанные в одном элементе через запятую или «;», разбиваем на отдельные."""
+    if value is None or not isinstance(value, (list, tuple)):
+        return value
+    result: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            parts = [part.strip() for part in re.split(r"[,;\s]+", item) if part.strip()]
+            result.extend(parts)
+        else:
+            result.append(item)
+    return result
+
+
 class TypePrices(str, Enum):
     WHOLESALE = "Wholesale"
     RETAIL = "Retail"
@@ -803,6 +817,11 @@ class ProviderPriceListConfigBase(BaseModel):
     order_email_subject: Optional[str] = Field(default=None, max_length=255)
     order_email_to: Optional[str] = Field(default=None, max_length=500)
     order_emails: List[EmailStr] = Field(default_factory=list)
+
+    @field_validator("order_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value):
+        return _split_order_emails(value)
     min_price: Optional[float] = None
     max_price: Optional[float] = None
     min_quantity: Optional[int] = None
@@ -846,6 +865,11 @@ class ProviderPriceListConfigUpdate(BaseModel):
     order_email_subject: Optional[str] = Field(default=None, max_length=255)
     order_email_to: Optional[str] = Field(default=None, max_length=500)
     order_emails: Optional[List[EmailStr]] = None
+
+    @field_validator("order_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value):
+        return _split_order_emails(value)
     min_price: Optional[float] = None
     max_price: Optional[float] = None
     min_quantity: Optional[int] = None
@@ -2019,6 +2043,11 @@ class ProviderPriceListConfigOut(BaseModel):
     order_email_subject: str | None = None
     order_email_to: str | None = None
     order_emails: List[EmailStr] = Field(default_factory=list)
+
+    @field_validator("order_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value):
+        return _split_order_emails(value)
     start_row: int
     oem_col: int
     name_col: int | None = None

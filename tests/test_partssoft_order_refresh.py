@@ -196,3 +196,14 @@ async def test_autofill_price_suppliers_uses_external_reference(test_session):
     await test_session.commit()
     again = await refresh.autofill_price_suppliers(test_session)
     assert again["counts"].get("assigned") == 1
+
+
+def test_price_list_config_out_splits_comma_joined_order_emails():
+    from dz_fastapi.schemas.partner import _split_order_emails
+
+    assert _split_order_emails(["IM@ixora-auto.ru,OrderRobot@ixora-auto.ru"]) == [
+        "IM@ixora-auto.ru",
+        "OrderRobot@ixora-auto.ru",
+    ]
+    assert _split_order_emails(["a@b.ru; c@d.ru", "e@f.ru"]) == ["a@b.ru", "c@d.ru", "e@f.ru"]
+    assert _split_order_emails(None) is None
