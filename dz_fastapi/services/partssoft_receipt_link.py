@@ -13,7 +13,7 @@ import logging
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -97,6 +97,11 @@ async def find_partssoft_candidates(
                 .where(
                     CustomerOrder.external_source == PARTS_SOFT_SOURCE,
                     CustomerOrder.deleted_at.is_(None),
+                    or_(
+                        CustomerOrder.processing_owner.is_(None),
+                        CustomerOrder.processing_owner != "LOCAL",
+                    ),
+                    CustomerOrderItem.source_resolution_status.is_distinct_from("local_workflow"),
                     CustomerOrderItem.supplier_id == receipt.provider_id,
                     CustomerOrderItem.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER,
                 )

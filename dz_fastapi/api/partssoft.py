@@ -6,7 +6,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.api.deps import get_session, require_admin
 from dz_fastapi.models.autopart import AutoPart
-from dz_fastapi.models.partner import CustomerOrderItem, Provider, ProviderExternalReference
+from dz_fastapi.models.partner import (
+    CUSTOMER_ORDER_ITEM_STATUS,
+    CustomerOrderItem,
+    Provider,
+    ProviderExternalReference,
+)
 from dz_fastapi.models.partssoft import PartsSoftDocumentSnapshot, PartsSoftPriceSupplier
 from dz_fastapi.services.partssoft_exchange import (
     document_sync_status,
@@ -365,6 +370,8 @@ async def autofill_prices(session: AsyncSession = Depends(get_session)):
             update(CustomerOrderItem)
             .where(
                 CustomerOrderItem.supplier_id.is_(None),
+                CustomerOrderItem.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER,
+                CustomerOrderItem.source_resolution_status.is_distinct_from("local_workflow"),
                 price_key == str(price_id),
             )
             .values(supplier_id=provider_id)
@@ -399,6 +406,8 @@ async def set_price_supplier(
             update(CustomerOrderItem)
             .where(
                 CustomerOrderItem.supplier_id.is_(None),
+                CustomerOrderItem.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER,
+                CustomerOrderItem.source_resolution_status.is_distinct_from("local_workflow"),
                 CustomerOrderItem.source_payload["partssoft_price_id"].as_string()
                 == str(price_id),
             )

@@ -207,3 +207,31 @@ def test_price_list_config_out_splits_comma_joined_order_emails():
     ]
     assert _split_order_emails(["a@b.ru; c@d.ru", "e@f.ru"]) == ["a@b.ru", "c@d.ru", "e@f.ru"]
     assert _split_order_emails(None) is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_does_not_assign_supplier_to_own_stock_items(test_session, monkeypatch):
+    from dz_fastapi.models.partner import CUSTOMER_ORDER_ITEM_STATUS
+
+    holder = {"order": _remote_order()}
+
+    async def fake_fetch_orders(_days, *, region_id=None):
+        created = reconciliation._parse_datetime(holder["order"]["created_at"])
+        return created, created, [holder["order"]]
+
+    monkeypatch.setattr(reconciliation, "_fetch_orders", fake_fetch_orders)
+    monkeypatch.setattr(refresh, "_fetch_orders", fake_fetch_orders)
+    monkeypatch.setattr(reconciliation, "PARTSSOFT_API_AUTO_ORDER_ENABLED", False)
+    imported = await reconciliation.sync_partssoft_orders(test_session)
+    order = await test_session.get(CustomerOrder, imported["imported_order_ids"][0])
+    await test_session.refresh(order, attribute_names=["items"])
+    order.items[0].status = CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK
+    provider = Provider(name="Сток тест")
+    test_session.add(provider)
+    await test_session.flush()
+    test_session.add(PartsSoftPriceSupplier(price_id=418, provider_id=provider.id))
+    await test_session.commit()
+
+    await refresh.refresh_partssoft_orders(test_session)
+    await test_session.refresh(order.items[0])
+    assert order.items[0].supplier_id is None

@@ -12,12 +12,13 @@ import logging
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from dz_fastapi.core.base import CustomerOrder
 from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.partner import CUSTOMER_ORDER_ITEM_STATUS
 from dz_fastapi.models.partssoft import PartsSoftPriceSupplier
 from dz_fastapi.services.partssoft_order_reconciliation import _fetch_orders, _integer, _text
 from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE
@@ -138,6 +139,11 @@ async def refresh_partssoft_orders(
                     CustomerOrder.external_source == PARTS_SOFT_SOURCE,
                     CustomerOrder.external_order_id.in_(list(remote_by_id)),
                     CustomerOrder.deleted_at.is_(None),
+                    # Оптовые заказы, которые мы обрабатываем сами, Parts-Soft не ведёт.
+                    or_(
+                        CustomerOrder.processing_owner.is_(None),
+                        CustomerOrder.processing_owner != "LOCAL",
+                    ),
                 )
             )
         )
@@ -156,6 +162,8 @@ async def refresh_partssoft_orders(
         }
         changed = False
         for item in local.items or []:
+            if item.source_resolution_status == "local_workflow":
+                continue
             remote_item = remote_items.get(_text(item.external_order_item_id))
             if remote_item is None:
                 counts["items_not_found"] += 1
@@ -168,11 +176,17 @@ async def refresh_partssoft_orders(
             item.external_state_synced_at = now
             price_id = _integer(remote_item.get("price_id"))
             provider_id = price_suppliers.get(price_id) if price_id is not None else None
-            if provider_id is not None and item.supplier_id is None:
+            is_supplier_item = item.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER
+            if provider_id is not None and item.supplier_id is None and is_supplier_item:
                 item.supplier_id = provider_id
                 changed = True
                 counts["supplier_assigned"] += 1
-            elif price_id is not None and provider_id is None and item.supplier_id is None:
+            elif (
+                price_id is not None
+                and provider_id is None
+                and item.supplier_id is None
+                and is_supplier_item
+            ):
                 counts["supplier_unknown"] += 1
             session.add(item)
         if changed:
