@@ -195,6 +195,37 @@ def _stage_expression():
     )
 
 
+def event_stage(event: OneCExchangeEvent) -> dict[str, Any]:
+    """Стадии одного события: доставлен, создан, проведён — каждая отдельно.
+
+    ``None`` значит «не подтверждено»: УНФ приняла сообщение, но о документе
+    ничего не сообщила.
+    """
+    if event.ed_excluded_at is not None:
+        name = "quarantine"
+    elif event.ed_message_no is None:
+        name = "error" if event.ed_last_error else "queued"
+    elif event.ed_transport_confirmed_at is None:
+        name = "sent"
+    elif event.ed_unf_posted is True:
+        name = "posted"
+    elif event.ed_unf_posted is False:
+        name = "unposted"
+    elif event.ed_unf_received_at is not None:
+        name = "created"
+    else:
+        name = "read"
+    delivered = event.ed_transport_confirmed_at is not None
+    answered = event.ed_unf_received_at is not None
+    return {
+        "stage": name,
+        "title": STAGE_TITLES[name],
+        "delivered": delivered,
+        "created": True if answered else (None if delivered else False),
+        "posted": event.ed_unf_posted if answered else (None if delivered else False),
+    }
+
+
 async def stage_counts(session: AsyncSession) -> dict[str, dict[str, int]]:
     """Число документов по стадиям: по последнему событию каждого документа."""
     latest = (

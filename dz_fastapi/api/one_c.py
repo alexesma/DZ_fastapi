@@ -51,7 +51,7 @@ from dz_fastapi.schemas.one_c import (
     OneCOutboxPingResponse,
 )
 from dz_fastapi.services.diadoc_shipment_posting import is_exchangeable_shipment
-from dz_fastapi.services.one_c_document_map import build_document_map
+from dz_fastapi.services.one_c_document_map import build_document_map, event_stage
 from dz_fastapi.services.one_c_enterprise_data import (
     get_exchange_status as get_enterprise_data_status,
 )
@@ -1160,6 +1160,7 @@ async def list_exchange_cards(
                     "excluded_at": event.ed_excluded_at,
                     "exclusion_reason": event.ed_exclusion_reason,
                 },
+                "stages": event_stage(event),
                 "diadoc": diadoc,
             }
         )

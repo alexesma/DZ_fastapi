@@ -64,3 +64,21 @@ async def test_unsupported_documents_are_flagged_not_exportable(test_session):
     assert by_key["shipment_correction"]["exportable"] is False
     assert by_key["supplier_receipt_correction"]["exportable"] is False
     assert by_key["shipment"]["exportable"] is True
+
+
+def test_event_stage_keeps_delivered_created_posted_separate():
+    from dz_fastapi.services.one_c_document_map import event_stage
+
+    now = now_moscow()
+    read = _event(1, ed_message_no=3, ed_transport_confirmed_at=now)
+    stage = event_stage(read)
+    assert stage["delivered"] is True
+    assert stage["created"] is None and stage["posted"] is None
+
+    answered = _event(2, ed_message_no=3, ed_transport_confirmed_at=now, ed_unf_received_at=now)
+    answered.ed_unf_posted = True
+    stage = event_stage(answered)
+    assert (stage["created"], stage["posted"]) == (True, True)
+
+    unsent = event_stage(_event(3))
+    assert (unsent["delivered"], unsent["created"], unsent["posted"]) == (False, False, False)
