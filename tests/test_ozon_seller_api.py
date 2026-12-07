@@ -513,6 +513,11 @@ async def test_fbs_order_full_local_handoff(
         json={"stock_item_ids": [stock_item_id]},
     )
     assert printed.status_code == 200, printed.text
+    confirmation = await async_client.post(
+        f"{assembly}/own-labels/confirm",
+        json={"label_ids": [row["id"] for row in printed.json()]},
+    )
+    assert confirmation.status_code == 200, confirmation.text
     if automatic:
         await run_ozon_fbs_task(app)
         rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
@@ -1062,6 +1067,12 @@ async def test_fbs_split_maps_boxes_and_waits_for_each_handoff(
             },
         )
     ).status_code == 200
+    labels = await async_client.get(f"{assembly}/own-labels", params={"stock_item_id": item_id})
+    confirmation = await async_client.post(
+        f"{assembly}/own-labels/confirm",
+        json={"label_ids": [row["id"] for row in labels.json()]},
+    )
+    assert confirmation.status_code == 200, confirmation.text
     draft = await async_client.post(f"{root}/draft")
     assert draft.status_code == 200, draft.text
     boxes = f"{assembly}/realizations/{draft.json()['shipment_id']}/boxes"

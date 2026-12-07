@@ -422,6 +422,8 @@ class ProviderInventoryRoleRule(Base):
 
 
 class Customer(Client):
+    order_reply_mode = Column(String(20), nullable=True)
+    dispatch_calendar = Column(JSON, nullable=True)
     id = Column(Integer, ForeignKey("client.id"), primary_key=True, unique=True)
     legal_name = Column(String(512), nullable=True)
     email_outgoing_price = Column(String(255), index=True, nullable=True, unique=True)
@@ -1278,6 +1280,8 @@ class CustomerOrderConfig(Base):
 
 
 class CustomerOrder(Base):
+    reply_state = Column(String(16), nullable=True)
+    dispatch_override = Column(Date, nullable=True)
     customer_id = Column(Integer, ForeignKey("customer.id"), nullable=False)
     order_config_id = Column(Integer, ForeignKey("customerorderconfig.id"), nullable=True)
     external_source = Column(String(32), nullable=True, index=True)

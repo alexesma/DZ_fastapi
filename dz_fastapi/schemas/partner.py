@@ -2,13 +2,14 @@ import re
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from dz_fastapi.models.inventory import StockLotRole
 from dz_fastapi.schemas.autopart import AutoPartPricelist, AutoPartResponse
+from dz_fastapi.services.dispatch_calendar import DispatchCalendar
 
 
 def _split_order_emails(value):
@@ -277,6 +278,8 @@ class ProviderUpdate(BaseModel):
 
 
 class CustomerBase(ClientBase):
+    order_reply_mode: Optional[Literal["standard", "received", "manual"]] = None
+    dispatch_calendar: Optional[DispatchCalendar] = None
     legal_name: Optional[str] = Field(default=None, max_length=512)
     one_c_contract_name: Optional[str] = Field(default=None, max_length=255)
     one_c_contract_number: Optional[str] = Field(default=None, max_length=100)
@@ -706,6 +709,8 @@ class CustomerPriceListResponseShort(BaseModel):
 
 
 class CustomerResponseShort(BaseModel):
+    order_reply_mode: Optional[Literal["standard", "received", "manual"]] = None
+    dispatch_calendar: Optional[DispatchCalendar] = None
     id: int
     name: str
     legal_name: Optional[str] = None

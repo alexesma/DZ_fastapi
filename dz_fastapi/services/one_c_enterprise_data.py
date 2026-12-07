@@ -204,7 +204,8 @@ def parse_message(xml_bytes: bytes, *, file_name: str = "") -> IncomingMessage:
         if node is not None:
             peer_name = _decode_b64_name(_text(node.find(f"{{{MSG_NS}}}Name")))
             peer_prefix = _text(node.find(f"{{{MSG_NS}}}Prefix"))
-            peer_guid = _text(node.find(f"{{{MSG_NS}}}Code")) or peer_guid
+            # The contour can start with the recipient's node. NewFrom names the sender.
+            peer_guid = peer_guid or _text(node.find(f"{{{MSG_NS}}}Code"))
 
     # Пустой <Body/> — обычное служебное сообщение. Наличие самого контейнера
     # не означает, что 1С прислала объекты для загрузки.

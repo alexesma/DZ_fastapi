@@ -71,6 +71,17 @@ HANDSHAKE = """<?xml version="1.0" encoding="UTF-8"?>
 )
 
 
+def test_parse_message_uses_sender_guid_when_contour_starts_with_recipient():
+    sender_guid = b"91d5a7dd-2d96-4af5-b855-90ad613450b9"
+    recipient_guid = b"e3fc851e-50d7-4ef5-a0b0-b64a5fa61e1a"
+    payload = HANDSHAKE.replace(
+        b"<msg:Code>" + sender_guid + b"</msg:Code>",
+        b"<msg:Code>" + recipient_guid + b"</msg:Code>",
+    )
+
+    assert parse_message(payload).peer_node_guid == sender_guid.decode()
+
+
 def _write_incoming(directory, name="Message_НФ_ДЗ.zip", payload=HANDSHAKE):
     path = directory / name
     if name.endswith(".zip"):

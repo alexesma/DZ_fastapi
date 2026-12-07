@@ -1,6 +1,6 @@
 """Customer-order assembly and realization packing endpoints."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -28,10 +28,13 @@ from dz_fastapi.models.inventory import (
 from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
 from dz_fastapi.models.user import User, UserRole
 from dz_fastapi.services.customer_assembly import (
+    _open_customer_order_condition,
+    confirm_own_pick,
     create_realization_draft,
     list_assembly,
     list_assembly_page,
     print_own_labels,
+    refresh_pick_status,
     report_own_stock_shortage,
     update_cross_picks_bulk,
 )
@@ -40,6 +43,7 @@ from dz_fastapi.services.customer_order_stock_switch import (
     SWITCH_KEY,
     switch_unpicked_crosses_after_receipt,
 )
+from dz_fastapi.services.dispatch_calendar import DispatchCalendar, dispatch_plan
 from dz_fastapi.services.marking_code_parse import parse_marking_code
 from dz_fastapi.services.scan_codes import find_autoparts
 from dz_fastapi.services.shipment_marking_scan import (
@@ -59,6 +63,7 @@ class Selection(BaseModel):
 
 
 class ShortageReport(BaseModel):
+    pending_label_ids: list[int] = Field(default_factory=list, max_length=1000)
     found_quantity: int = Field(ge=0)
     storage_location_id: int | None = None
     comment: str | None = Field(default=None, max_length=300)
@@ -73,7 +78,12 @@ class BulkPickSelection(BaseModel):
     items: list[BulkPickRow] = Field(min_length=1, max_length=200)
 
 
+class PickSelection(BaseModel):
+    label_ids: list[int] = Field(min_length=1, max_length=1000)
+
+
 class LabelSelection(BaseModel):
+    per_unit: bool = False
     stock_item_ids: list[int] = Field(min_length=1, max_length=200)
     storage_location_id: int | None = None
 
@@ -114,6 +124,8 @@ async def get_assembly_page(
     date_to: date | None = None,
     search: str | None = None,
     view: Literal["work", "dates"] = "work",
+    dispatch_day: date | None = None,
+    grouped: bool = False,
     page: int = 1,
     page_size: int = 50,
     session: AsyncSession = Depends(get_session),
@@ -121,7 +133,7 @@ async def get_assembly_page(
     return await list_assembly_page(
         session, customer_id=customer_id, customer_group=customer_group,
         date_from=date_from, date_to=date_to, search=search,
-        open_only=view == "work", page=max(page, 1),
+        dispatch_day=dispatch_day, open_only=view == "work", grouped=grouped, page=max(page, 1),
         page_size=min(max(page_size, 1), 100),
     )
 
@@ -214,7 +226,7 @@ async def print_own_stock_labels(
 ):
     try:
         result = await print_own_labels(
-            session, payload.stock_item_ids, user.id,
+            session, payload.stock_item_ids, user.id, per_unit=payload.per_unit,
             storage_location_id=payload.storage_location_id,
         )
         await session.commit()
@@ -241,7 +253,7 @@ async def get_own_stock_labels(stock_item_id: int,
 @router.post("/own-labels/{label_id}/reprint")
 async def reprint_own_stock_label(label_id: int,
                                   session: AsyncSession = Depends(get_session)):
-    label = await session.get(CustomerOrderPickLabel, label_id)
+    label = await session.get(CustomerOrderPickLabel, label_id, with_for_update=True)
     if label is None or label.cancelled_at is not None:
         raise HTTPException(status_code=404, detail="Этикетка не найдена")
     label.print_count += 1
@@ -257,7 +269,9 @@ async def cancel_own_stock_label(label_id: int,
     initial = await session.get(CustomerOrderPickLabel, label_id)
     if initial is None:
         raise HTTPException(status_code=404, detail="Этикетка не найдена")
-    stock_item = await session.get(StockOrderItem, initial.stock_order_item_id)
+    stock_item = await session.get(
+        StockOrderItem, initial.stock_order_item_id, with_for_update=True
+    )
     customer_item = (await session.get(CustomerOrderItem, stock_item.customer_order_item_id)
                      if stock_item else None)
     if customer_item is None:
@@ -268,7 +282,7 @@ async def cancel_own_stock_label(label_id: int,
     )
     label = (await session.execute(
         select(CustomerOrderPickLabel).where(CustomerOrderPickLabel.id == label_id)
-        .with_for_update(of=CustomerOrderPickLabel)
+        .with_for_update(of=CustomerOrderPickLabel).execution_options(populate_existing=True)
     )).scalar_one_or_none()
     if label is None or label.cancelled_at is not None:
         raise HTTPException(status_code=404, detail="Этикетка не найдена")
@@ -288,8 +302,11 @@ async def cancel_own_stock_label(label_id: int,
             reserve.status = ReserveStatus.RELEASED
             reserve.released_at = now_moscow()
     row = await session.get(StockOrderItem, label.stock_order_item_id)
-    if row:
+    if row and label.picked_at:
         row.picked_quantity = max(0, int(row.picked_quantity or 0) - int(label.quantity))
+        if not row.picked_quantity:
+            row.picked_at = row.picked_by_user_id = None
+        await refresh_pick_status(session, {row.stock_order_id})
     await session.commit()
     return {"cancelled": True}
 
@@ -622,7 +639,7 @@ async def report_own_stock_shortage_endpoint(
     try:
         result = await report_own_stock_shortage(
             session, stock_item_id=stock_item_id,
-            found_quantity=payload.found_quantity,
+            found_quantity=payload.found_quantity, pending_label_ids=payload.pending_label_ids,
             storage_location_id=payload.storage_location_id,
             comment=payload.comment, user_id=user.id,
         )
@@ -666,3 +683,60 @@ async def report_own_stock_shortage_endpoint(
     except Exception:  # noqa: BLE001
         await session.rollback()
     return result
+
+
+class MoveDispatch(BaseModel):
+    current_day: date
+    action: Literal["next", "reset"]
+
+
+@router.post("/dispatch/{order_id}")
+async def move_dispatch(
+    order_id: int, data: MoveDispatch, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in (UserRole.ADMIN, UserRole.MANAGER):
+        raise HTTPException(403, "Перенос доступен менеджеру или администратору")
+    order = await session.scalar(
+        select(CustomerOrder)
+        .options(selectinload(CustomerOrder.customer))
+        .where(CustomerOrder.id == order_id, CustomerOrder.deleted_at.is_(None),
+               _open_customer_order_condition())
+        .with_for_update(of=CustomerOrder)
+    )
+    if not order:
+        raise HTTPException(409, "Нет открытого заказа с доступным количеством")
+    raw = order.customer.dispatch_calendar
+    current = dispatch_plan(raw, order.received_at, order.dispatch_override)
+    if not current or current["day"] != data.current_day:
+        raise HTTPException(409, "Расписание изменилось. Обновите список")
+    order.dispatch_override = None
+    if data.action == "next":
+        start = max(now_moscow().date(), current["day"]) + timedelta(days=1)
+        order.dispatch_override = DispatchCalendar.model_validate(raw).next_day(start)
+    plan = dispatch_plan(raw, order.received_at, order.dispatch_override)
+    await session.commit()
+    return plan
+
+
+@router.post("/own-labels/confirm")
+async def confirm_own_stock(
+    payload: PickSelection, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    from dz_fastapi.services.customer_orders import try_finalize_customer_order_response
+
+    try:
+        quantity, orders = await confirm_own_pick(session, payload.label_ids, user.id)
+        await session.commit()
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    errors = []
+    for order_id in orders:
+        try:
+            await try_finalize_customer_order_response(session, order_id=order_id)
+        except Exception:
+            await session.rollback()
+            errors.append(order_id)
+    return {"quantity": quantity, "order_ids": orders, "response_errors": errors}

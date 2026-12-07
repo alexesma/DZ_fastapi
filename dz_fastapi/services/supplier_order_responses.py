@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from email.header import decode_header
@@ -36,6 +36,7 @@ from dz_fastapi.models.email_account import EmailAccount
 from dz_fastapi.models.notification import AppNotificationLevel
 from dz_fastapi.models.partner import (
     SUPPLIER_ORDER_STATUS,
+    CustomerOrder,
     CustomerOrderItem,
     Provider,
     SupplierOrder,
@@ -2617,6 +2618,80 @@ async def _store_supplier_message_attachment(
     return path, digest
 
 
+async def _document_fifo(session, exact_map):
+    """Only pool identical customer demand within the caller's order scope."""
+    ids = {line.customer_order_item_id for group in exact_map.values() if len(group) > 1
+           for line in group if line.customer_order_item_id}
+    if not ids:
+        return {}
+    customers = await session.scalars(
+        select(CustomerOrderItem.id)
+        .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+        .where(CustomerOrderItem.id.in_(ids), CustomerOrder.deleted_at.is_(None))
+        .order_by(CustomerOrder.received_at.asc().nullslast(), CustomerOrder.id,
+                  CustomerOrderItem.id)
+    )
+    rank = {item_id: pos for pos, item_id in enumerate(customers)}
+    pools = {}
+    for group in exact_map.values():
+        by_part = {}
+        for line in group:
+            if line.customer_order_item_id in rank and line.autopart_id:
+                by_part.setdefault(line.autopart_id, []).append(line)
+        for lines in by_part.values():
+            if len(lines) > 1:
+                lines.sort(key=lambda line: (rank[line.customer_order_item_id], line.id))
+                for line in lines:
+                    pools[line.id] = lines
+    return pools
+
+
+def _allocate_document_row(row, matched, pools, consumed):
+    applied = _build_applied_row_payload(row=row, matched_item=matched)
+    pool = pools.get(matched.id)
+    qty = applied.received_quantity
+    if not pool or qty <= 0:
+        return [(matched, applied)]
+    allocations = []
+    left = qty
+    for line in pool:
+        available = _supplier_order_item_pending_quantity(line) - consumed.get(line.id, 0)
+        if available <= 0:
+            continue
+        take = min(left, available)
+        consumed[line.id] = consumed.get(line.id, 0) + take
+        allocations.append((line, take))
+        left -= take
+        if not left:
+            break
+    # The existing excess handler detaches only the remainder from the last order.
+    if not allocations:
+        return [(matched, applied)]
+    line, take = allocations[-1]
+    allocations[-1] = (line, take + left)
+    total = (Decimal(str(applied.total_price_with_vat))
+             if applied.total_price_with_vat is not None else None)
+    offset = 0
+    parts = []
+    for line, take in allocations:
+        amount = None
+        if total is not None:
+            amount = total if take == qty - offset else (
+                total * take / (qty - offset)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            total -= amount
+        end = None if offset + take == qty else offset + take
+        parts.append((line, replace(
+            applied, supplier_order_id=line.supplier_order_id, supplier_order_item_id=line.id,
+            received_quantity=take,
+            total_price_with_vat=float(amount) if amount is not None else None,
+            # Keep surplus codes visible for manual verification at receipt.
+            marking_codes=applied.marking_codes[offset:end],
+        )))
+        offset += take
+    return parts
+
+
 async def _apply_parsed_response_rows(
     session: AsyncSession,
     *,
@@ -2654,6 +2729,8 @@ async def _apply_parsed_response_rows(
     unresolved_oems: list[str] = []
     applied_rows: list[AppliedSupplierResponseRow] = []
     unmatched_rows: list[ParsedSupplierResponseRow] = []
+    pools = await _document_fifo(session, exact_map) if document_mode else {}
+    consumed = {}
     for row in parsed_rows:
         matched_item = _select_row_item_candidate(
             row=row,
@@ -2681,21 +2758,16 @@ async def _apply_parsed_response_rows(
         if not row.brand_name:
             row.brand_name = matched_item.brand_name
         matched_count += 1
-
-        if _apply_row_to_item(
-            row=row,
-            matched_item=matched_item,
-            default_raw_status=default_raw_status,
-            default_normalized_status=default_normalized_status,
-            document_mode=document_mode,
-        ):
-            updated += 1
-        applied_rows.append(
-            _build_applied_row_payload(
+        for target, part in _allocate_document_row(row, matched_item, pools, consumed):
+            if _apply_row_to_item(
                 row=row,
-                matched_item=matched_item,
-            )
-        )
+                matched_item=target,
+                default_raw_status=default_raw_status,
+                default_normalized_status=default_normalized_status,
+                document_mode=document_mode,
+            ):
+                updated += 1
+            applied_rows.append(part)
     return (
         updated,
         matched_count,
@@ -3380,6 +3452,8 @@ async def _apply_parsed_rows_without_order_id(
     unresolved_oems: list[str] = []
     unmatched_rows: list[ParsedSupplierResponseRow] = []
     applied_rows_by_order: dict[int, list[AppliedSupplierResponseRow]] = {}
+    pools = await _document_fifo(session, exact_map) if document_mode else {}
+    consumed = {}
     for row in parsed_rows:
         matched_item = _select_row_item_candidate(
             row=row,
@@ -3407,22 +3481,16 @@ async def _apply_parsed_rows_without_order_id(
         if not row.brand_name:
             row.brand_name = matched_item.brand_name
         matched_count += 1
-        if _apply_row_to_item(
-            row=row,
-            matched_item=matched_item,
-            default_raw_status=default_raw_status,
-            default_normalized_status=default_normalized_status,
-            document_mode=document_mode,
-        ):
-            updated += 1
-        applied_row = _build_applied_row_payload(
-            row=row,
-            matched_item=matched_item,
-        )
-        applied_rows_by_order.setdefault(
-            int(matched_item.supplier_order_id),
-            [],
-        ).append(applied_row)
+        for target, part in _allocate_document_row(row, matched_item, pools, consumed):
+            if _apply_row_to_item(
+                row=row,
+                matched_item=target,
+                default_raw_status=default_raw_status,
+                default_normalized_status=default_normalized_status,
+                document_mode=document_mode,
+            ):
+                updated += 1
+            applied_rows_by_order.setdefault(int(target.supplier_order_id), []).append(part)
     return (
         updated,
         matched_count,

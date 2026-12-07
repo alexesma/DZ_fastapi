@@ -2436,11 +2436,26 @@ async def create_reserve(
 
     Raises ValueError если доступного остатка недостаточно.
     """
+    if quantity <= 0:
+        raise ValueError("Количество резерва должно быть положительным")
+    await session.execute(
+        select(StockByLocation.id).where(StockByLocation.autopart_id == autopart_id)
+        .order_by(StockByLocation.id).with_for_update()
+    )
     available = await get_available_quantity(
         session,
         autopart_id=autopart_id,
         storage_location_id=storage_location_id,
     )
+    if storage_location_id is not None:
+        unassigned = await session.scalar(
+            select(func.coalesce(func.sum(StockReserve.quantity), 0)).where(
+                StockReserve.autopart_id == autopart_id,
+                StockReserve.status == ReserveStatus.ACTIVE,
+                StockReserve.storage_location_id.is_(None),
+            )
+        )
+        available = max(0, available - int(unassigned))
     if available < quantity:
         raise ValueError(
             f"Недостаточно свободного остатка: " f"доступно {available}, запрошено {quantity}"

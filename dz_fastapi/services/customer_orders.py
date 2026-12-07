@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - fallback for older imap_tools
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, Side
 from openpyxl.utils import get_column_letter
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.sql import func
@@ -89,6 +89,8 @@ from dz_fastapi.models.partner import (
     StockOrderItem,
     SupplierOrder,
     SupplierOrderItem,
+    SupplierReceipt,
+    SupplierReceiptItem,
 )
 from dz_fastapi.services.credit_control import assert_customer_credit_available
 from dz_fastapi.services.customer_order_identity import (
@@ -3996,9 +3998,11 @@ async def _send_order_response_email(
         order.status = (
             CUSTOMER_ORDER_STATUS.PROCESSED if override_email else CUSTOMER_ORDER_STATUS.SENT
         )
+        order.reply_state = "test" if override_email else "sent"
         order.error_details = None
     except Exception as exc:
         logger.error("Failed to send order response: %s", exc, exc_info=True)
+        order.reply_state = "failed"
         _mark_order_error(order, f"Ошибка отправки ответа: {exc}")
     await session.commit()
 
@@ -4006,6 +4010,7 @@ async def _send_order_response_email(
 async def _is_customer_order_ready_for_response(
     session: AsyncSession,
     order: CustomerOrder,
+    quantities: dict | None = None,
 ) -> bool:
     if not order.items:
         return False
@@ -4037,51 +4042,77 @@ async def _is_customer_order_ready_for_response(
         .all()
     )
 
+    reply_mode = await session.scalar(
+        select(Customer.order_reply_mode).where(Customer.id == order.customer_id)
+    )
+    if reply_mode == "manual":
+        return False
+
+    accepted = {}
+    if reply_mode == "received":
+        rows = await session.execute(
+            select(SupplierReceiptItem, StockOrderItem.picked_quantity)
+            .join(SupplierReceipt, SupplierReceipt.id == SupplierReceiptItem.receipt_id)
+            .join(StockOrderItem, StockOrderItem.supplier_receipt_item_id == SupplierReceiptItem.id)
+            .where(
+                SupplierReceiptItem.customer_order_item_id.in_(customer_order_item_ids),
+                SupplierReceipt.posted_at.is_not(None),
+            )
+        )
+        by_receipt = {}
+        for receipt, picked in rows:
+            key = receipt.customer_order_item_id
+            previous = by_receipt.get(receipt.id, 0)
+            qty = min(int(receipt.received_quantity or 0), previous + int(picked or 0))
+            by_receipt[receipt.id] = qty
+            accepted[key] = accepted.get(key, 0) + qty - previous
+
+    replaced = {
+        key for item in order.items
+        for key, info in (item.source_payload or {}).get("approved_reorders", {}).items()
+        if info.get("full")
+    }
     supplier_by_customer_item = {
         int(row.customer_order_item_id): row
         for row in supplier_rows
-        if row.customer_order_item_id is not None
+        if row.customer_order_item_id is not None and str(row.id) not in replaced
     }
-    stock_by_customer_item = {
-        int(row.customer_order_item_id): row
-        for row in stock_rows
-        if row.customer_order_item_id is not None
-    }
+    picked = Counter()
+    for row in stock_rows:
+        if row.supplier_receipt_item_id is None:
+            picked[row.customer_order_item_id] += min(
+                int(row.quantity or 0), int(row.picked_quantity or 0)
+            )
 
     for item in order.items or []:
         requested_qty = max(int(item.requested_qty or 0), 0)
         status_value = item.status
 
-        if status_value == CUSTOMER_ORDER_ITEM_STATUS.REJECTED:
-            continue
-
-        if status_value == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK:
-            stock_item = stock_by_customer_item.get(int(item.id))
-            if stock_item is None:
-                return False
-            expected_qty = max(
-                int(stock_item.quantity or requested_qty),
-                requested_qty,
-            )
-            picked_qty = int(stock_item.picked_quantity or 0)
-            if picked_qty < expected_qty:
-                return False
-            continue
-
-        if status_value == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER:
-            supplier_item = supplier_by_customer_item.get(int(item.id))
-            if supplier_item is None:
-                return False
-            received_qty = int(supplier_item.received_quantity or 0)
-            confirmed_qty = supplier_item.confirmed_quantity
-            if received_qty >= requested_qty:
-                continue
-            if confirmed_qty is not None:
-                continue
+        target = item.ship_qty if item.ship_qty is not None else requested_qty
+        if target < 0 or target > requested_qty:
             return False
-
-        return False
-
+        if status_value == CUSTOMER_ORDER_ITEM_STATUS.REJECTED:
+            target = 0
+        elif status_value == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK:
+            if not target or picked[item.id] < target:
+                return False
+        elif status_value == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER:
+            supplier = supplier_by_customer_item.get(item.id)
+            if supplier is None:
+                return False
+            confirmed = supplier.confirmed_quantity
+            received = int(supplier.received_quantity or 0)
+            if reply_mode == "received":
+                if not target or accepted.get(item.id, 0) < target:
+                    return False
+            elif received < target:
+                if confirmed is None:
+                    return False
+                target = min(target, max(0, received, confirmed))
+        else:
+            return False
+        if quantities is not None:
+            quantities[item.id] = target
     return True
 
 
@@ -4141,6 +4172,7 @@ async def try_finalize_customer_order_response(
         await session.execute(
             select(CustomerOrder)
             .options(selectinload(CustomerOrder.items))
+            .execution_options(populate_existing=True)
             .where(
                 CustomerOrder.id == order_id,
                 CustomerOrder.deleted_at.is_(None),
@@ -4149,29 +4181,65 @@ async def try_finalize_customer_order_response(
     ).scalar_one_or_none()
     if not order:
         return False
-    if order.status == CUSTOMER_ORDER_STATUS.SENT:
+    if order.status != CUSTOMER_ORDER_STATUS.PROCESSED or order.reply_state:
         return False
     if not order.order_config_id:
         return False
-    if not order.response_file_path or not os.path.isfile(order.response_file_path):
-        return False
     if not _customer_order_auto_reply_enabled():
         return False
-    if not await _is_customer_order_ready_for_response(session, order):
+    quantities = {}
+    if not await _is_customer_order_ready_for_response(session, order, quantities):
         return False
 
     config = await crud_customer_order_config.get_by_id(
         session=session,
         config_id=order.order_config_id,
     )
-    if not config:
+    if not config or config.customer_id != order.customer_id or not config.is_active:
         return False
-
-    await _send_order_response_email(session, config, order)
-    return order.status in (
-        CUSTOMER_ORDER_STATUS.SENT,
-        CUSTOMER_ORDER_STATUS.PROCESSED,
+    source = await _load_order_source_file(order)
+    if not source or not order.source_filename:
+        return False
+    filename = os.path.basename(order.source_filename)
+    parsed, _, _, buffer, ext = _parse_order_attachment(source, filename, config)
+    # Do not change fulfilment quantities when generating the customer's attachment.
+    answers = [
+        CustomerOrderItem(
+            row_index=item.row_index, requested_price=item.requested_price,
+            ship_qty=quantities[item.id],
+            reject_qty=int(item.requested_qty or 0) - quantities[item.id],
+        )
+        for item in order.items
+    ]
+    totals = _response_row_totals(answers)
+    if {row.row_index: row.requested_qty for row in parsed} != {
+        index: ship + reject for index, (ship, reject, _) in totals.items()
+    }:
+        logger.warning("Response rows differ from source for order %s", order_id)
+        return False
+    attachment = _build_order_response_buffer(ext, buffer, config, answers)
+    # Claim before contacting the mail service. Ambiguous delivery needs manual review.
+    claimed = await session.scalar(
+        update(CustomerOrder).where(
+            CustomerOrder.id == order_id, CustomerOrder.deleted_at.is_(None),
+            CustomerOrder.status == CUSTOMER_ORDER_STATUS.PROCESSED,
+            CustomerOrder.reply_state.is_(None),
+        ).values(reply_state="sending").returning(CustomerOrder.id)
     )
+    if claimed is None:
+        return False
+    await _write_order_response_file(order, filename, ext, attachment)
+    await session.commit()
+    try:
+        await _send_order_response_email(session, config, order, attachment.getvalue())
+    except Exception:
+        await session.rollback()
+        await session.execute(update(CustomerOrder).where(
+            CustomerOrder.id == order_id, CustomerOrder.reply_state == "sending",
+        ).values(reply_state="failed"))
+        await session.commit()
+        raise
+    return order.reply_state in ("sent", "test")
 
 
 async def _complete_imported_order_processing(

@@ -14,7 +14,7 @@ from dz_fastapi.api.validators import normalize_brand_name
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.crud.customer_order import crud_supplier_order
 from dz_fastapi.models.autopart import preprocess_oem_number
-from dz_fastapi.models.inventory import StockOrderPackageStatus
+from dz_fastapi.models.inventory import CustomerOrderPickLabel, StockOrderPackageStatus
 from dz_fastapi.models.partner import (
     ORDER_TRACKING_SOURCE,
     STOCK_ORDER_STATUS,
@@ -451,11 +451,18 @@ async def update_stock_order_item_pick(
             joinedload(StockOrderItem.stock_order).selectinload(StockOrder.items),
             joinedload(StockOrderItem.picked_by_user),
         )
+        .with_for_update(of=StockOrderItem)
         .where(StockOrderItem.id == item_id)
     )
     item = (await session.execute(stmt)).scalar_one_or_none()
     if item is None:
         raise LookupError("Строка складского заказа не найдена")
+
+    if await session.scalar(select(CustomerOrderPickLabel.id).where(
+        CustomerOrderPickLabel.stock_order_item_id == item.id,
+        CustomerOrderPickLabel.cancelled_at.is_(None),
+    ).limit(1)):
+        raise ValueError("Подтвердите сборку по этикеткам в разделе комплектации")
 
     current_qty = int(item.picked_quantity or 0)
     if picked_quantity is not None:
@@ -671,6 +678,9 @@ async def list_supplier_receipt_candidates(
                     "supplier_order_sent_at": order.sent_at,
                     "supplier_order_status": order.status,
                     "customer_order_id": (customer_order.id if customer_order else None),
+                    "customer_received_at": (
+                        customer_order.received_at if customer_order else None
+                    ),
                     "customer_order_number": (
                         customer_order.order_number if customer_order else None
                     ),
@@ -703,11 +713,11 @@ async def list_supplier_receipt_candidates(
             )
     rows.sort(
         key=lambda row: (
-            row["supplier_order_created_at"],
-            row["supplier_order_id"],
+            row["customer_received_at"] is None,
+            row["customer_received_at"] or row["supplier_order_created_at"],
+            row["customer_order_id"] or row["supplier_order_id"],
             row["supplier_order_item_id"],
         ),
-        reverse=True,
     )
     return rows
 

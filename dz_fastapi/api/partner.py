@@ -1606,6 +1606,8 @@ def build_customer_response_short(customer: Customer) -> CustomerResponseShort:
     ]
 
     return CustomerResponseShort(
+        order_reply_mode=getattr(customer, "order_reply_mode", None),
+        dispatch_calendar=getattr(customer, "dispatch_calendar", None),
         id=customer.id,
         name=customer.name,
         legal_name=customer.legal_name,
@@ -1690,6 +1692,8 @@ async def build_customer_response_short_aggregated(
     ]
 
     return CustomerResponseShort(
+        order_reply_mode=getattr(customer, "order_reply_mode", None),
+        dispatch_calendar=getattr(customer, "dispatch_calendar", None),
         id=customer.id,
         name=customer.name,
         legal_name=customer.legal_name,

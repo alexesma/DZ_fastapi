@@ -510,6 +510,7 @@ class SupplierOrderResponse(BaseModel):
 
 
 class SupplierOrderItemDetailResponse(BaseModel):
+    replacement_order_id: Optional[int] = None
     id: int
     autopart_id: Optional[int] = None
     customer_order_item_id: Optional[int]

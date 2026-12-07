@@ -3248,6 +3248,10 @@ async def get_supplier_order_detail(
                     item.document_missing_since + timedelta(hours=24)
                     if item.document_missing_since is not None else None
                 ),
+                "replacement_order_id": (
+                    ((order_item.source_payload or {}).get("approved_reorders") or {})
+                    .get(str(item.id), {}).get("order_id") if order_item else None
+                ),
                 "explicit_rejected_quantity": state.rejected_quantity,
                 "pending_quantity": state.pending_quantity,
                 "requested_qty": (order_item.requested_qty if order_item else None),
@@ -3572,3 +3576,48 @@ async def send_scheduled_supplier_orders_endpoint(
         link="/customer-orders/suppliers",
     )
     return result
+
+
+class ReorderApproval(BaseModel):
+    pricelist_id: int
+    quantity: int
+    price: Decimal
+    sale_price: Decimal | None
+
+
+@router.get("/supplier-items/{line_id}/reorder")
+async def preview_supplier_reorder(
+    line_id: int,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    from dz_fastapi.services.supplier_reorder import supplier_reorder
+
+    if user.role not in (UserRole.ADMIN, UserRole.MANAGER):
+        raise HTTPException(403, "Согласование доступно менеджеру или администратору")
+    try:
+        return await supplier_reorder(session, line_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/supplier-items/{line_id}/reorder", status_code=201)
+async def approve_supplier_reorder(
+    line_id: int, payload: ReorderApproval,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    from dz_fastapi.services.supplier_reorder import supplier_reorder
+
+    if user.role not in (UserRole.ADMIN, UserRole.MANAGER):
+        raise HTTPException(403, "Согласование доступно менеджеру или администратору")
+    try:
+        result = await supplier_reorder(session, line_id, approval=payload, user_id=user.id)
+        await session.commit()
+        return result
+    except CreditLimitExceeded as exc:
+        await session.rollback()
+        raise HTTPException(409, exc.to_detail()) from exc
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(409, str(exc)) from exc

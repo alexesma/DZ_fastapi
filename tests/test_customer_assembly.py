@@ -136,6 +136,19 @@ async def test_assembly_partial_realizations_and_box_limits(
     assert labels.status_code == 200, labels.text
     assert sorted(row["quantity"] for row in labels.json()) == [2, 3]
     assert {row["location"] for row in labels.json()} == {created_storage.name}
+    pending = (await async_client.get("/customer-orders/assembly")).json()
+    assert all(not row["counts"]["ready"] for row in pending)
+    denied = await async_client.post(
+        "/customer-orders/assembly/realizations",
+        json={"order_ids": [row.id for row in orders]},
+    )
+    assert denied.status_code in (400, 409)
+    url = "/customer-orders/assembly/own-labels/confirm"
+    payload = {"label_ids": [row["id"] for row in labels.json()]}
+    confirmed = await async_client.post(url, json=payload)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["quantity"] == 5
+    assert (await async_client.post(url, json=payload)).json()["quantity"] == 0
     old_dispatch = await async_client.post(
         f"/customer-orders/stock/orders/{stock_items[0].stock_order_id}/dispatch"
     )
@@ -488,6 +501,10 @@ async def test_own_label_uses_first_sufficient_location_and_reprint_does_not_pic
         f"/customer-orders/assembly/own-labels/{label_id}/cancel"
     )
     assert cancelled.status_code == 200, cancelled.text
+    invalid = await async_client.post(
+        "/customer-orders/assembly/own-labels/confirm", json={"label_ids": [label_id]},
+    )
+    assert invalid.status_code == 409
     after_cancel = await async_client.get("/customer-orders/assembly")
     assert after_cancel.json()[0]["counts"]["own_labeled"] == 0
     await test_session.execute(
@@ -630,3 +647,73 @@ async def test_saving_customer_does_not_load_price_list_rows(
         and "count(" not in text
     ]
     assert not heavy, heavy[:1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [True, False])
+async def test_own_pick_competing_for_last_units(
+    test_session, test_engine, created_customers, created_autopart, created_storage, parallel,
+):
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from dz_fastapi.models.inventory import ReserveStatus, StockReserve
+    from dz_fastapi.services.customer_assembly import confirm_own_pick, print_own_labels
+
+    user = User(email="quickpick@example.com", password_hash="unused",
+                role=UserRole.MANAGER, status=UserStatus.ACTIVE)
+    test_session.add_all([user, StockByLocation(
+        autopart_id=created_autopart.id, storage_location_id=created_storage.id, quantity=3,
+    )])
+    rows = []
+    for age in [0, 1]:
+        order = CustomerOrder(
+            customer_id=created_customers[0].id, status="PROCESSED",
+            order_number=f"PICK-{age}", received_at=now_moscow() - timedelta(hours=age),
+        )
+        stock = StockOrder(customer_id=order.customer_id)
+        test_session.add_all([stock, order])
+        await test_session.flush()
+        item = CustomerOrderItem(
+            order_id=order.id, oem="X", brand="B", requested_qty=3, ship_qty=3,
+            status="OWN_STOCK", autopart_id=created_autopart.id,
+        )
+        test_session.add(item)
+        await test_session.flush()
+        row = StockOrderItem(
+            stock_order_id=stock.id, customer_order_item_id=item.id,
+            autopart_id=created_autopart.id, quantity=3,
+        )
+        test_session.add(row)
+        await test_session.flush()
+        rows.append(row.id)
+    await test_session.commit()
+
+    async def issue(ids):
+        async with AsyncSession(test_engine) as db:
+            result = await print_own_labels(db, ids, user.id)
+            await db.commit()
+            return result
+
+    if parallel:
+        left, right = await asyncio.gather(issue(rows[:1]), issue(rows[1:]))
+        labels = left + right
+    else:
+        labels = await issue(rows)
+        assert labels[0]["order_number"] == "PICK-1"
+    assert [label["quantity"] for label in labels] == [3]
+    assert not await issue(rows)
+    reserved = await test_session.scalars(select(StockReserve.quantity).where(
+        StockReserve.status == ReserveStatus.ACTIVE,
+        StockReserve.autopart_id == created_autopart.id,
+    ))
+    assert list(reserved) == [3]
+
+    async def pick():
+        async with AsyncSession(test_engine) as db:
+            count, _ = await confirm_own_pick(db, [labels[0]["id"]], user.id)
+            await db.commit()
+            return count
+
+    assert sorted(await asyncio.gather(pick(), pick())) == [0, 3]

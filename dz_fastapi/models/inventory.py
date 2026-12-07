@@ -1947,6 +1947,8 @@ class CustomerOrderPickLabel(Base):
     printed_by_user_id = Column(
         Integer, ForeignKey("app_user.id", ondelete="SET NULL"), nullable=True,
     )
+    picked_at = Column(DateTime(timezone=True), nullable=True)
+    picked_by_user_id = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
