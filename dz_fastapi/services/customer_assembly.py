@@ -3,6 +3,8 @@
 from collections import defaultdict
 from datetime import date, datetime, time
 from decimal import Decimal
+from hashlib import sha256
+from json import dumps
 from uuid import uuid4
 
 from sqlalchemy import String, cast, func, or_, select
@@ -45,8 +47,10 @@ from dz_fastapi.models.partner import (
     SupplierReceipt,
     SupplierReceiptItem,
 )
+from dz_fastapi.services.company_profile import load_company_requisites
 from dz_fastapi.services.dispatch_calendar import dispatch_plan
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
+from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE, format_address
 
 ASSEMBLY_ACTION_PRIORITY = (
     "check_source", "confirm_own_pick", "create_realization", "accept_receipt",
@@ -565,6 +569,7 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
                     ) if name
                 )),
                 "price": price, "ordered": ordered, "own_ordered": own_ordered,
+                "requested": int(item.requested_qty or 0),
                 "received": received, "cross_labeled": cross_labeled,
                 "own_picked": picked, "own_labeled": own_labeled, "committed": committed[item.id],
                 "ready": available,
@@ -848,9 +853,86 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
     return results
 
 
+async def realization_preview(session: AsyncSession, orders, assembly):
+    customer = await session.get(Customer, orders[0].customer_id, populate_existing=True)
+    seller = await load_company_requisites(session)
+    contract = {
+        "name": customer.one_c_contract_name,
+        "number": customer.one_c_contract_number,
+        "date": customer.one_c_contract_date,
+        "guid": customer.one_c_contract_guid,
+    }
+    destination = customer.postal_address or customer.legal_address
+    requisites = {
+        "organization": seller["full_name"], "organization_inn": seller["inn"],
+        "organization_kpp": seller["kpp"],
+        "contract": contract, "delivery_address": destination,
+    }
+    warnings = []
+    if not seller["full_name"] or not seller["inn"]:
+        warnings.append("Проверьте название и ИНН в профиле нашей организации")
+    if not (contract["guid"] or contract["name"] or contract["number"]):
+        warnings.append("В карточке клиента не указан основной договор для 1С")
+    if not destination:
+        warnings.append("В карточке клиента не указан адрес доставки")
+
+    conflicts = []
+    for order in orders:
+        if order.external_source != PARTS_SOFT_SOURCE:
+            continue
+        payload = order.external_payload or {}
+        address = format_address(
+            payload.get("delivery_address") or payload.get("delivery_address_attributes")
+        )
+        if address and _normalized_address(address) != _normalized_address(destination):
+            conflicts.append(
+                f"Заказ {order.order_number or order.id}. "
+                f"Адрес заказа «{address}» расходится с адресом в карточке клиента "
+                f"«{destination or 'не задан'}»"
+            )
+
+    lines = []
+    for order in assembly:
+        for item in order["items"]:
+            shippable = item["ordered"]
+            ready = item["ready"]
+            committed = item["committed"]
+            rejected = max(item["rejected"], 0)
+            if not shippable and not rejected:
+                continue
+            lines.append({
+                "order_id": order["id"], "item_id": item["id"],
+                "order_number": order["number"], "brand": item["brand"], "oem": item["oem"],
+                "ordered": item["requested"], "rejected": rejected,
+                "price": item["price"],
+                "committed": committed, "ready": ready,
+                "remaining_after_draft": max(0, shippable - committed - ready),
+            })
+    signature = dumps(
+        [
+            sorted(order.id for order in orders), requisites,
+            sorted(lines, key=lambda row: row["item_id"]),
+        ],
+        sort_keys=True, default=str, ensure_ascii=False,
+    )
+    return {
+        "customer_name": customer.document_name, "orders": len(orders), "lines": lines,
+        "ready_total": sum(row["ready"] for row in lines),
+        "remaining_total": sum(row["remaining_after_draft"] for row in lines),
+        "rejected_total": sum(row["rejected"] for row in lines),
+        "requisites": requisites, "warnings": warnings, "conflicts": conflicts,
+        "preview_token": sha256(signature.encode()).hexdigest(),
+    }
+
+
+def _normalized_address(value):
+    return " ".join((value or "").casefold().replace(",", " ").split())
+
+
 async def create_realization_draft(
     session: AsyncSession, order_ids: list[int], *,
     warehouse_id: int | None = None, vat_by_item: dict[int, Decimal] | None = None,
+    preview_token: str | None = None,
 ):
     if not order_ids or len(order_ids) > 100:
         raise ValueError("Выберите от 1 до 100 заказов клиента")
@@ -869,6 +951,12 @@ async def create_realization_draft(
     if len(customers) != 1:
         raise ValueError("В один документ можно объединить только заказы одного клиента")
     data = await list_assembly(session, order_ids=selected_ids, limit=len(selected_ids))
+    if not any(row.external_source == "ozon" for row in locked):
+        preview = await realization_preview(session, locked, data)
+        if preview["conflicts"]:
+            raise ValueError(preview["conflicts"][0])
+        if preview_token and preview_token != preview["preview_token"]:
+            raise ValueError("Реквизиты или количества изменились. Откройте предпросмотр заново")
     warehouses = (await session.execute(
         select(Warehouse).where(Warehouse.is_active.is_(True)).order_by(Warehouse.id)
     )).scalars().all()

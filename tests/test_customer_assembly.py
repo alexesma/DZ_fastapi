@@ -14,6 +14,7 @@ from dz_fastapi.models.inventory import (
     ShipmentMarkingScan,
     StockByLocation,
     StockLot,
+    StockMovement,
 )
 from dz_fastapi.models.partner import (
     CustomerOrder,
@@ -160,9 +161,40 @@ async def test_assembly_partial_realizations_and_box_limits(
     assert by_number["ORDER-A"]["counts"]["ready"] == 3
     assert by_number["ORDER-B"]["counts"]["ready"] == 2
 
+    selection = {"order_ids": [row.id for row in orders]}
+    url = "/customer-orders/assembly/realizations"
+    customer = created_customers[0]
+    customer.postal_address = "Москва, Складская, 2"
+    customer.one_c_contract_name = "Основной"
+    orders[1].external_source = "PARTS_SOFT"
+    orders[1].external_payload = {"delivery_address": {"city": "Москва", "house": "7"}}
+    await test_session.commit()
+
+    preview = await async_client.post(f"{url}/preview", json=selection)
+    assert preview.status_code == 200, preview.text
+    assert "ORDER-B" in preview.json()["conflicts"][0]
+    assert (await async_client.post(url, json=selection)).status_code == 409
+
+    orders[1].external_payload = {
+        "delivery_address": {"city": "Москва", "street": "Складская", "house": "2"}
+    }
+    await test_session.commit()
+    preview = (await async_client.post(f"{url}/preview", json=selection)).json()
+    assert preview["ready_total"] == 5
+    assert preview["conflicts"] == []
+    assert preview["requisites"]["contract"]["name"] == "Основной"
+
+    customer.one_c_contract_name = "Договор изменён"
+    await test_session.commit()
+    stale = await async_client.post(
+        url, json={**selection, "preview_token": preview["preview_token"]}
+    )
+    assert stale.status_code == 409, stale.text
+    assert "предпросмотр" in stale.json()["detail"]
+
+    preview = (await async_client.post(f"{url}/preview", json=selection)).json()
     created = await async_client.post(
-        "/customer-orders/assembly/realizations",
-        json={"order_ids": [row.id for row in orders]},
+        url, json={**selection, "preview_token": preview["preview_token"]}
     )
     assert created.status_code == 201, created.text
     shipment_id = created.json()["id"]
@@ -171,6 +203,9 @@ async def test_assembly_partial_realizations_and_box_limits(
     assert shipment.json()["assembly_managed"] is True
     assert shipment.json()["customer_order_id"] is None
     assert len(shipment.json()["items"]) == 2
+    assert {item["customer_order_item_id"] for item in shipment.json()["items"]} == {
+        item.customer_order_item_id for item in stock_items
+    }
     for kind, marker in (
         ("upd", "Универсальный передаточный документ"),
         ("packing_list", "Упаковочный лист"),
@@ -282,6 +317,11 @@ async def test_assembly_partial_realizations_and_box_limits(
     )
     assert contents.status_code == 200, contents.text
 
+    boxes_url = f"/customer-orders/assembly/realizations/{shipment_id}/boxes"
+    other_box = await async_client.post(boxes_url)
+    assert other_box.status_code == 201, other_box.text
+    other_id = other_box.json()["id"]
+
     # Код маркировки из нашего учёта закрепляется за отгрузкой; позиция уже
     # разложена, поэтому штука в коробку не добавляется.
     if await test_session.get(User, 1) is None:
@@ -291,22 +331,51 @@ async def test_assembly_partial_realizations_and_box_limits(
             status=UserStatus.ACTIVE,
         ))
     kiz = "010460000000001721BOXSCAN000001"
+    missing_mark = await async_client.post(scan_url, json={"code": kiz})
+    assert missing_mark.status_code == 409, missing_mark.text
     test_session.add(ProductMarkingCode(
         code=kiz, status=MarkingCodeStatus.IN_STOCK,
         autopart_id=created_autopart.id,
     ))
     await test_session.commit()
+    wrong_box = await async_client.post(f"{boxes_url}/{other_id}/scan", json={"code": kiz})
+    assert wrong_box.status_code == 409, wrong_box.text
     marked = await async_client.post(scan_url, json={"code": kiz})
     assert marked.status_code == 200, marked.text
     assert marked.json()["marking_code"] is True
     assert marked.json()["added"] == 0
     repeated = await async_client.post(scan_url, json={"code": kiz})
     assert repeated.status_code == 409
+    transfer_url = f"{boxes_url}/{box.json()['id']}/transfer"
+    move = {"destination_box_id": other_id, "shipment_item_id": second["id"], "quantity": 1}
+    overdraw = await async_client.post(transfer_url, json={**move, "quantity": 3})
+    assert overdraw.status_code == 409, overdraw.text
+    moved = await async_client.post(transfer_url, json=move)
+    assert moved.status_code == 204, moved.text
+    packed = (await async_client.get(boxes_url)).json()
+    assert [sum(row["quantity"] for row in carton["items"]) for carton in packed] == [2, 1]
+    duplicate_other = await async_client.post(f"{boxes_url}/{other_id}/scan", json={"code": kiz})
+    assert duplicate_other.status_code == 409, duplicate_other.text
+    packing_list = await async_client.get(f"/inventory/shipments/{shipment_id}/print/packing_list")
+    assert packing_list.status_code == 200
+    assert 'Грузовое место 1</td><td class="num">2</td>' in packing_list.text
+    assert 'Грузовое место 2</td><td class="num">1</td>' in packing_list.text
+
     saved = (await test_session.execute(
         select(ShipmentMarkingScan.code).where(
             ShipmentMarkingScan.shipment_document_id == shipment_id)
     )).scalars().all()
     assert saved == [kiz]
+    scan_id = await test_session.scalar(select(ShipmentMarkingScan.id).where(
+        ShipmentMarkingScan.shipment_document_id == shipment_id
+    ))
+    removed = await async_client.delete(
+        f"/inventory/shipments/{shipment_id}/marking-scan/{scan_id}"
+    )
+    assert removed.status_code == 200, removed.text
+    rescanned = await async_client.post(scan_url, json={"code": kiz})
+    assert rescanned.status_code == 200, rescanned.text
+    assert rescanned.json()["added"] == 0
 
     blocked_reduce = await async_client.patch(
         f"/inventory/shipments/{shipment_id}/items/{second['id']}/",
@@ -317,10 +386,24 @@ async def test_assembly_partial_realizations_and_box_limits(
         f"/customer-orders/assembly/realizations/{shipment_id}/boxes/{box.json()['id']}/seal"
     )
     assert sealed.status_code == 200, sealed.text
+    post_url = f"/inventory/shipments/{shipment_id}/post/"
+    still_open = await async_client.post(post_url)
+    assert still_open.status_code == 400
+    assert (await async_client.post(transfer_url, json=move)).status_code == 409
+    assert (await async_client.post(f"{boxes_url}/{other_id}/seal")).status_code == 200
     posted = await async_client.post(
         f"/inventory/shipments/{shipment_id}/post/"
     )
     assert posted.status_code == 200, posted.text
+    repeated_post = await async_client.post(post_url)
+    assert repeated_post.status_code == 400
+    movements = (await test_session.scalars(
+        select(StockMovement.quantity).where(
+            StockMovement.reference_id == shipment_id,
+            StockMovement.reference_type == "shipment_document",
+        )
+    )).all()
+    assert sum(movements) == -3
     await test_session.refresh(linked_lot)
     assert linked_lot.remaining_quantity == 2
     after_post = await async_client.get("/customer-orders/assembly")
