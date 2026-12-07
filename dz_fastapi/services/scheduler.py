@@ -991,6 +991,19 @@ def start_scheduler(app: FastAPI):
         second=45,
         replace_existing=True,
     )
+    scheduler.add_job(
+        func=close_wholesale_orders_task,
+        trigger="cron",
+        args=[app],
+        id="close_wholesale_orders",
+        name="Reject unreceived wholesale order items at 21:00",
+        hour=21,
+        minute=0,
+        second=0,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
 
     # ── 4. Прайсы поставщиков ─────────────────────────────────────────────
     # Проверяем почту регулярно: новые прайсы могут прийти после ночного прогона.
@@ -1904,6 +1917,28 @@ async def expire_supplier_document_remainders_task(app: FastAPI):
             except Exception as exc:
                 await session.rollback()
                 logger.error("Supplier document grace processing failed: %s", exc, exc_info=True)
+                trace.details["error"] = str(exc)[:2000]
+                trace.details["__trace_status"] = "error"
+
+
+async def close_wholesale_orders_task(app: FastAPI):
+    from dz_fastapi.services.customer_order_closing import run_evening_closing
+
+    async with tracked_execution(
+        app,
+        trace_type="scheduler_job",
+        job_key="close_wholesale_orders",
+        job_name="Reject unreceived wholesale order items",
+    ) as trace:
+        async with app.state.session_factory() as session:
+            try:
+                stats = await run_evening_closing(session)
+                trace.details.update(
+                    {k: v for k, v in stats.items() if k != "changed_order_ids"}
+                )
+            except Exception as exc:
+                await session.rollback()
+                logger.error("Wholesale order closing failed: %s", exc, exc_info=True)
                 trace.details["error"] = str(exc)[:2000]
                 trace.details["__trace_status"] = "error"
 

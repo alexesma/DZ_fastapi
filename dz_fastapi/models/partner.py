@@ -1281,6 +1281,10 @@ class CustomerOrderConfig(Base):
 
 class CustomerOrder(Base):
     reply_state = Column(String(16), nullable=True)
+    # shipped / partial / closed: считается по реализациям и отказам,
+    # пересчитывается вечерним закрытием заказов.
+    fulfillment_state = Column(String(16), nullable=True)
+    fulfillment_closed_at = Column(DateTime(timezone=True), nullable=True)
     dispatch_override = Column(Date, nullable=True)
     customer_id = Column(Integer, ForeignKey("customer.id"), nullable=False)
     order_config_id = Column(Integer, ForeignKey("customerorderconfig.id"), nullable=True)
