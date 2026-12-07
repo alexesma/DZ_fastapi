@@ -992,6 +992,19 @@ def start_scheduler(app: FastAPI):
         replace_existing=True,
     )
     scheduler.add_job(
+        func=refresh_fulfillment_states_task,
+        trigger="cron",
+        args=[app],
+        id="refresh_fulfillment_states",
+        name="Refresh customer order shipped status",
+        hour="8-21",
+        minute="*/10",
+        second=20,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
         func=close_wholesale_orders_task,
         trigger="cron",
         args=[app],
@@ -1919,6 +1932,19 @@ async def expire_supplier_document_remainders_task(app: FastAPI):
                 logger.error("Supplier document grace processing failed: %s", exc, exc_info=True)
                 trace.details["error"] = str(exc)[:2000]
                 trace.details["__trace_status"] = "error"
+
+
+async def refresh_fulfillment_states_task(app: FastAPI):
+    from dz_fastapi.services.customer_order_closing import refresh_open_fulfillment_states
+
+    async with app.state.session_factory() as session:
+        try:
+            changed = await refresh_open_fulfillment_states(session)
+            if changed:
+                logger.info("Fulfillment states refreshed: %s", changed)
+        except Exception as exc:  # noqa: BLE001
+            await session.rollback()
+            logger.error("Fulfillment state refresh failed: %s", exc, exc_info=True)
 
 
 async def close_wholesale_orders_task(app: FastAPI):

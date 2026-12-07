@@ -280,3 +280,48 @@ async def run_evening_closing(session: AsyncSession) -> dict[str, Any]:
             await session.rollback()
             logger.exception("Не удалось обновить ответ клиенту: order_id=%s", order_id)
     return stats
+
+
+async def refresh_open_fulfillment_states(
+    session: AsyncSession, *, since_days: int = 45
+) -> int:
+    """Пересчитать статус «отгружено / частично» по заказам с новыми реализациями.
+
+    Реализации приходят из Диадока и проводятся вручную, поэтому статус
+    подтягиваем фоново, не вмешиваясь в код проведения и привязки.
+    """
+    since = now_moscow() - timedelta(days=since_days)
+    order_ids = (
+        await session.scalars(
+            select(CustomerOrder.id)
+            .where(
+                CustomerOrder.deleted_at.is_(None),
+                CustomerOrder.received_at >= since,
+                CustomerOrder.fulfillment_state.is_distinct_from(FULFILLMENT_SHIPPED),
+                CustomerOrder.items.any(
+                    CustomerOrderItem.id.in_(
+                        select(ShipmentDocumentItem.customer_order_item_id)
+                        .join(
+                            ShipmentDocument,
+                            ShipmentDocument.id == ShipmentDocumentItem.document_id,
+                        )
+                        .where(ShipmentDocument.status.in_(_REAL_SHIPMENT))
+                    )
+                ),
+            )
+        )
+    ).all()
+    changed = 0
+    for order_id in order_ids:
+        order = (
+            await session.scalars(
+                select(CustomerOrder)
+                .options(selectinload(CustomerOrder.items))
+                .where(CustomerOrder.id == order_id)
+            )
+        ).one()
+        before = order.fulfillment_state
+        if await refresh_fulfillment_state(session, order) != before:
+            changed += 1
+    await session.commit()
+    return changed

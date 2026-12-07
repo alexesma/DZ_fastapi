@@ -254,3 +254,29 @@ async def test_closing_removes_unposted_receipt_lines(
     await test_session.refresh(item)
     assert left == []
     assert item.status == CUSTOMER_ORDER_ITEM_STATUS.REJECTED
+
+
+@pytest.mark.asyncio
+async def test_refresh_marks_shipped_and_partial(
+    test_session, created_customers, created_autopart
+):
+    from dz_fastapi.core.time import now_moscow
+    from dz_fastapi.services.customer_order_closing import refresh_open_fulfillment_states
+
+    customer = created_customers[0]
+    full, full_item = await _order(test_session, customer, received_at=now_moscow())
+    part, part_item = await _order(test_session, customer, received_at=now_moscow())
+    await _shipment(test_session, customer, full_item, 5,
+                    ShipmentDocumentStatus.IMPORTED, created_autopart.id)
+    await _shipment(test_session, customer, part_item, 2,
+                    ShipmentDocumentStatus.POSTED, created_autopart.id)
+    await test_session.commit()
+
+    changed = await refresh_open_fulfillment_states(test_session)
+    states = dict((await test_session.execute(
+        select(CustomerOrder.id, CustomerOrder.fulfillment_state)
+    )).all())
+
+    assert changed == 2
+    assert states[full.id] == "shipped"
+    assert states[part.id] == "partial"

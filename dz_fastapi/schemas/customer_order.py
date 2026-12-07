@@ -395,6 +395,8 @@ class CustomerOrderResponse(BaseModel):
     response_file_path: Optional[str]
     response_file_name: Optional[str]
     error_details: Optional[str] = None
+    fulfillment_state: Optional[str] = None
+    fulfillment_closed_at: Optional[datetime] = None
 
     items: List[CustomerOrderItemResponse] = Field(default_factory=list)
     credit_warning: Optional[dict] = None
