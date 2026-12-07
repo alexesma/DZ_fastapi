@@ -3277,7 +3277,7 @@ async def test_parse_text_response_using_supplier_response_config(
 
 
 @pytest.mark.asyncio
-async def test_auto_confirm_timeout_sets_decision_without_receipt(
+async def test_auto_confirm_timeout_creates_unposted_draft_receipt(
     monkeypatch,
     test_session,
     created_providers,
@@ -3334,10 +3334,22 @@ async def test_auto_confirm_timeout_sets_decision_without_receipt(
     ).scalars().all()
 
     assert result["timeout_auto_confirmed_orders"] == 1
-    assert result["created_receipts"] == 0
-    assert result["draft_receipts"] == 0
+    assert result["created_receipts"] == 1
+    assert result["draft_receipts"] == 1
     assert item.confirmed_quantity == 3
-    assert receipts == []
+    assert len(receipts) == 1
+    draft = receipts[0]
+    assert draft.posted_at is None
+    assert draft.source_message_id is None
+    lines = (
+        await test_session.execute(
+            select(SupplierReceiptItem).where(SupplierReceiptItem.receipt_id == draft.id)
+        )
+    ).scalars().all()
+    assert [(row.supplier_order_item_id, row.received_quantity) for row in lines] == [
+        (item.id, 3)
+    ]
+    assert (item.received_quantity or 0) == 0
 
 
 @pytest.mark.asyncio

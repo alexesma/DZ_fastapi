@@ -235,6 +235,9 @@ _AUTO_CONFIRM_MISSING_COMMENT = (
     "Автоподтверждено: позиция отсутствует в ответе " "(режим исключений)"
 )
 _AUTO_CONFIRM_MISSING_STATUS = "автоподтверждено"
+_AUTO_CONFIRM_TIMEOUT_RECEIPT_COMMENT = (
+    "Авто-черновик поступления: заказ подтверждён молчанием через {minutes} мин"
+)
 _AUTO_CONFIRM_TIMEOUT_COMMENT_TEMPLATE = (
     "Автоподтверждено: нет ответа поставщика более {minutes} мин"
 )
@@ -3026,6 +3029,7 @@ async def _auto_confirm_orders_without_response_timeout(
                 minutes=timeout_minutes
             )
             changed_fields = 0
+            draft_payload: list[dict[str, object]] = []
             for order_item in order.items or []:
                 if order_item.confirmed_quantity is not None:
                     continue
@@ -3036,6 +3040,17 @@ async def _auto_confirm_orders_without_response_timeout(
                     source="automatic",
                 )
                 changed_fields += 1
+                pending_quantity = max(
+                    expected_quantity - int(order_item.received_quantity or 0), 0
+                )
+                if pending_quantity > 0:
+                    draft_payload.append(
+                        {
+                            "supplier_order_item_id": int(order_item.id),
+                            "received_quantity": pending_quantity,
+                            "response_price": order_item.price,
+                        }
+                    )
                 order_item.decision_source = "automatic"
                 order_item.document_missing_since = None
                 order_item.document_missing_message_id = None
@@ -3062,6 +3077,29 @@ async def _auto_confirm_orders_without_response_timeout(
             stats.updated_items += changed_fields
             stats.updated_orders += 1
             stats.timeout_auto_confirmed_orders += 1
+            # Подтверждённое молчанием количество ждёт проведения менеджером:
+            # черновик прихода создаётся сразу, а не после физической приёмки.
+            if draft_payload:
+                _, added_items, created_receipt = (
+                    await _create_or_update_supplier_receipt_from_message(
+                        session,
+                        provider_id=int(provider_key),
+                        order=order,
+                        message_row=None,
+                        items_payload=draft_payload,
+                        post_now=False,
+                        comment=_AUTO_CONFIRM_TIMEOUT_RECEIPT_COMMENT.format(
+                            minutes=timeout_minutes
+                        ),
+                    )
+                )
+                if added_items:
+                    stats.receipt_items_added += added_items
+                    if created_receipt:
+                        stats.created_receipts += 1
+                        stats.draft_receipts += 1
+                    else:
+                        stats.updated_receipts += 1
             order.response_status_raw = status_label
             order.response_status_normalized = (
                 normalize_external_status_text(status_label) or None
@@ -4689,7 +4727,7 @@ async def _create_or_update_supplier_receipt_from_message(
     *,
     provider_id: int,
     order: SupplierOrder,
-    message_row: SupplierOrderMessage,
+    message_row: Optional[SupplierOrderMessage],
     items_payload: list[dict[str, object]],
     post_now: bool,
     document_number: Optional[str] = None,
@@ -4710,7 +4748,7 @@ async def _create_or_update_supplier_receipt_from_message(
             provider_id=provider_id,
             warehouse_id=warehouse.id,
             supplier_order_id=None,
-            source_message_id=message_row.id,
+            source_message_id=message_row.id if message_row is not None else None,
             document_number=document_number or None,
             document_date=document_date or now_moscow().date(),
             created_by_user_id=None,
@@ -4731,7 +4769,7 @@ async def _create_or_update_supplier_receipt_from_message(
                 provider_id=provider_id,
                 warehouse_id=warehouse.id,
                 supplier_order_id=None,
-                source_message_id=message_row.id,
+                source_message_id=message_row.id if message_row is not None else None,
                 document_number=None,
                 document_date=document_date or now_moscow().date(),
                 created_by_user_id=None,
