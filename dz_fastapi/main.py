@@ -49,6 +49,7 @@ from dz_fastapi.api.scan import router as scan_router
 from dz_fastapi.api.settings import router as settings_router
 from dz_fastapi.api.shipment_corrections import router as shipment_corrections_router
 from dz_fastapi.api.telegram_outbox import router as telegram_outbox_router
+from dz_fastapi.api.trips import router as trips_router
 from dz_fastapi.api.watchlist import router as watchlist_router
 from dz_fastapi.api.webchat import router as webchat_router
 from dz_fastapi.core.config import settings
@@ -225,6 +226,7 @@ app.include_router(customer_order_router, dependencies=AUTH_REQUIRED)
 app.include_router(partssoft_router, dependencies=AUTH_REQUIRED)
 app.include_router(diadoc_router, dependencies=AUTH_REQUIRED)
 app.include_router(diadoc_etrn_router, dependencies=AUTH_REQUIRED)
+app.include_router(trips_router, dependencies=AUTH_REQUIRED)
 app.include_router(one_c_router)
 app.include_router(reclamation_router)
 app.include_router(email_outbox_router)

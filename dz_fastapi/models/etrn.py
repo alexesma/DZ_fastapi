@@ -156,6 +156,12 @@ class EtrnWaybill(Base):
         nullable=True,
         index=True,
     )
+    trip_id = Column(
+        Integer,
+        ForeignKey("trip.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     # Снимок введённых данных Т1: груз, адреса, перевозчик «разово»,
     # водитель/ТС «разово», МЧД, время погрузки.

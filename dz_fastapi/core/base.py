@@ -193,6 +193,7 @@ from dz_fastapi.models.settings import (
     SystemMetricSnapshot,
 )
 from dz_fastapi.models.shipment_correction import ShipmentCorrection, ShipmentCorrectionItem  # noqa
+from dz_fastapi.models.trip import Trip, TripPackage, TripShipment, TripStop  # noqa
 from dz_fastapi.models.user import User  # noqa
 from dz_fastapi.models.watchlist import PriceWatchItem
 from dz_fastapi.models.webchat import ChatMessage
