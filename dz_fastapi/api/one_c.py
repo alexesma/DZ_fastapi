@@ -112,6 +112,7 @@ from dz_fastapi.services.one_c_outbox import (
     serialize_one_c_event,
 )
 from dz_fastapi.services.one_c_production_dependencies import production_wait_reason
+from dz_fastapi.services.one_c_shipment_chain import duplicate_chains, shipment_chain
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -415,6 +416,32 @@ async def enterprise_data_mapping_check(
             raise HTTPException(status_code=404, detail="Событие обмена не найдено")
         return await mapping_report(session, event)
     return await pending_mapping_reports(session, limit=limit)
+
+
+@router.get(
+    "/enterprise-data/shipment-chain/{shipment_id}",
+    summary="Цепочка реализации: УНФ, УПД, сверка строк, сумм и кодов",
+)
+async def enterprise_data_shipment_chain(
+    shipment_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    try:
+        return await shipment_chain(session, shipment_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get(
+    "/enterprise-data/duplicate-chains",
+    summary="Реализации с дублями документа УНФ или УПД",
+)
+async def enterprise_data_duplicate_chains(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await duplicate_chains(session)
 
 
 @router.get("/enterprise-data/operator-issues", summary="Расхождения для оператора УНФ")
