@@ -25,6 +25,19 @@ from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS
 from dz_fastapi.services.one_c_outbox import CHANNEL_JSON, get_or_create_delivery_batch
 
 
+@pytest.fixture(autouse=True)
+def skip_mapping_check(request, monkeypatch):
+    """Эти тесты подменяют сборку XML урезанным payload: проверка полей — в своих тестах."""
+    if "real_mapping_check" in request.keywords:
+        return
+
+    async def no_cost_problems(*_args):
+        return []
+
+    monkeypatch.setattr(dispatch, "check_payload", lambda *_args: [])
+    monkeypatch.setattr(dispatch, "check_purchase_cost", no_cost_problems)
+
+
 def _event(index: int) -> OneCExchangeEvent:
     return OneCExchangeEvent(
         entity_type="supplier_receipt",
@@ -893,3 +906,52 @@ async def test_ozon_documents_use_the_second_legal_entity_without_vat(
     )
     assert "НеОблагается>true<" in xml
     assert "ИП Озонов" in xml
+
+
+@pytest.mark.real_mapping_check
+@pytest.mark.asyncio
+async def test_blocking_mapping_problem_names_the_field_in_the_journal(test_session, monkeypatch):
+    event = _event(60)
+    test_session.add(event)
+    await test_session.flush()
+    await dispatch.set_config(
+        test_session,
+        enabled=True,
+        send_receipts=True,
+        send_shipments=False,
+        include_history=True,
+        batch_size=1,
+    )
+    await test_session.commit()
+    transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
+
+    async def payload(_session, event, *, repair_receipt):
+        return {
+            "document_id": event.entity_id,
+            "document_number": "П-60",
+            "provider": {"id": 1, "name": "Поставщик", "inn": "7707083893", "kpp": "770701001"},
+            "items": [
+                {
+                    "item_id": 5,
+                    "oem": "A1",
+                    "brand": "X",
+                    "quantity": 1,
+                    "price": 0,
+                    "vat_rate": "22",
+                }
+            ],
+        }
+
+    async def company(_session):
+        return {"short_name": "Test", "inn": "7701234567"}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+
+    result = await dispatch.dispatch_next(test_session)
+
+    assert result["blocked_event_ids"] == [event.id]
+    assert "[Договор]" in event.ed_last_error
+    assert "[Номенклатура, строка 5]" in event.ed_last_error
+    assert "[Цена, строка 5]" in event.ed_last_error

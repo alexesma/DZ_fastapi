@@ -72,6 +72,8 @@ from dz_fastapi.services.one_c_enterprise_dispatch import (
     dispatch_next,
     history_audit,
     lock_enterprise_dispatch,
+    mapping_report,
+    pending_mapping_reports,
     quarantine_history_problems,
     reconcile_transport,
     set_config,
@@ -395,6 +397,24 @@ async def enterprise_data_document_map(
     _: User = Depends(require_admin),
 ):
     return await build_document_map(session)
+
+
+@router.get(
+    "/enterprise-data/mapping-check",
+    summary="Проверка сопоставления документов с УНФ до отправки",
+)
+async def enterprise_data_mapping_check(
+    event_id: int | None = Query(default=None, gt=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    if event_id is not None:
+        event = await session.get(OneCExchangeEvent, event_id)
+        if event is None:
+            raise HTTPException(status_code=404, detail="Событие обмена не найдено")
+        return await mapping_report(session, event)
+    return await pending_mapping_reports(session, limit=limit)
 
 
 @router.get("/enterprise-data/operator-issues", summary="Расхождения для оператора УНФ")

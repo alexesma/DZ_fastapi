@@ -50,6 +50,12 @@ from dz_fastapi.services.diadoc_shipment_posting import (
 )
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status, send_body_message
 from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, event_body_objects
+from dz_fastapi.services.one_c_mapping_check import (
+    check_payload,
+    check_purchase_cost,
+    format_errors,
+    summarize,
+)
 from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
 from dz_fastapi.services.one_c_outbox import (
     ENTITY_CUSTOMER_ORDER,
@@ -905,6 +911,11 @@ async def dispatch_next(
             break
         try:
             payload = await _current_payload(session, event, repair_receipt=repair_receipt)
+            problems = check_payload(event.entity_type, event.event_type, payload, company)
+            problems += await check_purchase_cost(session, event.entity_type, payload)
+            blocking = format_errors(problems)
+            if blocking:
+                raise ValueError(blocking)
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
         except (KeyError, TypeError, ValueError) as exc:
             event.ed_last_error = str(exc)
@@ -1556,3 +1567,68 @@ async def resend_unread_event(
     return await dispatch_next(
         session, replace_unread=not confirmed, skip_confirmed=confirmed
     )
+
+
+async def mapping_report(session: AsyncSession, event: OneCExchangeEvent) -> dict[str, Any]:
+    """Все проблемы сопоставления события: что УНФ не примет и по какому полю."""
+    company_id = await event_company_id(session, event)
+    try:
+        company = await (_company(session) if company_id is None else _company(session, company_id))
+        payload = await _current_payload(session, event, repair_receipt=False)
+    except (KeyError, TypeError, ValueError, LookupError) as exc:
+        return {
+            "event_id": event.id,
+            "entity_type": event.entity_type,
+            "entity_id": event.entity_id,
+            **summarize(
+                [
+                    {
+                        "severity": "error",
+                        "field": "document",
+                        "field_title": "Документ",
+                        "message": str(exc),
+                        "line": None,
+                        "document": event.entity_id,
+                    }
+                ]
+            ),
+        }
+    problems = check_payload(event.entity_type, event.event_type, payload, company)
+    problems += await check_purchase_cost(session, event.entity_type, payload)
+    return {
+        "event_id": event.id,
+        "entity_type": event.entity_type,
+        "entity_id": event.entity_id,
+        "document_number": payload.get("document_number"),
+        **summarize(problems),
+    }
+
+
+async def pending_mapping_reports(session: AsyncSession, *, limit: int = 50) -> dict[str, Any]:
+    """Отчёт по документам, которые ещё не ушли в УНФ: только с проблемами."""
+    config = await session.get(OneCEnterpriseConfig, 1)
+    entity_types = enabled_enterprise_entities(config) if config else []
+    events = (
+        (
+            await session.execute(
+                select(OneCExchangeEvent)
+                .where(
+                    OneCExchangeEvent.entity_type.in_(entity_types),
+                    OneCExchangeEvent.event_type.in_((EVENT_POSTED, EVENT_CANCELLED)),
+                    OneCExchangeEvent.ed_message_no.is_(None),
+                    OneCExchangeEvent.ed_excluded_at.is_(None),
+                )
+                .order_by(OneCExchangeEvent.id)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    reports = [await mapping_report(session, event) for event in events]
+    with_problems = [report for report in reports if report["problems"]]
+    return {
+        "checked": len(reports),
+        "with_errors": sum(1 for report in reports if not report["ok"]),
+        "items": with_problems,
+    }
