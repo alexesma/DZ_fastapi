@@ -51,6 +51,7 @@ from dz_fastapi.schemas.one_c import (
     OneCOutboxPingResponse,
 )
 from dz_fastapi.services.diadoc_shipment_posting import is_exchangeable_shipment
+from dz_fastapi.services.one_c_document_map import build_document_map
 from dz_fastapi.services.one_c_enterprise_data import (
     get_exchange_status as get_enterprise_data_status,
 )
@@ -383,6 +384,17 @@ async def enterprise_data_auto_status(
         "transport": transport,
         "health": await exchange_health(session, transport),
     }
+
+
+@router.get(
+    "/enterprise-data/document-map",
+    summary="Карта документов: где создаётся, куда уходит и на какой стадии стоит",
+)
+async def enterprise_data_document_map(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await build_document_map(session)
 
 
 @router.get("/enterprise-data/operator-issues", summary="Расхождения для оператора УНФ")
