@@ -1012,6 +1012,7 @@ def _summarize_customer_orders(
                 processing_state=order.processing_state,
                 identity_match_basis=order.identity_match_basis,
                 recovered_at=order.recovered_at,
+                fulfillment_state=order.fulfillment_state,
                 total_sum=float(total_sum),
                 stock_sum=float(stock_sum),
                 supplier_sum=float(supplier_sum),

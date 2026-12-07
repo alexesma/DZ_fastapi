@@ -471,6 +471,7 @@ class CustomerOrderSummaryResponse(BaseModel):
     processing_state: Optional[str] = None
     identity_match_basis: Optional[str] = None
     recovered_at: Optional[datetime] = None
+    fulfillment_state: Optional[str] = None
     total_sum: float = 0.0
     stock_sum: float = 0.0
     supplier_sum: float = 0.0
