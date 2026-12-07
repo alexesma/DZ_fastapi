@@ -54,6 +54,11 @@ class HandOverIn(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
 
 
+class EtrnCreateIn(BaseModel):
+    # масса брутто по клиентам, кг: {"<customer_id>": 12.5}
+    weights: dict[int, float] = Field(default_factory=dict)
+
+
 class TransportChangeIn(BaseModel):
     carrier_id: Optional[int] = None
     vehicle_id: Optional[int] = None
@@ -212,13 +217,35 @@ async def etrn_prefill(
 @router.post("/{trip_id}/etrn", status_code=201)
 async def create_etrn(
     trip_id: int,
+    body: Optional[EtrnCreateIn] = None,
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
     try:
         integration, _client = await get_diadoc_client_for_session(session)
-        created = await svc.create_waybills(session, trip_id, integration=integration)
+        created = await svc.create_waybills(
+            session, trip_id, integration=integration,
+            weights=(body.weights if body else None),
+        )
         return {"created": [int(w.id) for w in created]}
+    except Exception as exc:
+        await session.rollback()
+        _fail(exc)
+
+
+@router.post("/etrn/{waybill_id}/reissue", status_code=201)
+async def reissue_etrn(
+    waybill_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    """Новый черновик Т1 вместо отправленного после смены транспорта."""
+    try:
+        integration, _client = await get_diadoc_client_for_session(session)
+        new = await svc.reissue_waybill(
+            session, waybill_id, integration=integration
+        )
+        return {"created": int(new.id), "number": new.number}
     except Exception as exc:
         await session.rollback()
         _fail(exc)

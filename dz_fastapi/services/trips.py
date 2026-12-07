@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.etrn import (
     EtrnWaybill,
     TransportAddress,
@@ -14,9 +15,14 @@ from dz_fastapi.models.etrn import (
     TransportDriver,
     TransportVehicle,
 )
-from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus, StockOrderPackage
+from dz_fastapi.models.inventory import (
+    ShipmentDocument,
+    ShipmentDocumentStatus,
+    StockOrderPackage,
+    StockOrderPackageItem,
+)
 from dz_fastapi.models.notification import AppNotificationLevel
-from dz_fastapi.models.partner import StockOrder
+from dz_fastapi.models.partner import StockOrder, StockOrderItem
 from dz_fastapi.models.trip import (
     DELIVERY_RESULTS,
     TRIP_KINDS,
@@ -268,10 +274,33 @@ async def _warehouse_address(session: AsyncSession) -> Optional[TransportAddress
     )).first()
 
 
+async def cargo_weight(
+    session: AsyncSession, package_ids: list[int]
+) -> tuple[float, int]:
+    """Масса брутто коробок, кг, и число позиций без известного веса."""
+    if not package_ids:
+        return 0.0, 0
+    rows = (await session.execute(
+        select(StockOrderPackageItem.quantity, AutoPart.weight)
+        .join(StockOrderItem,
+              StockOrderItem.id == StockOrderPackageItem.stock_order_item_id)
+        .outerjoin(AutoPart, AutoPart.id == StockOrderItem.autopart_id)
+        .where(StockOrderPackageItem.package_id.in_(package_ids))
+    )).all()
+    total = sum(int(qty) * float(weight) for qty, weight in rows if weight)
+    unknown = sum(1 for _, weight in rows if not weight)
+    return round(total, 3), unknown
+
+
 async def waybill_prefill(
-    session: AsyncSession, trip: Trip, customer_id: int
+    session: AsyncSession, trip: Trip, customer_id: int,
+    gross_weight: Optional[float] = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Данные Т1 из рейса для одного получателя и список недостающего."""
+    """Данные Т1 из рейса для одного получателя и список недостающего.
+
+    Масса груза считается по весу позиций в коробках; если вес известен
+    не у всех позиций, массу нужно указать вручную (gross_weight, кг).
+    """
     docs = []
     for link in trip.shipments:
         doc = await session.get(ShipmentDocument, link.shipment_id)
@@ -280,9 +309,13 @@ async def waybill_prefill(
     if not docs:
         raise TripError("В рейсе нет реализаций этого клиента")
     first = docs[0]
-    places = sum(
-        1 for p in trip.packages if p.shipment_id in {d.id for d in docs}
+    doc_ids = {d.id for d in docs}
+    customer_packages = [p for p in trip.packages if p.shipment_id in doc_ids]
+    places = len(customer_packages)
+    computed, unknown = await cargo_weight(
+        session, [p.package_id for p in customer_packages]
     )
+    weight = gross_weight if gross_weight else computed
     stop = next((s for s in trip.stops if s.customer_id == customer_id), None)
     warehouse = await _warehouse_address(session)
     number = first.doc_number or f"SHIP-{first.id}"
@@ -299,9 +332,17 @@ async def waybill_prefill(
         "delivery_address_id": stop.address_id if stop else None,
         "loading_arrival_at": trip.planned_at.isoformat(),
         "loading_departure_at": trip.planned_at.isoformat(),
-        "cargo": [{"name": "Автозапчасти", "places": places}],
+        "cargo": [{
+            "name": "Автозапчасти", "places": places, "gross_weight": weight,
+        }],
+        "weight_computed": computed,
+        "weight_unknown_items": unknown,
     }
     missing = []
+    if not weight:
+        missing.append("масса груза (нет веса у позиций)")
+    elif unknown and not gross_weight:
+        missing.append(f"масса груза (вес неизвестен у {unknown} поз.)")
     for key, text in (
         ("carrier_id", "перевозчик"), ("driver_id", "водитель"),
         ("vehicle_id", "машина"), ("loading_address_id", "адрес склада"),
@@ -317,8 +358,12 @@ async def waybill_prefill(
 async def create_waybills(
     session: AsyncSession, trip_id: int, *, integration: Any,
     overrides: Optional[dict[str, Any]] = None,
+    weights: Optional[dict[int, float]] = None,
 ) -> list[EtrnWaybill]:
-    """Черновики Т1 по одному на каждого клиента рейса."""
+    """Черновики Т1 по одному на каждого клиента рейса.
+
+    weights — масса брутто по клиентам (кг), когда вес позиций неизвестен.
+    """
     from dz_fastapi.services.etrn import upsert_outgoing_draft
 
     trip = await load_trip(session, trip_id)
@@ -336,7 +381,10 @@ async def create_waybills(
     for customer_id in customers:
         if customer_id in existing:
             continue
-        data, missing = await waybill_prefill(session, trip, customer_id)
+        data, missing = await waybill_prefill(
+            session, trip, customer_id,
+            gross_weight=(weights or {}).get(int(customer_id)),
+        )
         if missing:
             raise TripError("Для ЭТрН не хватает: " + ", ".join(missing))
         if not (overrides or {}).get("consignee_box_id"):
@@ -356,6 +404,57 @@ async def create_waybills(
         await session.commit()
         created.append(waybill)
     return created
+
+
+async def reissue_waybill(
+    session: AsyncSession, waybill_id: int, *, integration: Any
+) -> EtrnWaybill:
+    """Новый черновик Т1 вместо отправленного, когда в рейсе сменили транспорт.
+
+    Старая ЭТрН остаётся в Диадоке и помечается «заменена»; её нужно
+    аннулировать там вручную. Номер нового документа получает суффикс.
+    """
+    from dz_fastapi.services.etrn import upsert_outgoing_draft
+
+    old = await session.get(EtrnWaybill, int(waybill_id))
+    if old is None or old.trip_id is None:
+        raise TripError("ЭТрН рейса не найдена")
+    change = (old.payload or {}).get("trip_change") or {}
+    if not change.get("needs_reissue"):
+        raise TripError("Эта ЭТрН не требует переоформления")
+    trip = await load_trip(session, int(old.trip_id))
+    old_payload = old.payload or {}
+    weight = ((old_payload.get("cargo") or [{}])[0]).get("gross_weight")
+    data, missing = await waybill_prefill(
+        session, trip, int(old.customer_id), gross_weight=weight or None
+    )
+    if missing:
+        raise TripError("Для ЭТрН не хватает: " + ", ".join(missing))
+    base = (old.number or data["number"]).split("/П")[0]
+    revision = 2 + int(change.get("revision") or 0)
+    data["number"] = f"{base}/П{revision}"
+    data["consignee_box_id"] = (old_payload.get("consignee") or {}).get("box_id")
+    data["consignee_phone"] = (old_payload.get("consignee") or {}).get("phone")
+    data["consignee_name"] = (old_payload.get("consignee") or {}).get("name")
+    try:
+        new = await upsert_outgoing_draft(
+            session, integration=integration, data=data
+        )
+    except EtrnError as exc:
+        raise TripError(str(exc)) from exc
+    new.trip_id = trip.id
+    new_payload = dict(new.payload or {})
+    new_payload["reissue_of"] = int(old.id)
+    new_payload["trip_change"] = {"revision": revision - 1}
+    new.payload = new_payload
+    old_payload = dict(old_payload)
+    old_payload["trip_change"] = {
+        **change, "needs_reissue": False, "superseded_by": int(new.id),
+        "revision": revision - 1,
+    }
+    old.payload = old_payload
+    await session.commit()
+    return new
 
 
 async def change_transport(
@@ -387,6 +486,8 @@ async def change_transport(
         select(EtrnWaybill).where(EtrnWaybill.trip_id == trip.id)
     )).all()
     for waybill in waybills:
+        if ((waybill.payload or {}).get("trip_change") or {}).get("superseded_by"):
+            continue
         waybill.carrier_id = trip.carrier_id
         waybill.driver_id = trip.driver_id
         waybill.vehicle_id = trip.vehicle_id
@@ -450,6 +551,8 @@ def _waybill_view(waybill: EtrnWaybill) -> dict[str, Any]:
         "t3_result": waybill.t3_result,
         "error": waybill.last_error or waybill.gis_status_text,
         "needs_reissue": bool(change.get("needs_reissue")),
+        "superseded_by": change.get("superseded_by"),
+        "reissue_of": (waybill.payload or {}).get("reissue_of"),
     }
 
 
