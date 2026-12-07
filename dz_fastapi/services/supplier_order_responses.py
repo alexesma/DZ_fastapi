@@ -3828,6 +3828,7 @@ async def _append_document_receipt_items(
     added = 0
     linked_supplier_order_item_ids: set[int] = set()
     linked_site_order_item_ids: set[int] = set()
+    reserved_site_quantities: dict[int, int] = {}
     for payload in items_payload:
         supplier_order_item_id_raw = payload.get("supplier_order_item_id")
         quantity = int(payload.get("received_quantity") or 0)
@@ -3857,12 +3858,15 @@ async def _append_document_receipt_items(
                     or None
                 ),
                 received_quantity=quantity,
-                exclude_order_item_ids=linked_site_order_item_ids,
+                reserved_quantities=reserved_site_quantities,
             )
             order_item_id = None
             if matched_site_order_item is not None:
                 order_item_id = int(matched_site_order_item.id)
                 linked_site_order_item_ids.add(order_item_id)
+                reserved_site_quantities[order_item_id] = (
+                    reserved_site_quantities.get(order_item_id, 0) + quantity
+                )
             session.add(
                 SupplierReceiptItem(
                     receipt_id=receipt.id,

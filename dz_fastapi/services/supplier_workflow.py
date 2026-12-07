@@ -142,6 +142,7 @@ async def _match_site_order_item_for_receipt(
     brand_name: Optional[str],
     received_quantity: Optional[int] = None,
     exclude_order_item_ids: set[int] | None = None,
+    reserved_quantities: dict[int, int] | None = None,
 ) -> Optional[OrderItem]:
     brand_aliases = await _load_brand_alias_map(session)
     normalized_key = _normalize_key(
@@ -185,7 +186,9 @@ async def _match_site_order_item_for_receipt(
             != normalized_key
         ):
             continue
-        pending_quantity = _site_order_item_pending_quantity(candidate)
+        pending_quantity = _site_order_item_pending_quantity(candidate) - int(
+            (reserved_quantities or {}).get(int(candidate.id), 0)
+        )
         if pending_quantity <= 0:
             continue
         if candidate.status in {
@@ -364,6 +367,7 @@ async def _enrich_receipt_payload_with_site_order_link(
     provider_id: int,
     payload: dict,
     linked_order_item_ids: set[int],
+    reserved_quantities: dict[int, int] | None = None,
 ) -> tuple[dict, Optional[OrderItem]]:
     received_quantity = _safe_int(payload.get("received_quantity"))
     if payload.get("order_item_id") is not None:
@@ -397,7 +401,10 @@ async def _enrich_receipt_payload_with_site_order_link(
         oem_number=payload.get("oem_number"),
         brand_name=payload.get("brand_name"),
         received_quantity=received_quantity,
-        exclude_order_item_ids=linked_order_item_ids,
+        exclude_order_item_ids=(
+            linked_order_item_ids if reserved_quantities is None else None
+        ),
+        reserved_quantities=reserved_quantities,
     )
     if matched is None:
         return payload, None
@@ -408,6 +415,10 @@ async def _enrich_receipt_payload_with_site_order_link(
     payload.setdefault("brand_name", matched.brand_name)
     payload.setdefault("autopart_name", matched.autopart_name)
     linked_order_item_ids.add(int(matched.id))
+    if reserved_quantities is not None:
+        reserved_quantities[int(matched.id)] = reserved_quantities.get(
+            int(matched.id), 0
+        ) + int(received_quantity or 0)
     return payload, matched
 
 
@@ -1598,6 +1609,7 @@ async def add_supplier_receipt_items(
 
     linked_supplier_order_item_ids: set[int] = set()
     linked_order_item_ids: set[int] = set()
+    reserved_site_quantities: dict[int, int] = {}
     for payload in items_payload:
         payload = dict(payload)
         payload, matched_site_order_item = await _enrich_receipt_payload_with_site_order_link(
@@ -1605,6 +1617,7 @@ async def add_supplier_receipt_items(
             provider_id=receipt.provider_id,
             payload=payload,
             linked_order_item_ids=linked_order_item_ids,
+            reserved_quantities=reserved_site_quantities,
         )
         supplier_order_item_id = payload.get("supplier_order_item_id")
         customer_order_item_id = None
@@ -1747,6 +1760,7 @@ async def create_manual_supplier_receipt(
 
     linked_supplier_order_item_ids: set[int] = set()
     linked_order_item_ids: set[int] = set()
+    reserved_site_quantities: dict[int, int] = {}
     for payload in items_payload:
         payload = dict(payload)
         payload, matched_site_order_item = await _enrich_receipt_payload_with_site_order_link(
@@ -1754,6 +1768,7 @@ async def create_manual_supplier_receipt(
             provider_id=provider_id,
             payload=payload,
             linked_order_item_ids=linked_order_item_ids,
+            reserved_quantities=reserved_site_quantities,
         )
         supplier_order_item_id = payload.get("supplier_order_item_id")
         customer_order_item_id = None
