@@ -11,7 +11,7 @@ from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
-from dz_fastapi.core.time import now_moscow
+from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
 from dz_fastapi.models.autopart import StorageLocation
 from dz_fastapi.models.inventory import (
     CrossDockingLabel,
@@ -75,6 +75,13 @@ def _open_customer_order_condition():
     )
 
 
+def _received_day(received_at: datetime | None) -> date | None:
+    if received_at is None:
+        return None
+    local = received_at.astimezone(MOSCOW_TZ) if received_at.tzinfo else received_at
+    return local.date()
+
+
 async def list_assembly_page(
     session: AsyncSession, *, customer_id: int | None = None,
     customer_group: str | None = None, date_from: date | None = None,
@@ -124,12 +131,16 @@ async def list_assembly_page(
         groups = defaultdict(list)
         for oid, cid, received, override, calendar in meta:
             plan = dispatch_plan(calendar, received, override)
-            if dispatch_day:
-                if plan and plan["day"] != dispatch_day:
+            received_day = _received_day(received)
+            if plan:
+                if dispatch_day and plan["day"] != dispatch_day:
                     continue
-                if not plan and not include_unscheduled:
+                slot = (0, plan["day"].toordinal(), plan["ready"].isoformat())
+            else:
+                if dispatch_day and (not include_unscheduled or received_day != dispatch_day):
                     continue
-            key = (plan["ready"].isoformat() if plan else "~", cid or 0, 0 if cid else oid)
+                slot = (1, -received_day.toordinal() if received_day else 0, "")
+            key = (slot, cid or 0, 0 if cid else oid)
             groups[key].append(oid)
         start = (page - 1) * page_size
         keys = sorted(groups)[start:start + page_size]
@@ -585,6 +596,7 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
         result.append({
             "id": order.id, "number": order.order_number or str(order.id),
             "received_at": order.received_at,
+            "received_day": _received_day(order.received_at),
             "reply_mode": getattr(order.customer, "order_reply_mode", None) or "standard",
             "reply_state": (
                 "sent" if order.status == CUSTOMER_ORDER_STATUS.SENT else order.reply_state
