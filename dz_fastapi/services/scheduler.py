@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
+from dz_fastapi.core.config import settings
 from dz_fastapi.core.constants import (
     CONFIG_DATA_CUSTOMER,
     CONFIG_DATA_PROVIDER,
@@ -44,6 +45,7 @@ from dz_fastapi.crud.settings import (
 from dz_fastapi.models.inventory import ReserveStatus, StockReserve
 from dz_fastapi.models.notification import AppNotification
 from dz_fastapi.models.partner import (
+    Customer,
     CustomerPriceList,
     CustomerPriceListConfig,
     PriceList,
@@ -67,6 +69,7 @@ from dz_fastapi.services.crosses import sync_automatic_oem_crosses
 from dz_fastapi.services.customer_orders import (
     cleanup_order_error_files,
     cleanup_order_reports,
+    collect_supplier_order_send_alerts,
     process_customer_orders,
     send_scheduled_supplier_orders,
 )
@@ -84,6 +87,7 @@ from dz_fastapi.services.diadoc_status import (
     refresh_diadoc_outgoing_statuses,
 )
 from dz_fastapi.services.email import get_emails
+from dz_fastapi.services.email_retry import cleanup_email_log, retry_due_emails
 from dz_fastapi.services.inbox_email import cleanup_inbox_emails, fetch_and_store_emails
 from dz_fastapi.services.monitoring import (
     build_snapshot_payload,
@@ -100,12 +104,17 @@ from dz_fastapi.services.order_timing import (
     get_overdue_supplier_responses,
     is_in_any_order_window,
 )
+from dz_fastapi.services.ozon_automation import run_ozon_fbs_task, run_ozon_stock_task
+from dz_fastapi.services.ozon_carriage import run_ozon_carriage_task
+from dz_fastapi.services.ozon_sync import sync_ozon_finance_task, sync_ozon_orders_task
 from dz_fastapi.services.partssoft_exchange import process_product_outbox, sync_partssoft_documents
 from dz_fastapi.services.partssoft_order_reconciliation import (
     sync_partssoft_orders,
     sync_partssoft_products,
     sync_partssoft_suppliers,
 )
+from dz_fastapi.services.partssoft_order_refresh import refresh_partssoft_orders
+from dz_fastapi.services.partssoft_receipt_link import auto_link_recent_receipts
 from dz_fastapi.services.placed_orders import (
     cleanup_old_tracking_history,
     sync_site_tracking_statuses,
@@ -180,6 +189,10 @@ PROVIDER_PRICELIST_RSS_SOFT_LIMIT_MB = max(
 PARTSSOFT_ORDER_SYNC_MINUTES = max(
     1,
     int(os.getenv("PARTSSOFT_ORDER_SYNC_MINUTES", "10")),
+)
+PARTSSOFT_ORDER_REFRESH_MINUTES = max(
+    5,
+    int(os.getenv("PARTSSOFT_ORDER_REFRESH_MINUTES", "20")),
 )
 PARTSSOFT_ORDER_SYNC_ENABLED = os.getenv("PARTSSOFT_ORDER_SYNC_ENABLED", "1").strip().lower() in {
     "1",
@@ -541,6 +554,20 @@ async def sync_partssoft_orders_task(app: FastAPI):
             logger.info("Parts-Soft order sync completed: %s", result)
 
 
+async def refresh_partssoft_orders_task(app: FastAPI):
+    async with tracked_execution(
+        app,
+        trace_type="scheduler_job",
+        job_key="partssoft_order_refresh",
+        job_name="Refresh Parts-Soft order states",
+    ) as trace:
+        async with new_session_from_app(app) as session:
+            result = await refresh_partssoft_orders(session)
+            result["receipt_links"] = await auto_link_recent_receipts(session)
+            trace.details.update(result)
+            logger.info("Parts-Soft order refresh completed: %s", result)
+
+
 async def sync_partssoft_products_task(app: FastAPI):
     async with tracked_execution(
         app,
@@ -741,6 +768,17 @@ def start_scheduler(app: FastAPI):
             max_instances=1,
             coalesce=True,
         )
+        scheduler.add_job(
+            func=refresh_partssoft_orders_task,
+            trigger="interval",
+            args=[app],
+            id="partssoft_order_refresh",
+            name="Refresh states of recent Parts-Soft orders",
+            minutes=PARTSSOFT_ORDER_REFRESH_MINUTES,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
     if PARTSSOFT_PRODUCT_SYNC_ENABLED:
         scheduler.add_job(
             func=sync_partssoft_products_task,
@@ -848,7 +886,7 @@ def start_scheduler(app: FastAPI):
     #   5. Технические задачи очистки — 02–04 МСК (минимум активности).
 
     # ── 1. Заказы клиентов ────────────────────────────────────────────────
-    # Цикл 1: 08:XX–09:XX МСК — интенсивный (каждые N мин)
+    # Цикл 1: 08:XX–09:XX МСК — интенсивный (каждые N мин); хвост до 10:30 ниже
     scheduler.add_job(
         func=download_customer_orders_task,
         trigger="cron",
@@ -857,6 +895,23 @@ def start_scheduler(app: FastAPI):
         name="Download customer orders — цикл 1 (08–10 МСК)",
         hour="8-9",
         minute=_cron_minute_for_interval(CUSTOMER_ORDERS_CHECK_MINUTES),
+        second=15,
+        replace_existing=True,
+    )
+    # Продолжение цикла 1: 10:00–10:29 МСК. Ключевой клиент присылает заказ
+    # около 10:00, и фоновый режим (раз в 20 минут) успевал его пропустить.
+    scheduler.add_job(
+        func=download_customer_orders_task,
+        trigger="cron",
+        args=[app],
+        id="download_customer_orders_cycle1_tail",
+        name="Download customer orders — цикл 1, хвост (10:00–10:29 МСК)",
+        hour=10,
+        minute=(
+            f"0-29/{CUSTOMER_ORDERS_CHECK_MINUTES}"
+            if CUSTOMER_ORDERS_CHECK_MINUTES < 30
+            else "0"
+        ),
         second=15,
         replace_existing=True,
     )
@@ -880,11 +935,25 @@ def start_scheduler(app: FastAPI):
         args=[app],
         id="download_customer_orders_bg",
         name="Download customer orders — фон (вне циклов)",
-        hour="1-7,10-12,16-18",
+        hour="1-7,11-12,16-18",
         minute=_cron_minute_for_interval(ORDERS_SLOW_POLL_MINUTES),
         second=15,
         replace_existing=True,
     )
+    # В 10 часов фон включается только со второй половины часа
+    # (до 10:30 работает хвост цикла 1).
+    if ORDERS_SLOW_POLL_MINUTES < 30:
+        scheduler.add_job(
+            func=download_customer_orders_task,
+            trigger="cron",
+            args=[app],
+            id="download_customer_orders_bg_10h",
+            name="Download customer orders — фон (10:30–10:59 МСК)",
+            hour=10,
+            minute=f"30-59/{ORDERS_SLOW_POLL_MINUTES}",
+            second=15,
+            replace_existing=True,
+        )
 
     # ── 2. Ответы поставщиков ─────────────────────────────────────────────
     # Проверяем почту перед каждым решением по правилу 30 + 15 минут.
@@ -1168,9 +1237,24 @@ def start_scheduler(app: FastAPI):
         args=[app],
         id="send_supplier_orders",
         name="Send scheduled supplier orders",
-        minute="*/5",
+        minute="*",
         second=0,
         replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    # Повторы неушедших писем: паузы 1, 2, 3 и 5 минут, поэтому раз в минуту.
+    scheduler.add_job(
+        func=retry_failed_emails_task,
+        trigger="cron",
+        args=[app],
+        id="retry_failed_emails",
+        name="Retry failed outgoing emails",
+        minute="*",
+        second=30,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
 
     # ── 15. Синхронизация статусов треккинга ──────────────────────────────
@@ -1398,6 +1482,39 @@ def start_scheduler(app: FastAPI):
         minute=0,
         replace_existing=True,
     )
+
+    if settings.ozon_auto_sync:
+        scheduler.add_job(
+            sync_ozon_orders_task,
+            "interval",
+            args=[app],
+            id="ozon_orders_and_returns",
+            minutes=15,
+            replace_existing=True,
+        )
+
+    if settings.ozon_auto_fbs:
+        scheduler.add_job(
+            run_ozon_fbs_task, "interval", args=[app], id="ozon_fbs_workflow",
+            minutes=1, replace_existing=True, max_instances=1,
+        )
+
+    if settings.ozon_auto_fbs and settings.ozon_auto_stock_offers:
+        scheduler.add_job(
+            run_ozon_stock_task, "interval", args=[app], id="ozon_publish_stock",
+            minutes=5, replace_existing=True, max_instances=1,
+        )
+    if settings.ozon_auto_finance:
+        scheduler.add_job(
+            sync_ozon_finance_task, "cron", args=[app], id="ozon_refresh_finance",
+            hour=5, minute=17, replace_existing=True, max_instances=1,
+        )
+
+    if settings.ozon_auto_fbs and settings.ozon_carriage_time:
+        scheduler.add_job(
+            run_ozon_carriage_task, "interval", args=[app], id="ozon_create_carriage",
+            minutes=5, replace_existing=True, max_instances=1,
+        )
 
     scheduler.start()
     logger.info("Scheduler started.")
@@ -1676,7 +1793,10 @@ async def download_customer_orders_task(app: FastAPI):
                     if last_run is not None:
                         elapsed = (now_moscow() - last_run).total_seconds()
                         trace.details["elapsed_since_last_run_sec"] = round(elapsed, 1)
-                        if elapsed < OUTSIDE_WINDOW_SLOW_SECONDS:
+                        # Допуск: запуск по cron стартует на секунды раньше, чем
+                        # «ровно 20 минут» от прошлого, и без допуска каждый
+                        # второй запуск пропускался (реальный шаг — 40 минут).
+                        if elapsed < OUTSIDE_WINDOW_SLOW_SECONDS - 120:
                             logger.debug(
                                 "Outside order windows, slow mode: elapsed=%.0fs",
                                 elapsed,
@@ -2314,6 +2434,20 @@ async def send_scheduled_supplier_orders_task(app: FastAPI):
                 "Completed send_scheduled_supplier_orders_task summary=%s",
                 summary,
             )
+            for alert in await collect_supplier_order_send_alerts(session):
+                reason = (
+                    "нужно вмешательство: " if alert["permanent"]
+                    else f"{alert['attempts']} попыток не помогли: "
+                )
+                await create_admin_notifications(
+                    session=session,
+                    title=f"Заказ поставщику № {alert['id']} не отправлен",
+                    message=(
+                        f"{alert['provider'] or 'Поставщик'}: {reason}{alert['error']}"
+                    ),
+                    level="error",
+                    link=f"/customer-orders/suppliers/{alert['id']}",
+                )
         except Exception as e:
             logger.error(
                 f"Error sending scheduled supplier orders: {e}",
@@ -2326,6 +2460,19 @@ async def send_scheduled_supplier_orders_task(app: FastAPI):
                     "Ошибка при автоматической отправке заказов " f"поставщикам.\nТекст ошибки: {e}"
                 ),
             )
+
+
+async def retry_failed_emails_task(app: FastAPI):
+    async_session_factory = app.state.session_factory
+    async with async_session_factory() as session:
+        try:
+            summary = await retry_due_emails(session)
+            if summary["retried"]:
+                logger.info("retry_failed_emails_task summary=%s", summary)
+            if now_moscow().minute == 30:
+                await cleanup_email_log(session)
+        except Exception as exc:
+            logger.error("Error retrying outgoing emails: %s", exc, exc_info=True)
 
 
 async def cleanup_order_reports_task(app: FastAPI):
@@ -2576,6 +2723,19 @@ async def check_email_relay_health_task(app: FastAPI):
                 )
 
 
+async def _pricelist_config_label(session, config_id: int) -> str:
+    """Человекочитаемое описание конфигурации прайса: клиент и название (без id)."""
+    try:
+        config = await session.get(CustomerPriceListConfig, config_id)
+        if config is None:
+            return "Конфигурация прайса не найдена"
+        customer = await session.get(Customer, config.customer_id)
+        client = f"Клиент «{customer.name}», " if customer else ""
+        return f"{client}конфигурация «{config.name}»"
+    except Exception:  # noqa: BLE001 - подпись не должна ломать уведомление
+        return f"Конфигурация прайса #{config_id}"
+
+
 async def send_scheduled_customer_pricelists_task(app: FastAPI):
     """
     Проверяет расписания customer pricelist configs и отправляет,
@@ -2744,11 +2904,15 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                                 stale_config.last_stale_blocked_at = now_moscow()
                                 notice_session.add(stale_config)
                             if notify:
+                                stale_label = await _pricelist_config_label(
+                                    notice_session, config_id
+                                )
                                 await create_admin_notifications(
                                     session=notice_session,
                                     title="Устаревший источник исключён из рассылки",
                                     message=(
-                                        f"Конфигурация #{config_id}. {details}. "
+                                        f"{stale_label}. "
+                                        f"{details}. "
                                         "Остальные актуальные источники продолжают рассылаться."
                                     ),
                                     level="warning",
@@ -2803,7 +2967,10 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                                 await _notify_scheduler_issue(
                                     err_session,
                                     subject="Рассылка прайса отложена",
-                                    text=f"Конфигурация #{config_id}. {exc}",
+                                    text=(
+                                        f"{await _pricelist_config_label(err_session, config_id)}. "
+                                        f"{exc}"
+                                    ),
                                 )
                     except Exception as notify_exc:
                         logger.error(
@@ -2826,9 +2993,9 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                             err_session,
                             subject="Ошибка регламента отправки прайсов клиентам",
                             text=(
-                                "Ошибка при автоматической отправке прайса "
-                                f"клиенту для config_id={config_id}.\n"
-                                f"Текст ошибки: {exc}"
+                                "Ошибка при автоматической отправке прайса. "
+                                f"{await _pricelist_config_label(err_session, config_id)}.\n"
+                                f"Причина: {exc}"
                             ),
                         )
                 except Exception as notify_exc:
@@ -3494,6 +3661,29 @@ async def check_provider_pricelist_staleness_task(app: FastAPI):
             await session.rollback()
 
 
+async def _pricelist_refreshed_after_alert(
+    session: AsyncSession, config: ProviderPriceListConfig, alert, now: datetime
+) -> bool:
+    """Прайс уже обновили после утренней тревоги: повторно напоминать не нужно.
+
+    Тревога создаётся раз в сутки, а рассылка по ней идёт каждый час до
+    полуночи. Без этой проверки уведомление «устарел» продолжало всплывать
+    после того, как прайс загрузили.
+    """
+    threshold = 3 if config.max_days_without_update is None else int(config.max_days_without_update)
+    last_date = (
+        await session.execute(
+            select(PriceList.date)
+            .where(PriceList.provider_config_id == config.id)
+            .order_by(PriceList.date.desc())
+            .limit(1)
+        )
+    ).scalar()
+    if last_date is None:
+        return False
+    return last_date > alert.last_price_date or (now.date() - last_date).days <= threshold
+
+
 async def notify_pricelist_stale_task(app: FastAPI):
     async_session_factory = app.state.session_factory
     async with async_session_factory() as session:
@@ -3541,6 +3731,8 @@ async def notify_pricelist_stale_task(app: FastAPI):
 
             for alert, config, provider in unique_rows:
                 if config.stale_override_until is not None and config.stale_override_until > now:
+                    continue
+                if await _pricelist_refreshed_after_alert(session, config, alert, now):
                     continue
                 config_label = config.name_price or f"#{config.id}"
                 await create_admin_notifications(

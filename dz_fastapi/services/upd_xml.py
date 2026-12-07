@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Optional
 
+from dz_fastapi.services.countries import complete_country
+
 logger = logging.getLogger("dz_fastapi")
 
 UPD_FILENAME_PREFIXES = (
@@ -50,6 +52,8 @@ class UpdXmlItem:
     country_code: Optional[str] = None
     country_name: Optional[str] = None
     marking_codes: list[str] = field(default_factory=list)
+    # Производитель/бренд, если поставщик передал его в строке УПД.
+    brand_name: Optional[str] = None
 
 
 @dataclass(slots=True)
@@ -144,6 +148,44 @@ def _extract_article(item_el: ET.Element) -> Optional[str]:
     return _first_attr(item_el, "АртикулТов", "КодТов")
 
 
+_BRAND_IDENT_RE = re.compile(
+    r"производител|изготовител|бренд|торгов\w*\s+марк|марка|brand|manufacturer",
+    re.IGNORECASE,
+)
+_BRAND_VALUE_RE = re.compile(
+    r"(?:производител\w*|изготовител\w*|бренд|торгов\w*\s+марк\w*|марка)\s*[:=\-–]\s*"
+    r"([^;,\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_brand(item_el: ET.Element) -> Optional[str]:
+    """Производитель строки (в печатной форме Диадок: «Производитель: X»).
+
+    Формат у поставщиков разный, поэтому ищем в нескольких местах: в
+    текстовых полях строки (ИнфПолФХЖ2/ТекстИнф с идентификатором
+    «Производитель»), в значениях вида «Производитель: X» и в атрибутах
+    ДопСведТов.
+    """
+    for node in item_el.iter():
+        tag = _local_name(node.tag)
+        attrs = dict(node.attrib)
+        if tag in ("ТекстИнф", "ИнфПолФХЖ2", "ИнфПолФХЖ1"):
+            ident = str(attrs.get("Идентиф") or "")
+            value = str(attrs.get("Значен") or "").strip()
+            if value and _BRAND_IDENT_RE.search(ident):
+                return value[:120]
+        if tag == "ДопСведТов":
+            for key, value in attrs.items():
+                if _BRAND_IDENT_RE.search(key) and str(value).strip():
+                    return str(value).strip()[:120]
+        for value in attrs.values():
+            match = _BRAND_VALUE_RE.search(str(value))
+            if match and match.group(1).strip():
+                return match.group(1).strip()[:120]
+    return None
+
+
 def _extract_customs_info(
     item_el: ET.Element,
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
@@ -166,6 +208,8 @@ def _extract_customs_info(
             country_name = country_name or _first_attr(
                 child, "КрНаимСтрПр", "НаимСтрПр"
             )
+    # В УПД обычно только код ОКСМ; название достраиваем по справочнику.
+    country_code, country_name = complete_country(country_code, country_name)
     return gtd_code, country_code, country_name
 
 
@@ -307,6 +351,7 @@ def parse_upd_xml(payload: bytes) -> UpdXmlDocument:
             country_code=country_code,
             country_name=country_name,
             marking_codes=_extract_marking_codes(item_el),
+            brand_name=_extract_brand(item_el),
         )
         if not article:
             document.items_without_article += 1
@@ -329,6 +374,71 @@ def parse_upd_xml(payload: bytes) -> UpdXmlDocument:
         document.items_without_article,
     )
     return document
+
+
+@dataclass(slots=True)
+class ContractRef:
+    number: str
+    contract_date: Optional[date] = None
+    name: Optional[str] = None
+    # Ставка НДС строк документа в процентах (0 — без НДС).
+    vat_rate: Optional[float] = None
+
+
+def _parse_vat_percent(value: Optional[str]) -> Optional[float]:
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    if "без" in text:
+        return 0.0
+    match = re.search(r"(\d+(?:[.,]\d+)?)", text)
+    return float(match.group(1).replace(",", ".")) if match else None
+
+
+def extract_contract_info(payload: bytes) -> Optional[ContractRef]:
+    """Договор из УПД/ТОРГ-12: основание передачи или текстовые поля.
+
+    Ищем в ОснПер/Основание (НаимОсн «Договор…», НомОсн, ДатаОсн) и в
+    текстовых полях (ТекстИнф «ДоговорНаПоставку_Номер/_Дата»). Если договор
+    в документе не указан — None.
+    """
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return None
+    number = name = None
+    contract_date: Optional[date] = None
+    text_fields: dict[str, str] = {}
+    vat_rate: Optional[float] = None
+    for node in root.iter():
+        tag = _local_name(node.tag)
+        attrs = dict(node.attrib)
+        base_name = str(attrs.get("НаимОсн") or "")
+        if attrs.get("НомОсн") and "договор" in base_name.lower() and not number:
+            number = str(attrs["НомОсн"]).strip()
+            name = base_name.strip() or None
+            contract_date = _parse_upd_date(attrs.get("ДатаОсн"))
+        elif tag == "ТекстИнф":
+            ident = str(attrs.get("Идентиф") or "")
+            if "договор" in ident.lower() and attrs.get("Значен"):
+                text_fields[ident.lower()] = str(attrs["Значен"]).strip()
+        elif tag == "СведТов" and vat_rate is None:
+            vat_rate = _parse_vat_percent(attrs.get("НалСт"))
+    if not number:
+        for ident, value in text_fields.items():
+            if "номер" in ident or ident.endswith("_н") or ident.endswith("номер"):
+                number = value
+        for ident, value in text_fields.items():
+            if "дата" in ident:
+                contract_date = contract_date or _parse_upd_date(value)
+    if not number:
+        return None
+    return ContractRef(
+        number=number[:100],
+        contract_date=contract_date,
+        name=name,
+        vat_rate=vat_rate,
+    )
 
 
 @dataclass(slots=True)

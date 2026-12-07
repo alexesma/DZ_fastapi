@@ -143,3 +143,76 @@ async def test_bulk_pick_rejects_invalid_row_without_partial_update(
         assert row.picked_quantity == 2
     await test_session.refresh(stock_order)
     assert stock_order.status.value == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_paginate_complete_departures(async_client, test_session, created_customers):
+    customer = created_customers[0]
+    slot = {"cutoff": "14:00", "ready": "15:00", "pickup": "16:00"}
+    customer.dispatch_calendar = {"week": {str(i): slot for i in range(1, 8)}}
+    today = now_moscow().replace(hour=10, minute=0)
+    for n, hours in enumerate((-16, 0, 6)):
+        test_session.add(CustomerOrder(
+            customer_id=customer.id, order_number=f"RUN-{n}", status="PROCESSED",
+            received_at=today + timedelta(hours=hours),
+            items=[CustomerOrderItem(
+                oem="ABC", brand="TEST", requested_qty=2, ship_qty=2, status="SUPPLIER",
+            )],
+        ))
+    await test_session.commit()
+    for page, numbers in enumerate((["RUN-0", "RUN-1"], ["RUN-2"]), 1):
+        response = await async_client.get("/customer-orders/assembly/page", params={
+            "grouped": True, "page_size": 1, "page": page,
+        })
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["total"] == 2
+        assert [row["number"] for row in data["items"]] == numbers
+        assert all(row["counts"]["outstanding"] == 2 for row in data["items"])
+    selected = await async_client.get("/customer-orders/assembly/page", params={
+        "grouped": True, "dispatch_day": today.date().isoformat(),
+    })
+    assert selected.json()["total"] == 1
+    assert [row["number"] for row in selected.json()["items"]] == ["RUN-0", "RUN-1"]
+
+    test_session.add(CustomerOrder(
+        customer_id=created_customers[1].id, order_number="NO-SCHEDULE",
+        status="PROCESSED", received_at=today,
+        items=[CustomerOrderItem(
+            oem="XYZ", brand="TEST", requested_qty=1, ship_qty=1, status="SUPPLIER",
+        )],
+    ))
+    await test_session.commit()
+    with_unscheduled = await async_client.get("/customer-orders/assembly/page", params={
+        "grouped": True, "dispatch_day": today.date().isoformat(),
+        "include_unscheduled": True,
+    })
+    assert with_unscheduled.status_code == 200, with_unscheduled.text
+    data = with_unscheduled.json()
+    assert data["total"] == 2
+    assert [row["number"] for row in data["items"]] == ["RUN-0", "RUN-1", "NO-SCHEDULE"]
+    assert data["items"][-1]["dispatch"] is None
+
+    test_session.add(CustomerOrder(
+        customer_id=created_customers[1].id, order_number="NO-SCHEDULE-OLD",
+        status="PROCESSED", received_at=today - timedelta(days=1),
+        items=[CustomerOrderItem(
+            oem="XYZ", brand="TEST", requested_qty=1, ship_qty=1, status="SUPPLIER",
+        )],
+    ))
+    await test_session.commit()
+    filtered = await async_client.get("/customer-orders/assembly/page", params={
+        "grouped": True, "dispatch_day": today.date().isoformat(),
+        "include_unscheduled": True,
+    })
+    assert filtered.status_code == 200, filtered.text
+    assert filtered.json()["total"] == 2
+    assert [row["number"] for row in filtered.json()["items"]] == [
+        "RUN-0", "RUN-1", "NO-SCHEDULE",
+    ]
+    no_date = await async_client.get("/customer-orders/assembly/page", params={
+        "grouped": True, "page_size": 1, "page": 4,
+    })
+    assert no_date.status_code == 200, no_date.text
+    assert no_date.json()["total"] == 4
+    assert [row["number"] for row in no_date.json()["items"]] == ["NO-SCHEDULE-OLD"]

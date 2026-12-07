@@ -30,6 +30,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, insert, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -129,7 +130,9 @@ from dz_fastapi.schemas.inventory import (
     ShipmentDocumentListItem,
     ShipmentDocumentOut,
     ShipmentDocumentUpdate,
+    ShipmentImportCreateRequest,
     ShipmentImportMatchRequest,
+    ShipmentOrderRef,
     ShipmentPostResult,
     ShipmentProfitReportRow,
     ShipmentsExportOut,
@@ -3036,6 +3039,7 @@ def _shipment_item_to_out(
         storage_location_name=loc.name if loc else None,
         gtd_number=(lot.gtd_number if lot else None) or item.import_gtd_number,
         import_article=item.import_article,
+        shortage_quantity=int(item.shortage_quantity or 0),
         import_match=item.import_match,
         import_gtd_number=item.import_gtd_number,
         import_country_code=item.import_country_code,
@@ -3054,12 +3058,28 @@ def _shipment_item_to_out(
     )
 
 
-def _shipment_to_out(doc: ShipmentDocument) -> ShipmentDocumentOut:
+async def _shipment_to_out_with_orders(
+    session: AsyncSession, doc: ShipmentDocument
+) -> ShipmentDocumentOut:
+    """Карточка реализации с заказами клиентов напротив каждой позиции."""
+    from dz_fastapi.services.diadoc_shipment_import import shipment_item_orders
+
+    orders = await shipment_item_orders(session, doc)
+    return _shipment_to_out(doc, item_orders=orders)
+
+
+def _shipment_to_out(
+    doc: ShipmentDocument, item_orders: Optional[dict] = None
+) -> ShipmentDocumentOut:
     customer = doc.customer
     warehouse = doc.warehouse
     items = [_shipment_item_to_out(i) for i in (doc.items or [])]
+    if item_orders:
+        for out_item in items:
+            out_item.orders = [ShipmentOrderRef(**ref) for ref in item_orders.get(out_item.id, [])]
     return ShipmentDocumentOut(
         id=doc.id,
+        stock_applied_at=doc.stock_applied_at,
         doc_number=doc.doc_number,
         doc_date=doc.doc_date,
         status=doc.status,
@@ -3321,7 +3341,7 @@ async def create_shipment_document(
     await session.flush()
     doc = await _load_shipment(session, doc.id)
     await session.commit()
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.get(
@@ -3850,7 +3870,7 @@ async def get_shipment_document(
     doc = await _load_shipment(session, doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Накладная не найдена")
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.patch(
@@ -3881,7 +3901,7 @@ async def update_shipment_document(
     await session.flush()
     doc = await _load_shipment(session, doc_id)
     await session.commit()
-    return _shipment_to_out(doc)
+    return await _shipment_to_out_with_orders(session, doc)
 
 
 @router.post(
@@ -3906,8 +3926,270 @@ async def match_imported_shipment_line(
         await session.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
     await session.commit()
-    await session.refresh(doc)
-    return _shipment_to_out(doc)
+    session.expire_all()
+    return await _shipment_to_out_with_orders(session, await _load_shipment(session, doc_id))
+
+
+@router.post(
+    "/shipments/{doc_id}/import-review/{index}/create",
+    response_model=ShipmentDocumentOut,
+    summary="Создать позицию номенклатуры из строки УПД и сопоставить с ней",
+)
+async def create_part_for_imported_shipment_line(
+    doc_id: int,
+    index: int,
+    data: ShipmentImportCreateRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.services.diadoc_shipment_import import (
+        create_part_for_review_line,
+        resolve_review_line,
+    )
+
+    doc = await session.get(ShipmentDocument, doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Накладная не найдена")
+    try:
+        part = await create_part_for_review_line(
+            session,
+            doc,
+            index=index,
+            brand_id=data.brand_id,
+            name=data.name,
+            oem_number=data.oem_number,
+        )
+        await resolve_review_line(session, doc, index=index, autopart_id=part.id)
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail=str(exc))
+    await session.commit()
+    session.expire_all()
+    return await _shipment_to_out_with_orders(session, await _load_shipment(session, doc_id))
+
+
+class ShipmentImportStockStart(BaseModel):
+    from_date: Optional[date] = None
+
+
+@router.put(
+    "/shipments/import-stock/start",
+    summary="С какой даты УПД из Диадока списывают остатки (пусто — выключить)",
+)
+async def set_import_stock_start(
+    data: ShipmentImportStockStart,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.models.settings import DiadocIntegrationSettings
+
+    rows = (await session.execute(select(DiadocIntegrationSettings))).scalars().all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Настройки Диадока не найдены")
+    for row in rows:
+        row.shipment_stock_from = data.from_date
+    await session.commit()
+    return {"from_date": data.from_date, "settings": len(rows)}
+
+
+@router.get(
+    "/shipments/shortages",
+    summary="Недостача при списании импортных реализаций",
+)
+async def list_import_shortages(
+    limit: int = Query(default=300, ge=1, le=1000),
+    session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.models.brand import Brand
+    from dz_fastapi.models.partner import Customer
+    from dz_fastapi.services.diadoc_shipment_posting import free_quantity
+
+    rows = (
+        await session.execute(
+            select(ShipmentDocumentItem, ShipmentDocument, AutoPart, Brand, Customer)
+            .join(ShipmentDocument, ShipmentDocument.id == ShipmentDocumentItem.document_id)
+            .join(AutoPart, AutoPart.id == ShipmentDocumentItem.autopart_id)
+            .outerjoin(Brand, Brand.id == AutoPart.brand_id)
+            .outerjoin(Customer, Customer.id == ShipmentDocument.customer_id)
+            .where(
+                ShipmentDocument.stock_applied_at.is_not(None),
+                ShipmentDocumentItem.shortage_quantity > 0,
+            )
+            .order_by(ShipmentDocument.doc_date.desc(), ShipmentDocumentItem.id)
+            .limit(limit)
+        )
+    ).all()
+    result = []
+    for item, doc, part, brand, customer in rows:
+        result.append(
+            {
+                "item_id": item.id,
+                "document_id": doc.id,
+                "doc_number": doc.doc_number,
+                "doc_date": doc.doc_date,
+                "customer_name": customer.document_name if customer else None,
+                "autopart_id": part.id,
+                "oem": part.oem_number,
+                "brand": brand.name if brand else None,
+                "name": part.name,
+                "quantity": int(item.quantity or 0),
+                "shortage": int(item.shortage_quantity or 0),
+                "free_now": await free_quantity(session, part.id),
+                "customer_order_item_id": item.customer_order_item_id,
+            }
+        )
+    return result
+
+
+@router.post(
+    "/shipments/shortages/retry",
+    summary="Дописать списание по строкам с недостачей, если товар уже пришёл",
+)
+async def retry_import_shortages(
+    shipment_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import retry_shortages
+
+    result = await retry_shortages(session, shipment_id=shipment_id)
+    await session.commit()
+    return result
+
+
+@router.post(
+    "/shipments/{doc_id}/apply-stock",
+    summary="Списать остатки по импортной реализации из Диадока",
+)
+async def apply_import_stock(
+    doc_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import apply_imported_shipment_stock
+
+    result = await apply_imported_shipment_stock(session, doc_id)
+    await session.commit()
+    return result
+
+
+class ShipmentReapplyRequest(BaseModel):
+    date_from: date
+    date_to: date
+
+
+class ShipmentReapplyApplyRequest(ShipmentReapplyRequest):
+    shipment_ids: Optional[list[int]] = Field(default=None, min_length=1, max_length=50)
+
+
+class ShipmentReapplyPreviewRequest(ShipmentReapplyRequest):
+    after_shipment_id: Optional[int] = Field(default=None, gt=0)
+
+
+@router.post(
+    "/shipments/import-stock/reapply/preview",
+    summary="Предпросмотр перепроведения импортных реализаций",
+)
+async def preview_reapply_import_stock(
+    data: ShipmentReapplyPreviewRequest,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import preview_imported_shipment_reapply
+
+    if data.date_to < data.date_from:
+        raise HTTPException(status_code=400, detail="Конец периода раньше начала")
+    try:
+        return await preview_imported_shipment_reapply(
+            session, date_from=data.date_from, date_to=data.date_to,
+            after_shipment_id=data.after_shipment_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post(
+    "/shipments/import-stock/reapply",
+    summary="Перепровести импортные реализации за период по текущим правилам",
+)
+async def reapply_import_stock(
+    data: ShipmentReapplyApplyRequest,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.diadoc_shipment_posting import reapply_imported_shipments
+
+    if data.date_to < data.date_from:
+        raise HTTPException(status_code=400, detail="Конец периода раньше начала")
+    result = await reapply_imported_shipments(
+        session, date_from=data.date_from, date_to=data.date_to, shipment_ids=data.shipment_ids
+    )
+    await session.commit()
+    return result
+
+
+class ProductionSettingsUpdate(BaseModel):
+    auto_backflush: Optional[bool] = None
+    package_length_cm: Optional[int] = Field(default=None, ge=1, le=500)
+
+
+def _production_settings_out(row) -> dict:
+    return {
+        "package_autopart_id": row.package_autopart_id,
+        "label_autopart_id": row.label_autopart_id,
+        "auto_backflush": bool(row.auto_backflush),
+        "package_length_cm": int(row.package_length_cm or 30),
+    }
+
+
+@router.get("/production-settings", summary="Расходники и автовыпуск DragonZap")
+async def get_production_settings_endpoint(session: AsyncSession = Depends(get_session)):
+    from dz_fastapi.services.production_backflush import get_production_settings
+
+    return _production_settings_out(await get_production_settings(session))
+
+
+@router.post(
+    "/production-settings/setup",
+    summary="Завести в каталоге позиции «Пакет» и «Этикетка» для выпуска",
+)
+async def setup_production_consumables(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.production_backflush import ensure_consumables
+
+    settings = await ensure_consumables(session)
+    await session.commit()
+    return _production_settings_out(settings)
+
+
+@router.put("/production-settings", summary="Настроить расход пакета и автовыпуск")
+async def update_production_settings(
+    data: ProductionSettingsUpdate,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.production_backflush import get_production_settings
+
+    settings = await get_production_settings(session)
+    for field, value in data.model_dump(exclude_none=True).items():
+        setattr(settings, field, value)
+    await session.commit()
+    return _production_settings_out(settings)
+
+
+@router.post(
+    "/shipments/import-review/rematch",
+    summary="Повторно сопоставить строки импортных реализаций по заказам и правилам",
+)
+async def rematch_imported_shipments(
+    session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.services.diadoc_shipment_import import rematch_all_imported
+
+    result = await rematch_all_imported(session)
+    await session.commit()
+    return result
 
 
 @router.post(
@@ -4164,7 +4446,12 @@ async def delete_shipment_document(
     doc_id: int,
     session: AsyncSession = Depends(get_session),
 ):
-    doc = await session.get(ShipmentDocument, doc_id)
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    doc = await session.scalar(
+        select(ShipmentDocument).where(ShipmentDocument.id == doc_id)
+        .with_for_update(of=ShipmentDocument)
+    )
     if doc is None:
         raise HTTPException(status_code=404, detail="Накладная не найдена")
     if doc.status == ShipmentDocumentStatus.POSTED:
@@ -4172,6 +4459,11 @@ async def delete_shipment_document(
             status_code=400,
             detail="Проведённую накладную нельзя удалить — сначала отмените проводку",
         )
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc.id,
+        OzonFulfillment.assembly_state.in_(("marks_pending", "pending")),
+    )):
+        raise HTTPException(status_code=409, detail="Сборка накладной уже передана в Ozon")
     await session.delete(doc)
     await session.commit()
 
@@ -4865,6 +5157,10 @@ async def delete_customer_return(
     doc = await session.get(ReturnFromCustomer, doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Возврат не найден")
+    if doc.source_kind == "ozon_fbs":
+        raise HTTPException(
+            status_code=409, detail="Для возврата Ozon используйте действие «Отклонить»",
+        )
     if doc.status not in {
         ReturnDocumentStatus.CREATED,
         ReturnDocumentStatus.REJECTED,
@@ -5674,6 +5970,12 @@ async def shipment_marking_scan_delete(
     await session.execute(
         select(ShipmentDocument.id).where(ShipmentDocument.id == doc_id).with_for_update()
     )
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc_id, OzonFulfillment.assembly_state != "new",
+    )):
+        raise HTTPException(status_code=409, detail="Коды уже связаны с отправлением Ozon")
     scan = await session.get(ShipmentMarkingScan, scan_id)
     if scan is None or scan.shipment_document_id != doc_id:
         raise HTTPException(status_code=404, detail="Скан не найден")
@@ -5703,6 +6005,12 @@ async def shipment_marking_auto_assign(
             status_code=409,
             detail="Коды назначаются только проведённой отгрузке",
         )
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc_id,
+    )):
+        raise HTTPException(status_code=409, detail="Для Ozon используются фактические сканы")
     assigned = 0
     for item in doc.items:
         for allocation in item.allocations:

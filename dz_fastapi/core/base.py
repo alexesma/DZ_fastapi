@@ -19,6 +19,7 @@ from dz_fastapi.models.certificate import (  # noqa
     CertificationExemptionRule,
     autopart_certificate_association,
 )
+from dz_fastapi.models.country import Country  # noqa
 from dz_fastapi.models.cross import (  # noqa
     AutoPartCross,
     AutoPartInvalidCross,
@@ -32,6 +33,7 @@ from dz_fastapi.models.diadoc import (  # noqa
     DiadocOutgoingDocument,
 )
 from dz_fastapi.models.email_account import EmailAccount  # noqa
+from dz_fastapi.models.email_send_log import EmailSendLog  # noqa
 from dz_fastapi.models.etrn import (  # noqa
     EtrnWaybill,
     TransportAddress,
@@ -101,8 +103,17 @@ from dz_fastapi.models.one_c import (  # noqa
     OneCExchangeEvent,
 )
 from dz_fastapi.models.order_status_mapping import ExternalStatusMapping, ExternalStatusUnmapped
-from dz_fastapi.models.partner import (
+from dz_fastapi.models.ozon import (  # noqa
+    OzonFulfillment,
+    OzonOfferLink,
+    OzonPackagePosting,
+    OzonPayoutLink,
+    OzonRecord,
+    OzonReturnLink,
+)
+from dz_fastapi.models.partner import (  # noqa
     Client,
+    ClientContract,
     Customer,
     CustomerExternalReference,
     CustomerOrder,
@@ -149,7 +160,11 @@ from dz_fastapi.models.partner import (
     SupplierResponseConfig,
     TelegramOutbox,
 )
-from dz_fastapi.models.partssoft import PartsSoftDocumentSnapshot, PartsSoftProductOutbox  # noqa
+from dz_fastapi.models.partssoft import (  # noqa
+    PartsSoftDocumentSnapshot,
+    PartsSoftPriceSupplier,
+    PartsSoftProductOutbox,
+)
 from dz_fastapi.models.price_control import (
     CustomerPriceListOverride,
     PriceControlConfig,
@@ -172,6 +187,7 @@ from dz_fastapi.models.settings import (
     PriceCheckSchedule,
     PriceListStaleAlert,
     PrintFormTemplate,
+    ProductionSettings,
     SchedulerSetting,
     SupplierHoliday,
     SystemMetricSnapshot,
@@ -267,6 +283,7 @@ __all__ = [
     "PriceCheckSchedule",
     "PrintFormTemplate",
     "PriceCheckLog",
+    "ProductionSettings",
     "SchedulerSetting",
     "SystemMetricSnapshot",
     "ExecutionTrace",

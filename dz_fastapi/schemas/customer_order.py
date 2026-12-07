@@ -254,7 +254,14 @@ class CustomerOrderItemResponse(BaseModel):
     price_diff_pct: Optional[float]
     reject_reason_code: Optional[str] = None
     reject_reason_text: Optional[str] = None
+    external_state: Optional[dict] = None
+    external_state_synced_at: Optional[datetime] = None
     credit_warning: Optional[dict] = None
+    # Справочные поля для экрана заказа; считаются в API, в БД не хранятся.
+    stock_physical: Optional[int] = None
+    stock_free: Optional[int] = None
+    supplier_stock_qty: Optional[int] = None
+    honest_sign_category: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -325,6 +332,7 @@ class SupplierOrderManualItemCreate(BaseModel):
     quantity: int = Field(gt=0)
     multiplicity: int = Field(default=1, ge=1)
     price: Optional[Decimal] = None
+    provider_config_id: Optional[int] = None
     min_delivery_day: Optional[int] = None
     max_delivery_day: Optional[int] = None
 
@@ -502,6 +510,7 @@ class SupplierOrderResponse(BaseModel):
 
 
 class SupplierOrderItemDetailResponse(BaseModel):
+    replacement_order_id: Optional[int] = None
     id: int
     autopart_id: Optional[int] = None
     customer_order_item_id: Optional[int]
@@ -539,6 +548,7 @@ class SupplierOrderItemDetailResponse(BaseModel):
     customer_received_at: Optional[datetime] = None
     customer_id: Optional[int] = None
     customer_name: Optional[str] = None
+    multiplicity: Optional[int] = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -555,9 +565,11 @@ class SupplierOrderDetailResponse(BaseModel):
     sent_at: Optional[datetime]
     last_send_attempt_at: Optional[datetime] = None
     last_send_error: Optional[str] = None
+    send_attempts: int = 0
     response_status_raw: Optional[str] = None
     response_status_normalized: Optional[str] = None
     response_status_synced_at: Optional[datetime] = None
+    provider_stats: Optional[dict] = None
     items: List[SupplierOrderItemDetailResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
@@ -804,6 +816,8 @@ class SupplierReceiptCreateItem(BaseModel):
 class SupplierReceiptCreate(BaseModel):
     provider_id: int
     warehouse_id: Optional[int] = None
+    contract_id: Optional[int] = None
+    vat_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
     post_now: bool = Field(default=False)
     document_number: Optional[str] = Field(default=None, max_length=120)
     document_date: Optional[date] = None
@@ -813,6 +827,10 @@ class SupplierReceiptCreate(BaseModel):
 
 class SupplierReceiptUpdate(BaseModel):
     warehouse_id: Optional[int] = None
+    # Применить склад документа ко всем его позициям.
+    apply_warehouse_to_items: bool = False
+    contract_id: Optional[int] = None
+    vat_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
     document_number: Optional[str] = Field(default=None, max_length=120)
     document_date: Optional[date] = None
     comment: Optional[str] = None
@@ -838,6 +856,8 @@ class SupplierReceiptManualItem(BaseModel):
 class SupplierReceiptManualCreate(BaseModel):
     provider_id: int
     warehouse_id: Optional[int] = None
+    contract_id: Optional[int] = None
+    vat_rate: Optional[Decimal] = Field(default=None, ge=0, le=100)
     post_now: bool = Field(default=False)
     document_number: Optional[str] = Field(default=None, max_length=120)
     document_date: Optional[date] = None
@@ -909,11 +929,18 @@ class SupplierReceiptResponse(BaseModel):
     source_message_id: Optional[int] = None
     document_number: Optional[str] = None
     document_date: Optional[date] = None
+    contract_id: Optional[int] = None
+    contract_number: Optional[str] = None
+    contract_date: Optional[date] = None
+    contract_vat_rate: Optional[Decimal] = None
+    vat_rate: Optional[Decimal] = None
     created_by_user_id: Optional[int] = None
     created_by_email: Optional[str] = None
     created_at: datetime
     posted_at: Optional[datetime] = None
     comment: Optional[str] = None
+    is_technical: bool = False
+    replaced_at: Optional[datetime] = None
     has_price_alert: bool = False
     marking_status: str = "none"
     marking_error_count: int = 0

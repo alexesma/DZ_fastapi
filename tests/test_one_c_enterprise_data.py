@@ -71,6 +71,17 @@ HANDSHAKE = """<?xml version="1.0" encoding="UTF-8"?>
 )
 
 
+def test_parse_message_uses_sender_guid_when_contour_starts_with_recipient():
+    sender_guid = b"91d5a7dd-2d96-4af5-b855-90ad613450b9"
+    recipient_guid = b"e3fc851e-50d7-4ef5-a0b0-b64a5fa61e1a"
+    payload = HANDSHAKE.replace(
+        b"<msg:Code>" + sender_guid + b"</msg:Code>",
+        b"<msg:Code>" + recipient_guid + b"</msg:Code>",
+    )
+
+    assert parse_message(payload).peer_node_guid == sender_guid.decode()
+
+
 def _write_incoming(directory, name="Message_НФ_ДЗ.zip", payload=HANDSHAKE):
     path = directory / name
     if name.endswith(".zip"):
@@ -383,6 +394,7 @@ def test_repeated_handshake_keeps_response_number(tmp_path):
     _write_incoming(tmp_path)
     first = process_exchange_directory(str(tmp_path))
     first_xml = read_message_file(str(tmp_path / first["response_file"]))
+    last_activity = load_state(str(tmp_path))["last_peer_activity_at"]
 
     _write_incoming(tmp_path)
     repeated = process_exchange_directory(str(tmp_path))
@@ -390,6 +402,7 @@ def test_repeated_handshake_keeps_response_number(tmp_path):
     assert repeated["response_file"] == first["response_file"]
     assert "повтор" in repeated["note"].lower()
     assert load_state(str(tmp_path))["sent_no"] == 1
+    assert get_exchange_status(str(tmp_path))["last_peer_activity_at"] == last_activity
     assert read_message_file(str(tmp_path / first["response_file"])) == first_xml
     assert not (tmp_path / "Message_НФ_ДЗ.zip").exists()
 

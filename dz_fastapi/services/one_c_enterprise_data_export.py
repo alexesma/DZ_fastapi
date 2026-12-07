@@ -7,6 +7,7 @@ before placing a Body in the FTP exchange.
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime
 from decimal import Decimal
 from os import getenv
@@ -29,7 +30,7 @@ SUPPORTED_OBJECTS = frozenset(
         "Документ.ВозвратТоваровОтПокупателя",
         "Документ.ВозвратТоваровПоставщику",
         "Документ.ОприходованиеТоваров",
-        "Документ.СписаниеТоваров",
+        "Документ.СписаниеЗапасов",
     }
 )
 
@@ -158,7 +159,12 @@ def _supplier_contract_key(
     contract = provider.get("one_c_contract") or {}
     name = _required(contract.get("name"), "договор 1С у поставщика")
     provider_id = _required(provider.get("id"), "ID поставщика для договора 1С")
-    _add(parent, "Ссылка", contract.get("guid") or _guid("supplier-contract", provider_id))
+    generated_ref = (
+        _guid("supplier-document-contract", contract["id"])
+        if contract.get("id")
+        else _guid("supplier-contract", provider_id)
+    )
+    _add(parent, "Ссылка", contract.get("guid") or generated_ref)
     _add(parent, "ВидДоговора", "СПоставщиком")
     _organization(parent, company)
     _counterparty_key(_add(parent, "Контрагент"), provider, "provider")
@@ -171,7 +177,7 @@ def _supplier_contract_key(
 def _customer_contract(customer: dict[str, Any]) -> dict[str, Any] | None:
     """Договор покупателя, если он задан в карточке клиента."""
     contract = customer.get("one_c_contract") or {}
-    if contract.get("guid") or contract.get("name"):
+    if contract.get("guid") or contract.get("name") or contract.get("number"):
         return contract
     return None
 
@@ -241,15 +247,26 @@ def _supplier_settlements(
     _currency_key(_add(data, "ВалютаВзаиморасчетов"))
 
 
-def _unit(parent: ET.Element) -> None:
+def _unit(parent: ET.Element, item: dict[str, Any]) -> None:
+    product = item.get("physical") or item.get("autopart") or item
+    package_in_cm = (
+        str(product.get("brand") or "").upper() == "DRAGONZAP"
+        and product.get("oem") == "DZPACKAGE"
+    )
     unit = _add(parent, "ЕдиницаИзмерения")
     classifier = _add(unit, "ДанныеКлассификатора")
-    _add(classifier, "Код", "796")
-    _add(classifier, "Наименование", "шт")
+    _add(classifier, "Код", "004" if package_in_cm else "796")
+    _add(classifier, "Наименование", "см" if package_in_cm else "шт")
 
 
 def _vat(parent: ET.Element, rate: Any = "22") -> None:
     if rate is None:
+        return
+    if str(rate).strip().lower() in {"none", "no_vat", "без ндс"}:
+        vat = _add(parent, "СтавкаНДС")
+        _add(vat, "РасчетнаяСтавка", "false")
+        _add(vat, "НеОблагается", "true")
+        _add(vat, "ВидСтавки", "Общая")
         return
     vat = _add(parent, "СтавкаНДС")
     _add(vat, "Ставка", _decimal(rate))
@@ -258,17 +275,37 @@ def _vat(parent: ET.Element, rate: Any = "22") -> None:
     _add(vat, "ВидСтавки", "Общая")
 
 
+def _warehouse_guids() -> dict[str, str]:
+    """GUID складов УНФ по названию (JSON в ONE_C_WAREHOUSE_GUIDS)."""
+    raw = getenv("ONE_C_WAREHOUSE_GUIDS", "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError("ONE_C_WAREHOUSE_GUIDS должен быть JSON-объектом") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("ONE_C_WAREHOUSE_GUIDS должен быть JSON-объектом")
+    return {str(name).strip(): str(guid).strip() for name, guid in parsed.items()}
+
+
 def _warehouse(parent: ET.Element, warehouse: dict[str, Any] | None) -> None:
-    # DragonZap's logical warehouses (for example, "Склад Заказа") belong to
-    # the same physical warehouse.  Sending them literally makes UNF create
-    # incomplete warehouse cards and splits the accounting stock.
-    name = getenv("ONE_C_PHYSICAL_WAREHOUSE_NAME", "Основной склад").strip()
-    if not name:
-        raise ValueError("Не задан физический склад для обмена с УНФ")
+    # Склады DragonZap («Основной склад», «Склад Заказа») зеркалятся в УНФ
+    # одноимёнными складами; места хранения в УНФ не передаются.
+    main_name = getenv("ONE_C_PHYSICAL_WAREHOUSE_NAME", "Основной склад").strip()
+    if not main_name:
+        raise ValueError("Не задан основной склад для обмена с УНФ")
+    warehouse = warehouse or {}
+    name = str(warehouse.get("name") or "").strip() or main_name
     node = _add(parent, "Склад")
     # Без GUID УНФ заводит по имени новую неполную карточку склада (без типа и
-    # вида цен). GUID существующего склада УНФ берём из настроек.
-    guid = getenv("ONE_C_PHYSICAL_WAREHOUSE_GUID", "").strip()
+    # вида цен). Для основного склада GUID берём из настроек, для остальных —
+    # из ONE_C_WAREHOUSE_GUIDS или стабильный из id склада DragonZap.
+    guid = _warehouse_guids().get(name, "")
+    if not guid and name == main_name:
+        guid = getenv("ONE_C_PHYSICAL_WAREHOUSE_GUID", "").strip()
+    if not guid and name != main_name and warehouse.get("id") is not None:
+        guid = _guid("warehouse", warehouse["id"])
     if guid:
         _add(node, "Ссылка", guid)
     _add(node, "Наименование", name)
@@ -337,7 +374,7 @@ def _goods_row(
     product = _add(row, "ДанныеНоменклатуры")
     _product_key(_add(product, "Номенклатура"), item)
     if require_unit:
-        _unit(row)
+        _unit(row, item)
     quantity = item.get("quantity")
     if quantity is None:
         quantity = item.get("requested_qty")
@@ -358,7 +395,7 @@ def _goods_row(
     )
 
 
-def _return_rows(node: ET.Element, items: list[dict], document_identity: str) -> None:
+def _marked_goods_rows(node: ET.Element, items: list[dict], document_identity: str) -> None:
     goods = _add(node, "Товары")
     markings = None
     seen = set()
@@ -367,11 +404,15 @@ def _return_rows(node: ET.Element, items: list[dict], document_identity: str) ->
         if codes:
             item = {**item, "row_index": number}
         _goods_row(goods, item, require_unit=True, document_identity=document_identity)
-        if not codes:
+        if not codes and not item.get("marking_required") and not item.get("import_marking_codes"):
             continue
-        codes = return_unit_codes(codes, Decimal(str(item["quantity"])))
+        codes = return_unit_codes(codes or [], item["quantity"])
+        if item.get("import_marking_codes") and set(codes) != set(
+            return_unit_codes(item["import_marking_codes"], item["quantity"])
+        ):
+            raise ValueError("Коды складского списания отличаются от кодов УПД")
         if seen.intersection(codes):
-            raise ValueError("КИ повторяется в разных строках возврата")
+            raise ValueError("КИ повторяется в разных строках документа")
         seen.update(codes)
         if markings is None:
             markings = _add(node, "МаркировкиУпаковок")
@@ -413,11 +454,21 @@ def serialize_object(
     if object_type == "Справочник.Номенклатура":
         _product_key(_add(node, "КлючевыеСвойства"), payload)
         _add(node, "ТипНоменклатуры", "Товар")
-        _unit(node)
+        _unit(node, payload)
         return node
 
     if company is None:
         raise ValueError("Для документа EnterpriseData нужны реквизиты организации")
+    if company.get("vat_payer") is False and object_type in {
+        "Документ.ЗаказКлиента",
+        "Документ.РеализацияТоваровУслуг",
+        "Документ.ВозвратТоваровОтПокупателя",
+    }:
+        # Юрлицо без НДС (ИП): все строки документа не облагаются НДС.
+        payload = {
+            **payload,
+            "items": [{**item, "vat_rate": "none"} for item in payload.get("items") or []],
+        }
     kind = {
         "Документ.ЗаказКлиента": "customer-order",
         "Документ.ЗаказПоставщику": "supplier-order",
@@ -426,7 +477,7 @@ def serialize_object(
         "Документ.ВозвратТоваровОтПокупателя": "customer-return",
         "Документ.ВозвратТоваровПоставщику": "supplier-return",
         "Документ.ОприходованиеТоваров": "stock-receipt",
-        "Документ.СписаниеТоваров": "stock-writeoff",
+        "Документ.СписаниеЗапасов": "stock-writeoff",
     }[object_type]
     document_identity = f"{kind}:{payload['document_id']}"
     _document_key(node, payload, company, kind)
@@ -439,6 +490,8 @@ def serialize_object(
         _add(node, "Сумма", _decimal(_amount(payload.get("items") or [])))
         _warehouse(node, payload.get("warehouse"))
         _counterparty_key(_add(node, "Контрагент"), payload["customer"], "customer")
+        if _customer_contract(payload["customer"]) is not None:
+            _customer_settlements(node, payload["customer"], company)
         _add(node, "СуммаВключаетНДС", "true")
         rows = _add(node, "Товары")
         for item in payload.get("items") or []:
@@ -464,9 +517,7 @@ def serialize_object(
         _customer_settlements(node, payload["customer"], company)
         if payload.get("customer_order"):
             _customer_order_key(node, payload["customer_order"], company)
-        rows = _add(node, "Товары")
-        for item in payload.get("items") or []:
-            _goods_row(rows, item, require_unit=True, document_identity=document_identity)
+        _marked_goods_rows(node, payload.get("items") or [], document_identity)
     elif object_type == "Документ.ПоступлениеТоваровУслуг":
         key = node.find(_tag("КлючевыеСвойства"))
         _incoming_document(key, payload)
@@ -494,7 +545,7 @@ def serialize_object(
         _add(node, "СуммаВключаетНДС", "true")
         _warehouse(node, payload.get("warehouse"))
         _counterparty_key(_add(node, "Контрагент"), payload["customer"], "customer")
-        _return_rows(node, payload.get("items") or [], document_identity)
+        _marked_goods_rows(node, payload.get("items") or [], document_identity)
     elif object_type == "Документ.ВозвратТоваровПоставщику":
         key = node.find(_tag("КлючевыеСвойства"))
         _counterparty_key(_add(key, "Контрагент"), payload["provider"], "provider")
@@ -503,23 +554,33 @@ def serialize_object(
         _add(node, "СуммаВключаетНДС", "true")
         _warehouse(node, payload.get("warehouse"))
         _supplier_settlements(node, payload["provider"], company)
-        _return_rows(node, payload.get("items") or [], document_identity)
-    elif object_type in {"Документ.ОприходованиеТоваров", "Документ.СписаниеТоваров"}:
+        _marked_goods_rows(node, payload.get("items") or [], document_identity)
+    elif object_type in {"Документ.ОприходованиеТоваров", "Документ.СписаниеЗапасов"}:
+        is_writeoff = object_type == "Документ.СписаниеЗапасов"
+        key = node.find(_tag("КлючевыеСвойства"))
+        _add(
+            key, "ВидОперации",
+            "СписаниеСобственныхТоваров" if is_writeoff else "ОприходованиеСобственныхТоваров",
+        )
         _warehouse(node, payload.get("warehouse"))
-        _optional(node, "Комментарий", payload.get("reason"))
-        rows = _add(node, "Товары")
+        if is_writeoff:
+            _optional(node, "Основание", payload.get("reason"))
+        lines = []
         for item in payload.get("items") or []:
-            normalized = {
-                **item,
-                "price": item.get("cost_price"),
-                "vat_rate": "22",
-            }
-            _goods_row(
-                rows,
-                normalized,
-                require_unit=True,
-                document_identity=document_identity,
-            )
+            quantity = Decimal(str(item.get("quantity") or 0))
+            price = Decimal(str(item.get("cost_price") or 0)).quantize(Decimal("0.01"))
+            lines.append((item, quantity, price, (quantity * price).quantize(Decimal("0.01"))))
+        _add(node, "Сумма", _decimal(sum((line[3] for line in lines), Decimal("0"))))
+        rows = _add(node, "Товары")
+        for item, quantity, price, amount in lines:
+            row = _add(rows, "Строка")
+            product = _add(row, "ДанныеНоменклатуры")
+            _product_key(_add(product, "Номенклатура"), item)
+            _unit(row, item)
+            _add(row, "Количество", _decimal(quantity))
+            _add(row, "Сумма", _decimal(amount))
+            _add(row, "Цена", _decimal(price))
+            _add(row, "ТипЗапасов", "СобственныеТовары")
     _source_number(node, payload["document_number"])
     return node
 
@@ -587,7 +648,7 @@ def _event_object_type(
         object_type = (
             "Документ.ОприходованиеТоваров"
             if doc_type == "manual_receipt"
-            else "Документ.СписаниеТоваров" if doc_type == "manual_writeoff" else None
+            else "Документ.СписаниеЗапасов" if doc_type == "manual_writeoff" else None
         )
     if object_type is None:
         raise ValueError(f"Выгрузка EnterpriseData для {entity_type} пока не реализована")
@@ -656,7 +717,7 @@ def event_body_objects(
         )
     if party_key == "provider" and not (payload[party_key].get("one_c_contract") or {}).get("guid"):
         add_reference("Справочник.Договоры", payload[party_key])
-    if object_type == "Документ.РеализацияТоваровУслуг":
+    if object_type in {"Документ.ЗаказКлиента", "Документ.РеализацияТоваровУслуг"}:
         contract = _customer_contract(payload["customer"])
         # Договор без ссылки УНФ создаём сами — раньше, чем на него сошлётся документ.
         if contract is not None and not contract.get("guid"):

@@ -422,6 +422,8 @@ class ProviderInventoryRoleRule(Base):
 
 
 class Customer(Client):
+    order_reply_mode = Column(String(20), nullable=True)
+    dispatch_calendar = Column(JSON, nullable=True)
     id = Column(Integer, ForeignKey("client.id"), primary_key=True, unique=True)
     legal_name = Column(String(512), nullable=True)
     email_outgoing_price = Column(String(255), index=True, nullable=True, unique=True)
@@ -1278,6 +1280,8 @@ class CustomerOrderConfig(Base):
 
 
 class CustomerOrder(Base):
+    reply_state = Column(String(16), nullable=True)
+    dispatch_override = Column(Date, nullable=True)
     customer_id = Column(Integer, ForeignKey("customer.id"), nullable=False)
     order_config_id = Column(Integer, ForeignKey("customerorderconfig.id"), nullable=True)
     external_source = Column(String(32), nullable=True, index=True)
@@ -1377,6 +1381,10 @@ class CustomerOrderItem(Base):
     price_diff_pct = Column(Float, nullable=True)
     reject_reason_code = Column(String(64), nullable=True)
     reject_reason_text = Column(String(500), nullable=True)
+    # Актуальное состояние строки во внешней системе (Parts-Soft): статус,
+    # заказано/подтверждено/принято/пришло, сроки. Обновляется периодически.
+    external_state = Column(JSON, nullable=True)
+    external_state_synced_at = Column(DateTime(timezone=True), nullable=True)
 
     order = relationship("CustomerOrder", back_populates="items")
     supplier = relationship("Provider")
@@ -1420,6 +1428,10 @@ class SupplierOrder(Base):
     sent_at = Column(DateTime(timezone=True), nullable=True)
     last_send_attempt_at = Column(DateTime(timezone=True), nullable=True)
     last_send_error = Column(Text, nullable=True)
+    # Сколько раз пытались отправить письмо поставщику и когда сообщили
+    # администраторам, что попытки закончились (одно уведомление на заказ).
+    send_attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    send_alerted_at = Column(DateTime(timezone=True), nullable=True)
     response_status_raw = Column(String(255), nullable=True)
     response_status_normalized = Column(String(255), nullable=True, index=True)
     response_status_synced_at = Column(DateTime(timezone=True), nullable=True)
@@ -1548,6 +1560,50 @@ class SupplierOrderAttachment(Base):
     )
 
 
+class ClientContract(Base):
+    """Договор с поставщиком или покупателем.
+
+    Один контрагент может иметь несколько договоров; основной помечен
+    ``is_main`` и используется по умолчанию в документах и при обмене с УНФ.
+    """
+
+    client_id = Column(
+        Integer,
+        ForeignKey("client.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # 'supplier' | 'customer'
+    role = Column(String(16), nullable=False, default="supplier", index=True)
+    number = Column(String(100), nullable=False)
+    contract_date = Column(Date, nullable=True)
+    name = Column(String(255), nullable=True)
+    # Ставка НДС по договору в процентах; None — не задана, 0 — без НДС.
+    vat_rate = Column(DECIMAL(7, 3), nullable=True)
+    prices_include_vat = Column(Boolean, nullable=False, default=True, server_default="true")
+    currency = Column(String(8), nullable=False, default="RUB", server_default="RUB")
+    valid_until = Column(Date, nullable=True)
+    is_main = Column(Boolean, nullable=False, default=False, server_default="false")
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    one_c_guid = Column(String(36), nullable=True)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=now_moscow)
+    updated_at = Column(DateTime(timezone=True), default=now_moscow, onupdate=now_moscow)
+
+    client = relationship("Client", foreign_keys=[client_id])
+
+    __table_args__ = (
+        Index("ix_clientcontract_client_number", "client_id", "number"),
+    )
+
+    @property
+    def label(self) -> str:
+        parts = [f"№ {self.number}"]
+        if self.contract_date:
+            parts.append(f"от {self.contract_date.strftime('%d.%m.%Y')}")
+        return " ".join(parts)
+
+
 class SupplierReceipt(Base):
     provider_id = Column(Integer, ForeignKey("provider.id"), nullable=False)
     warehouse_id = Column(
@@ -1569,8 +1625,24 @@ class SupplierReceipt(Base):
     created_at = Column(DateTime(timezone=True), default=now_moscow)
     posted_at = Column(DateTime(timezone=True), nullable=True)
     comment = Column(Text, nullable=True)
+    # Договор, по которому оформлено поступление (в Диадок это обязательный
+    # реквизит), и ставка НДС документа в процентах (0 — без НДС).
+    contract_id = Column(
+        Integer,
+        ForeignKey("clientcontract.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    vat_rate = Column(DECIMAL(7, 3), nullable=True)
+    # Технический приход под реализацию из УПД, когда настоящего поступления
+    # ещё нет. Остатки он двигает, но не проводится как документ (posted_at
+    # пуст), поэтому в УНФ и в списки проведённых поступлений не попадает.
+    is_technical = Column(Boolean, nullable=False, default=False, server_default="false")
+    # Когда технический приход полностью заменён настоящим поступлением.
+    replaced_at = Column(DateTime(timezone=True), nullable=True)
 
     provider = relationship("Provider")
+    contract = relationship("ClientContract", foreign_keys=[contract_id])
     warehouse = relationship("Warehouse", back_populates="receipts")
     supplier_order = relationship("SupplierOrder", back_populates="receipts")
     source_message = relationship(

@@ -15,6 +15,8 @@ from dz_fastapi.api.auth import router as auth_router
 from dz_fastapi.api.autopart import router as autopart_router
 from dz_fastapi.api.brand import router as brand_router
 from dz_fastapi.api.certificate import router as certificate_router
+from dz_fastapi.api.client_contracts import router as client_contracts_router
+from dz_fastapi.api.countries import router as countries_router
 from dz_fastapi.api.cross import router as cross_router
 from dz_fastapi.api.customer_assembly import router as customer_assembly_router
 from dz_fastapi.api.customer_order import router as customer_order_router
@@ -23,6 +25,7 @@ from dz_fastapi.api.deps import get_current_user
 from dz_fastapi.api.diadoc import router as diadoc_router
 from dz_fastapi.api.diadoc_etrn import router as diadoc_etrn_router
 from dz_fastapi.api.email_account import router as email_account_router
+from dz_fastapi.api.email_log import router as email_log_router
 from dz_fastapi.api.email_outbox import router as email_outbox_router
 from dz_fastapi.api.finance import router as finance_router
 from dz_fastapi.api.inbox_email import router as inbox_router
@@ -31,6 +34,7 @@ from dz_fastapi.api.notifications import router as notifications_router
 from dz_fastapi.api.one_c import router as one_c_router
 from dz_fastapi.api.order import router as order_router
 from dz_fastapi.api.order_status_mapping import router as order_status_mapping_router
+from dz_fastapi.api.ozon import router as ozon_router
 from dz_fastapi.api.partner import router as partner_router
 from dz_fastapi.api.partssoft import router as partssoft_router
 from dz_fastapi.api.price_control import router as price_control_router
@@ -114,6 +118,13 @@ async def lifespan(app: FastAPI):
             await ensure_admin_user(session)
     except Exception as e:
         logger.error(f"Failed to ensure admin user: {e}")
+    try:
+        from dz_fastapi.services.countries import reload_directory
+
+        async with app.state.session_factory() as session:
+            await reload_directory(session)
+    except Exception as e:
+        logger.error(f"Failed to load country directory: {e}")
     # 2) Стартуем планировщик, если он включён в этом процессе
     app.state.scheduler = None
     if ENABLE_SCHEDULER:
@@ -205,6 +216,8 @@ app.include_router(resend_webhook_router)
 app.include_router(brand_router, dependencies=AUTH_REQUIRED)
 app.include_router(cross_router, dependencies=AUTH_REQUIRED)
 app.include_router(partner_router, dependencies=AUTH_REQUIRED)
+app.include_router(client_contracts_router, dependencies=AUTH_REQUIRED)
+app.include_router(countries_router, dependencies=AUTH_REQUIRED)
 app.include_router(order_router, dependencies=AUTH_REQUIRED)
 app.include_router(order_status_mapping_router, dependencies=AUTH_REQUIRED)
 app.include_router(customer_assembly_router, dependencies=AUTH_REQUIRED)
@@ -215,6 +228,7 @@ app.include_router(diadoc_etrn_router, dependencies=AUTH_REQUIRED)
 app.include_router(one_c_router)
 app.include_router(reclamation_router)
 app.include_router(email_outbox_router)
+app.include_router(email_log_router)
 app.include_router(telegram_outbox_router)
 app.include_router(email_account_router, dependencies=AUTH_REQUIRED)
 app.include_router(inbox_router, dependencies=AUTH_REQUIRED)
@@ -234,3 +248,4 @@ app.include_router(webchat_router)
 app.include_router(inventory_router)
 app.include_router(shipment_corrections_router)
 app.include_router(finance_router, dependencies=AUTH_REQUIRED)
+app.include_router(ozon_router)

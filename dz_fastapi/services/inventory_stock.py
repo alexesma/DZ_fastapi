@@ -1970,6 +1970,12 @@ async def unpost_stock_document(
     if doc.status != StockDocumentStatus.POSTED:
         raise ValueError(f"Документ не проведён (текущий статус: {doc.status})")
 
+    if doc.source_production_wave_id is not None or (
+        (doc.document_number or "").startswith("DZ-PROD-")
+        and (doc.reason or "").startswith("Выпуск DragonZap:")
+    ):
+        raise ValueError("Документ создан автовыпуском. Требуется корректировка выпуска.")
+
     if doc.doc_type == StockDocumentType.MANUAL_WRITEOFF:
         raise ValueError(
             "Распроведение списания не поддерживается автоматически. "
@@ -2430,11 +2436,26 @@ async def create_reserve(
 
     Raises ValueError если доступного остатка недостаточно.
     """
+    if quantity <= 0:
+        raise ValueError("Количество резерва должно быть положительным")
+    await session.execute(
+        select(StockByLocation.id).where(StockByLocation.autopart_id == autopart_id)
+        .order_by(StockByLocation.id).with_for_update()
+    )
     available = await get_available_quantity(
         session,
         autopart_id=autopart_id,
         storage_location_id=storage_location_id,
     )
+    if storage_location_id is not None:
+        unassigned = await session.scalar(
+            select(func.coalesce(func.sum(StockReserve.quantity), 0)).where(
+                StockReserve.autopart_id == autopart_id,
+                StockReserve.status == ReserveStatus.ACTIVE,
+                StockReserve.storage_location_id.is_(None),
+            )
+        )
+        available = max(0, available - int(unassigned))
     if available < quantity:
         raise ValueError(
             f"Недостаточно свободного остатка: " f"доступно {available}, запрошено {quantity}"
@@ -2485,6 +2506,173 @@ async def cancel_reserve(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+async def _consume_shipment_item(
+    session: AsyncSession,
+    doc: ShipmentDocument,
+    item: ShipmentDocumentItem,
+    *,
+    auto_fifo_codes: bool,
+    consume_quantity: Optional[int] = None,
+    expected_marking_codes: list[str] | None = None,
+) -> dict:
+    """Резерв, списание FIFO и себестоимость одной строки реализации.
+
+    ``consume_quantity`` позволяет списать меньше, чем в строке (недостача
+    импортной реализации): остальное в себестоимость не попадает.
+    """
+    movements_created = 0
+    reserves_released = 0
+    lot_ids: list[int] = []
+    qty = int(item.quantity or 0) if consume_quantity is None else int(consume_quantity)
+    # 1. Снимаем резерв
+    if item.reserve_id:
+        reserve = (await session.execute(
+            select(StockReserve).where(StockReserve.id == item.reserve_id)
+            .with_for_update(of=StockReserve)
+        )).scalar_one_or_none()
+        if reserve and reserve.status == ReserveStatus.ACTIVE:
+            if doc.assembly_managed and int(reserve.quantity or 0) > int(item.quantity or 0):
+                reserve.quantity -= int(item.quantity)
+            else:
+                await release_reserve(session, reserve)
+            reserves_released += 1
+
+    # 2. Расходуем FIFO
+    if item.preferred_lot_id is not None:
+        movements = await _consume_preferred_lots(
+            session,
+            autopart_id=item.autopart_id,
+            quantity=qty,
+            movement_type=MovementType.SHIPMENT,
+            reference_id=doc.id,
+            reference_type="shipment_document",
+            notes=item.notes,
+            preferred_lot_ids=[int(item.preferred_lot_id)],
+            fallback_storage_location_id=item.storage_location_id,
+            fallback_warehouse_id=doc.warehouse_id,
+            allow_fallback=False,
+        )
+    else:
+        movements = await _consume_fifo(
+            session,
+            autopart_id=item.autopart_id,
+            storage_location_id=item.storage_location_id,
+            warehouse_id=(None if doc.assembly_managed
+                          and item.storage_location_id is not None
+                          else doc.warehouse_id),
+            quantity=qty,
+            movement_type=MovementType.SHIPMENT,
+            reference_id=doc.id,
+            reference_type="shipment_document",
+            notes=item.notes,
+            exclude_customer_order_lots=bool(doc.assembly_managed),
+        )
+    movements_created += len(movements)
+
+    touched_lot_ids = [
+        movement.stock_lot_id for movement in movements if movement.stock_lot_id is not None
+    ]
+    lot_map: dict[int, StockLot] = {}
+    if touched_lot_ids:
+        lots_result = await session.execute(
+            select(StockLot)
+            .options(selectinload(StockLot.source_receipt))
+            .where(StockLot.id.in_(touched_lot_ids))
+        )
+        lot_map = {lot.id: lot for lot in lots_result.scalars().all() if lot.id}
+
+    cost_total = Decimal("0.00")
+    costed_quantity = 0
+    has_known_cost = False
+    item_allocations: list[ShipmentDocumentItemLotAllocation] = []
+
+    for movement in movements:
+        if movement.stock_lot_id is None:
+            continue
+        lot = lot_map.get(movement.stock_lot_id)
+        quantity_taken = abs(int(movement.quantity or 0))
+        source_receipt = None
+        if lot is not None:
+            source_receipt = lot.source_receipt
+            if source_receipt is None and lot.source_receipt_id is not None:
+                source_receipt = await session.get(SupplierReceipt, lot.source_receipt_id)
+        unit_cost = (
+            _quantize_unit_cost(_to_decimal(lot.cost_price)) if lot is not None else None
+        )
+        total_cost = (
+            _quantize_money(unit_cost * Decimal(quantity_taken))
+            if unit_cost is not None
+            else None
+        )
+        if total_cost is not None:
+            cost_total += total_cost
+            costed_quantity += quantity_taken
+            has_known_cost = True
+
+        allocation = ShipmentDocumentItemLotAllocation(
+            shipment_document_item_id=item.id,
+            stock_lot_id=movement.stock_lot_id,
+            stock_movement_id=movement.id,
+            provider_id=(source_receipt.provider_id if source_receipt is not None else None),
+            quantity=quantity_taken,
+            unit_cost_price=unit_cost,
+            total_cost_price=total_cost,
+        )
+        session.add(allocation)
+        item_allocations.append(allocation)
+    await session.flush()
+
+    item.cost_total = _quantize_money(cost_total) if has_known_cost else None
+    if costed_quantity == int(item.quantity or 0) and costed_quantity > 0:
+        item.cost_price = _quantize_unit_cost(cost_total / Decimal(costed_quantity))
+    else:
+        item.cost_price = None
+
+    # Коды маркировки: сначала отсканированные при сборке, затем — если
+    # автоназначение не выключено — первые свободные из партии.
+    if expected_marking_codes is not None:
+        if len(item_allocations) != 1 or len(expected_marking_codes) != qty:
+            raise ValueError("Не удалось списать коды УПД из указанной партии")
+        await allocate_marking_codes_for_shipment_allocation(
+            session,
+            allocation=item_allocations[0],
+            shipment_document_id=doc.id,
+            shipment_document_item_id=item.id,
+            expected_codes=expected_marking_codes,
+        )
+    else:
+        await assign_scanned_codes(
+            session,
+            document_id=doc.id,
+            item=item,
+            allocations=item_allocations,
+        )
+    if auto_fifo_codes and expected_marking_codes is None:
+        for allocation in item_allocations:
+            await allocate_marking_codes_for_shipment_allocation(
+                session,
+                allocation=allocation,
+                shipment_document_id=doc.id,
+                shipment_document_item_id=item.id,
+            )
+
+    # 3. Запоминаем первый задействованный лот в строке
+    # Партия строки (из неё в УПД берётся ГТД) — по фактическому списанию,
+    # которое скан кода маркировки мог перенести на другую партию.
+    first_lot_id = next(
+        (a.stock_lot_id for a in item_allocations if a.stock_lot_id),
+        next((m.stock_lot_id for m in movements if m.stock_lot_id), None),
+    )
+    if first_lot_id and not item.lot_id:
+        item.lot_id = first_lot_id
+    lot_ids.extend(m.stock_lot_id for m in movements if m.stock_lot_id)
+    return {
+        "movements": movements_created,
+        "reserves": reserves_released,
+        "lot_ids": lot_ids,
+    }
+
+
 async def post_shipment_document(
     session: AsyncSession,
     doc_id: int,
@@ -2512,6 +2700,9 @@ async def post_shipment_document(
         raise ValueError(f"Накладная {doc_id} не найдена")
     if doc.status != ShipmentDocumentStatus.DRAFT:
         raise ValueError(f"Накладная уже в статусе «{doc.status}» — провести нельзя")
+    from dz_fastapi.services.ozon_fulfillment import assert_ozon_post_allowed
+
+    is_ozon = await assert_ozon_post_allowed(session, doc)
     if doc.assembly_managed:
         from dz_fastapi.services.customer_assembly import validate_assembly_packing
         await validate_assembly_packing(session, doc)
@@ -2524,140 +2715,15 @@ async def post_shipment_document(
     movements_created = 0
     reserves_released = 0
     lot_ids: list[int] = []
-    auto_fifo_codes = await shipment_codes_auto_fifo(session)
+    auto_fifo_codes = not is_ozon and await shipment_codes_auto_fifo(session)
 
     for item in doc.items:
-        # 1. Снимаем резерв
-        if item.reserve_id:
-            reserve = (await session.execute(
-                select(StockReserve).where(StockReserve.id == item.reserve_id)
-                .with_for_update(of=StockReserve)
-            )).scalar_one_or_none()
-            if reserve and reserve.status == ReserveStatus.ACTIVE:
-                if doc.assembly_managed and int(reserve.quantity or 0) > int(item.quantity or 0):
-                    reserve.quantity -= int(item.quantity)
-                else:
-                    await release_reserve(session, reserve)
-                reserves_released += 1
-
-        # 2. Расходуем FIFO
-        if item.preferred_lot_id is not None:
-            movements = await _consume_preferred_lots(
-                session,
-                autopart_id=item.autopart_id,
-                quantity=item.quantity,
-                movement_type=MovementType.SHIPMENT,
-                reference_id=doc.id,
-                reference_type="shipment_document",
-                notes=item.notes,
-                preferred_lot_ids=[int(item.preferred_lot_id)],
-                fallback_storage_location_id=item.storage_location_id,
-                fallback_warehouse_id=doc.warehouse_id,
-                allow_fallback=False,
-            )
-        else:
-            movements = await _consume_fifo(
-                session,
-                autopart_id=item.autopart_id,
-                storage_location_id=item.storage_location_id,
-                warehouse_id=(None if doc.assembly_managed
-                              and item.storage_location_id is not None
-                              else doc.warehouse_id),
-                quantity=item.quantity,
-                movement_type=MovementType.SHIPMENT,
-                reference_id=doc.id,
-                reference_type="shipment_document",
-                notes=item.notes,
-                exclude_customer_order_lots=bool(doc.assembly_managed),
-            )
-        movements_created += len(movements)
-
-        touched_lot_ids = [
-            movement.stock_lot_id for movement in movements if movement.stock_lot_id is not None
-        ]
-        lot_map: dict[int, StockLot] = {}
-        if touched_lot_ids:
-            lots_result = await session.execute(
-                select(StockLot)
-                .options(selectinload(StockLot.source_receipt))
-                .where(StockLot.id.in_(touched_lot_ids))
-            )
-            lot_map = {lot.id: lot for lot in lots_result.scalars().all() if lot.id}
-
-        cost_total = Decimal("0.00")
-        costed_quantity = 0
-        has_known_cost = False
-        item_allocations: list[ShipmentDocumentItemLotAllocation] = []
-
-        for movement in movements:
-            if movement.stock_lot_id is None:
-                continue
-            lot = lot_map.get(movement.stock_lot_id)
-            quantity_taken = abs(int(movement.quantity or 0))
-            source_receipt = None
-            if lot is not None:
-                source_receipt = lot.source_receipt
-                if source_receipt is None and lot.source_receipt_id is not None:
-                    source_receipt = await session.get(SupplierReceipt, lot.source_receipt_id)
-            unit_cost = (
-                _quantize_unit_cost(_to_decimal(lot.cost_price)) if lot is not None else None
-            )
-            total_cost = (
-                _quantize_money(unit_cost * Decimal(quantity_taken))
-                if unit_cost is not None
-                else None
-            )
-            if total_cost is not None:
-                cost_total += total_cost
-                costed_quantity += quantity_taken
-                has_known_cost = True
-
-            allocation = ShipmentDocumentItemLotAllocation(
-                shipment_document_item_id=item.id,
-                stock_lot_id=movement.stock_lot_id,
-                stock_movement_id=movement.id,
-                provider_id=(source_receipt.provider_id if source_receipt is not None else None),
-                quantity=quantity_taken,
-                unit_cost_price=unit_cost,
-                total_cost_price=total_cost,
-            )
-            session.add(allocation)
-            item_allocations.append(allocation)
-        await session.flush()
-
-        item.cost_total = _quantize_money(cost_total) if has_known_cost else None
-        if costed_quantity == int(item.quantity or 0) and costed_quantity > 0:
-            item.cost_price = _quantize_unit_cost(cost_total / Decimal(costed_quantity))
-        else:
-            item.cost_price = None
-
-        # Коды маркировки: сначала отсканированные при сборке, затем — если
-        # автоназначение не выключено — первые свободные из партии.
-        await assign_scanned_codes(
-            session,
-            document_id=doc.id,
-            item=item,
-            allocations=item_allocations,
+        stats = await _consume_shipment_item(
+            session, doc, item, auto_fifo_codes=auto_fifo_codes
         )
-        if auto_fifo_codes:
-            for allocation in item_allocations:
-                await allocate_marking_codes_for_shipment_allocation(
-                    session,
-                    allocation=allocation,
-                    shipment_document_id=doc.id,
-                    shipment_document_item_id=item.id,
-                )
-
-        # 3. Запоминаем первый задействованный лот в строке
-        # Партия строки (из неё в УПД берётся ГТД) — по фактическому списанию,
-        # которое скан кода маркировки мог перенести на другую партию.
-        first_lot_id = next(
-            (a.stock_lot_id for a in item_allocations if a.stock_lot_id),
-            next((m.stock_lot_id for m in movements if m.stock_lot_id), None),
-        )
-        if first_lot_id and not item.lot_id:
-            item.lot_id = first_lot_id
-        lot_ids.extend(m.stock_lot_id for m in movements if m.stock_lot_id)
+        movements_created += stats["movements"]
+        reserves_released += stats["reserves"]
+        lot_ids.extend(stats["lot_ids"])
 
     doc.status = ShipmentDocumentStatus.POSTED
     doc.posted_at = now_moscow()
@@ -2688,6 +2754,88 @@ async def post_shipment_document(
     }
 
 
+async def _restore_shipment_item_stock(
+    session: AsyncSession,
+    doc: ShipmentDocument,
+    item: ShipmentDocumentItem,
+    *,
+    reference_type: str = "shipment_document_unpost",
+    note: Optional[str] = None,
+    consumed_quantity: Optional[int] = None,
+) -> int:
+    """Возвращает на склад всё, что строка реализации списала (партии и остатки).
+
+    ``consumed_quantity`` — сколько строка реально списала (меньше количества в
+    строке, если у импортной реализации была недостача).
+    """
+    doc_id = doc.id
+    movements_created = 0
+    allocations = list(item.allocations or [])
+    restored_quantity = 0
+
+    if allocations:
+        for allocation in allocations:
+            lot = allocation.stock_lot
+            if lot is not None and allocation.stock_lot_id is not None:
+                lot.remaining_quantity = min(
+                    lot.remaining_quantity + allocation.quantity,
+                    lot.initial_quantity,
+                )
+
+            mv = await _apply_stock_delta(
+                session,
+                autopart_id=item.autopart_id,
+                storage_location_id=(
+                    lot.storage_location_id if lot is not None else item.storage_location_id
+                ),
+                quantity_delta=allocation.quantity,
+                movement_type=MovementType.RECEIPT,
+                reference_id=doc.id,
+                reference_type=reference_type,
+                notes=note or f"Отмена накладной #{doc_id}",
+                stock_lot_id=allocation.stock_lot_id,
+            )
+            if mv is not None:
+                movements_created += 1
+            restored_quantity += int(allocation.quantity or 0)
+            await release_marking_codes_for_shipment_allocation(
+                session,
+                allocation=allocation,
+            )
+            await session.delete(allocation)
+
+    consumed = int(item.quantity or 0) if consumed_quantity is None else int(consumed_quantity)
+    remaining_to_restore = consumed - restored_quantity
+    if remaining_to_restore > 0:
+        restore_lot = None
+        if item.lot_id:
+            restore_lot = await session.get(StockLot, item.lot_id)
+            if restore_lot is not None:
+                restore_lot.remaining_quantity = min(
+                    restore_lot.remaining_quantity + remaining_to_restore,
+                    restore_lot.initial_quantity,
+                )
+
+        mv = await _apply_stock_delta(
+            session,
+            autopart_id=item.autopart_id,
+            storage_location_id=(
+                restore_lot.storage_location_id
+                if restore_lot is not None
+                else item.storage_location_id
+            ),
+            quantity_delta=remaining_to_restore,
+            movement_type=MovementType.RECEIPT,
+            reference_id=doc.id,
+            reference_type="shipment_document_unpost",
+            notes=f"Отмена накладной #{doc_id}",
+            stock_lot_id=item.lot_id,
+        )
+        if mv is not None:
+            movements_created += 1
+    return movements_created
+
+
 async def unpost_shipment_document(
     session: AsyncSession,
     doc_id: int,
@@ -2714,6 +2862,13 @@ async def unpost_shipment_document(
     if doc.status != ShipmentDocumentStatus.POSTED:
         raise ValueError(f"Накладная в статусе «{doc.status}» — отменить нельзя")
 
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    if await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc.id,
+    )):
+        raise ValueError("Оформите возврат или корректировку по отгрузке Ozon")
+
     from dz_fastapi.models.shipment_correction import ShipmentCorrection, ShipmentCorrectionStatus
 
     posted_correction_id = await session.scalar(
@@ -2732,69 +2887,7 @@ async def unpost_shipment_document(
     movements_created = 0
 
     for item in doc.items:
-        allocations = list(item.allocations or [])
-        restored_quantity = 0
-
-        if allocations:
-            for allocation in allocations:
-                lot = allocation.stock_lot
-                if lot is not None and allocation.stock_lot_id is not None:
-                    lot.remaining_quantity = min(
-                        lot.remaining_quantity + allocation.quantity,
-                        lot.initial_quantity,
-                    )
-
-                mv = await _apply_stock_delta(
-                    session,
-                    autopart_id=item.autopart_id,
-                    storage_location_id=(
-                        lot.storage_location_id if lot is not None else item.storage_location_id
-                    ),
-                    quantity_delta=allocation.quantity,
-                    movement_type=MovementType.RECEIPT,
-                    reference_id=doc.id,
-                    reference_type="shipment_document_unpost",
-                    notes=f"Отмена накладной #{doc_id}",
-                    stock_lot_id=allocation.stock_lot_id,
-                )
-                if mv is not None:
-                    movements_created += 1
-                restored_quantity += int(allocation.quantity or 0)
-                await release_marking_codes_for_shipment_allocation(
-                    session,
-                    allocation=allocation,
-                )
-                await session.delete(allocation)
-
-        remaining_to_restore = int(item.quantity or 0) - restored_quantity
-        if remaining_to_restore > 0:
-            restore_lot = None
-            if item.lot_id:
-                restore_lot = await session.get(StockLot, item.lot_id)
-                if restore_lot is not None:
-                    restore_lot.remaining_quantity = min(
-                        restore_lot.remaining_quantity + remaining_to_restore,
-                        restore_lot.initial_quantity,
-                    )
-
-            mv = await _apply_stock_delta(
-                session,
-                autopart_id=item.autopart_id,
-                storage_location_id=(
-                    restore_lot.storage_location_id
-                    if restore_lot is not None
-                    else item.storage_location_id
-                ),
-                quantity_delta=remaining_to_restore,
-                movement_type=MovementType.RECEIPT,
-                reference_id=doc.id,
-                reference_type="shipment_document_unpost",
-                notes=f"Отмена накладной #{doc_id}",
-                stock_lot_id=item.lot_id,
-            )
-            if mv is not None:
-                movements_created += 1
-
+        movements_created += await _restore_shipment_item_stock(session, doc, item)
         item.lot_id = None
         item.cost_price = None
         item.cost_total = None

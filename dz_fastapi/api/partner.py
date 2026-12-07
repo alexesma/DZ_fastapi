@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 from copy import deepcopy
 from datetime import date
 from math import ceil
@@ -146,7 +145,6 @@ from dz_fastapi.schemas.pricelist_job import CustomerPricelistJobCreate
 from dz_fastapi.services import publication_rules as publication_rules_service
 from dz_fastapi.services.crosses import load_bidirectional_cross_members
 from dz_fastapi.services.customer_pricelist_jobs import enqueue_job, get_job_state, job_response
-from dz_fastapi.services.email import download_price_provider
 from dz_fastapi.services.email_outbox import customer_pricelist_has_successful_delivery
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
 from dz_fastapi.services.monitoring import provider_config_intake_problems
@@ -1608,6 +1606,8 @@ def build_customer_response_short(customer: Customer) -> CustomerResponseShort:
     ]
 
     return CustomerResponseShort(
+        order_reply_mode=getattr(customer, "order_reply_mode", None),
+        dispatch_calendar=getattr(customer, "dispatch_calendar", None),
         id=customer.id,
         name=customer.name,
         legal_name=customer.legal_name,
@@ -1692,6 +1692,8 @@ async def build_customer_response_short_aggregated(
     ]
 
     return CustomerResponseShort(
+        order_reply_mode=getattr(customer, "order_reply_mode", None),
+        dispatch_calendar=getattr(customer, "dispatch_calendar", None),
         id=customer.id,
         name=customer.name,
         legal_name=customer.legal_name,
@@ -4632,55 +4634,59 @@ async def delete_customer_pricelists(
 async def download_provider_pricelist(
     provider_id: int,
     provider_price_config_id: int,
+):
+    """Скачать прайс из почты и обработать.
+
+    Работа идёт в фоне. Если за ~45 секунд не закончилась, отвечаем 202
+    («идёт в фоне»), а ход виден в ``GET /providers/{id}/download/status``.
+    """
+    from fastapi.responses import JSONResponse
+
+    from dz_fastapi.services.pricelist_download_jobs import WAIT_SECONDS, start_job
+
+    job, started = start_job(provider_id, provider_price_config_id)
+    try:
+        await asyncio.wait_for(asyncio.shield(job.task), timeout=WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "status": "running",
+                "detail": (
+                    "Загрузка прайса идёт в фоне и занимает до нескольких минут. "
+                    "Ошибки нет: обновите страницу через 1-2 минуты. "
+                    + ("" if started else "(Эта загрузка уже была запущена ранее.)")
+                ).strip(),
+                "started_at": job.started_at.isoformat(),
+            },
+        )
+    if job.status == "error":
+        raise HTTPException(status_code=job.error_status, detail=job.error)
+    return job.result
+
+
+@router.get(
+    "/providers/{provider_id}/download/status",
+    tags=["providers", "pricelists"],
+    summary="Состояние загрузки прайса из почты",
+)
+async def download_provider_pricelist_status(
+    provider_id: int,
+    provider_price_config_id: int,
     session: AsyncSession = Depends(get_session),
 ):
-    try:
-        provider_list_config = await crud_provider_pricelist_config.get_by_id(
-            config_id=provider_price_config_id, session=session
-        )
-        provider = await crud_provider.get_by_id(provider_id=provider_id, session=session)
-        filepath = await download_price_provider(
-            provider=provider,
-            provider_conf=provider_list_config,
-            session=session,
-            force=True,
-        )
-        if not filepath:
-            raise HTTPException(status_code=404, detail="No price list file downloaded")
-        file_extension = filepath.split(".")[-1].lower()
-        with open(filepath, "rb") as f:
-            file_content = f.read()
+    from dz_fastapi.services.pricelist_download_jobs import get_job
 
-        _, stats = await process_provider_pricelist(
-            provider=provider,
-            file_content=file_content,
-            file_extension=file_extension,
-            provider_list_conf=provider_list_config,
-            use_stored_params=True,
-            start_row=None,
-            oem_col=None,
-            brand_col=None,
-            name_col=None,
-            multiplicity_col=None,
-            qty_col=None,
-            price_col=None,
-            session=session,
-            return_stats=True,
-            include_autoparts_response=False,
-            enforce_anomaly_guard=False,
-            source_filename=os.path.basename(filepath),
-        )
-        return {
-            "detail": (
-                f"Downloaded and processed " f"provider price list for provider_id: {provider_id}"
-            ),
-            "stats": stats,
-        }
-    except HTTPException as e:
-        raise e
-    except Exception as e:
-        logger.exception(f"Error during download and processing of provider price list {e}")
-        raise HTTPException(status_code=500, detail="Error during download and processing")
+    latest = await crud_pricelist.get_latest_pricelist_by_config(
+        session=session, provider_config_id=provider_price_config_id
+    )
+    job = get_job(provider_id, provider_price_config_id)
+    return {
+        "job": job.as_dict() if job else None,
+        "latest_pricelist": (
+            {"id": latest.id, "date": str(latest.date)} if latest is not None else None
+        ),
+    }
 
 
 def _pricelist_review_out(

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
@@ -14,13 +14,14 @@ from dz_fastapi.api.validators import normalize_brand_name
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.crud.customer_order import crud_supplier_order
 from dz_fastapi.models.autopart import preprocess_oem_number
-from dz_fastapi.models.inventory import StockOrderPackageStatus
+from dz_fastapi.models.inventory import CustomerOrderPickLabel, StockOrderPackageStatus
 from dz_fastapi.models.partner import (
     ORDER_TRACKING_SOURCE,
     STOCK_ORDER_STATUS,
     TYPE_ORDER_ITEM_STATUS,
     TYPE_PRICES,
     TYPE_STATUS_ORDER,
+    ClientContract,
     CustomerOrder,
     CustomerOrderItem,
     Order,
@@ -35,6 +36,7 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.models.user import User
+from dz_fastapi.services.countries import complete_country
 from dz_fastapi.services.cross_docking import (
     ensure_cross_docking_labels,
     reset_cross_docking_acceptance,
@@ -140,6 +142,7 @@ async def _match_site_order_item_for_receipt(
     brand_name: Optional[str],
     received_quantity: Optional[int] = None,
     exclude_order_item_ids: set[int] | None = None,
+    reserved_quantities: dict[int, int] | None = None,
 ) -> Optional[OrderItem]:
     brand_aliases = await _load_brand_alias_map(session)
     normalized_key = _normalize_key(
@@ -183,7 +186,9 @@ async def _match_site_order_item_for_receipt(
             != normalized_key
         ):
             continue
-        pending_quantity = _site_order_item_pending_quantity(candidate)
+        pending_quantity = _site_order_item_pending_quantity(candidate) - int(
+            (reserved_quantities or {}).get(int(candidate.id), 0)
+        )
         if pending_quantity <= 0:
             continue
         if candidate.status in {
@@ -362,6 +367,7 @@ async def _enrich_receipt_payload_with_site_order_link(
     provider_id: int,
     payload: dict,
     linked_order_item_ids: set[int],
+    reserved_quantities: dict[int, int] | None = None,
 ) -> tuple[dict, Optional[OrderItem]]:
     received_quantity = _safe_int(payload.get("received_quantity"))
     if payload.get("order_item_id") is not None:
@@ -395,7 +401,10 @@ async def _enrich_receipt_payload_with_site_order_link(
         oem_number=payload.get("oem_number"),
         brand_name=payload.get("brand_name"),
         received_quantity=received_quantity,
-        exclude_order_item_ids=linked_order_item_ids,
+        exclude_order_item_ids=(
+            linked_order_item_ids if reserved_quantities is None else None
+        ),
+        reserved_quantities=reserved_quantities,
     )
     if matched is None:
         return payload, None
@@ -406,6 +415,10 @@ async def _enrich_receipt_payload_with_site_order_link(
     payload.setdefault("brand_name", matched.brand_name)
     payload.setdefault("autopart_name", matched.autopart_name)
     linked_order_item_ids.add(int(matched.id))
+    if reserved_quantities is not None:
+        reserved_quantities[int(matched.id)] = reserved_quantities.get(
+            int(matched.id), 0
+        ) + int(received_quantity or 0)
     return payload, matched
 
 
@@ -438,11 +451,18 @@ async def update_stock_order_item_pick(
             joinedload(StockOrderItem.stock_order).selectinload(StockOrder.items),
             joinedload(StockOrderItem.picked_by_user),
         )
+        .with_for_update(of=StockOrderItem)
         .where(StockOrderItem.id == item_id)
     )
     item = (await session.execute(stmt)).scalar_one_or_none()
     if item is None:
         raise LookupError("Строка складского заказа не найдена")
+
+    if await session.scalar(select(CustomerOrderPickLabel.id).where(
+        CustomerOrderPickLabel.stock_order_item_id == item.id,
+        CustomerOrderPickLabel.cancelled_at.is_(None),
+    ).limit(1)):
+        raise ValueError("Подтвердите сборку по этикеткам в разделе комплектации")
 
     current_qty = int(item.picked_quantity or 0)
     if picked_quantity is not None:
@@ -658,6 +678,9 @@ async def list_supplier_receipt_candidates(
                     "supplier_order_sent_at": order.sent_at,
                     "supplier_order_status": order.status,
                     "customer_order_id": (customer_order.id if customer_order else None),
+                    "customer_received_at": (
+                        customer_order.received_at if customer_order else None
+                    ),
                     "customer_order_number": (
                         customer_order.order_number if customer_order else None
                     ),
@@ -690,11 +713,11 @@ async def list_supplier_receipt_candidates(
             )
     rows.sort(
         key=lambda row: (
-            row["supplier_order_created_at"],
-            row["supplier_order_id"],
+            row["customer_received_at"] is None,
+            row["customer_received_at"] or row["supplier_order_created_at"],
+            row["customer_order_id"] or row["supplier_order_id"],
             row["supplier_order_item_id"],
         ),
-        reverse=True,
     )
     return rows
 
@@ -747,6 +770,8 @@ async def list_supplier_receipts(
     posted: Optional[bool] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    search: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> list[SupplierReceipt]:
     stmt = (
         select(SupplierReceipt)
@@ -764,6 +789,14 @@ async def list_supplier_receipts(
         stmt = stmt.where(SupplierReceipt.posted_at.is_not(None))
     elif posted is False:
         stmt = stmt.where(SupplierReceipt.posted_at.is_(None))
+    term = (search or '').strip()
+    if term:
+        conditions = [
+            SupplierReceipt.document_number.ilike(f'%{term}%'),
+        ]
+        if term.isdigit() and len(term) <= 9:
+            conditions.append(SupplierReceipt.id == int(term))
+        stmt = stmt.where(or_(*conditions))
     if date_from is not None:
         stmt = stmt.where(
             SupplierReceipt.created_at >= datetime.combine(date_from, datetime.min.time())
@@ -772,6 +805,8 @@ async def list_supplier_receipts(
         stmt = stmt.where(
             SupplierReceipt.created_at <= datetime.combine(date_to, datetime.max.time())
         )
+    if limit is not None:
+        stmt = stmt.limit(limit)
     return (await session.execute(stmt)).scalars().unique().all()
 
 
@@ -979,11 +1014,23 @@ async def create_supplier_receipt(
     return (await session.execute(stmt)).scalar_one()
 
 
+async def _reconcile_technical_receipts(session: AsyncSession, receipt: SupplierReceipt) -> None:
+    """Настоящее поступление замещает технические приходы под реализации из УПД."""
+    from dz_fastapi.services.technical_receipts import reconcile_technical_receipts
+
+    try:
+        async with session.begin_nested():
+            await reconcile_technical_receipts(session, receipt)
+    except Exception:  # noqa: BLE001 - проведение поступления не должно падать из-за замены
+        logger.exception("Technical receipts reconcile failed for receipt %s", receipt.id)
+
+
 async def post_supplier_receipt(
     session: AsyncSession,
     *,
     receipt_id: int,
     user: User,
+    from_technical: bool = False,
 ) -> SupplierReceipt:
     stmt = (
         select(SupplierReceipt)
@@ -1000,6 +1047,8 @@ async def post_supplier_receipt(
     receipt = (await session.execute(stmt)).scalar_one_or_none()
     if receipt is None:
         raise LookupError("Документ поступления не найден")
+    if receipt.is_technical:
+        raise ValueError("Технический приход проводится автоматически и заменяется настоящим")
 
     if receipt.posted_at is None:
         current_dt = now_moscow()
@@ -1073,15 +1122,22 @@ async def post_supplier_receipt(
                 if item.order_item_id is not None
             },
         )
-        await apply_receipt_to_stock_by_id(session, receipt_id=receipt.id, check_marking=True)
-        await ensure_cross_docking_labels(
-            session,
-            receipt_id=receipt.id,
-            user_id=user.id,
-        )
+        if not from_technical:
+            # Преобразованный технический приход уже оприходован и частично
+            # списан реализациями: остатки и метки не трогаем.
+            await apply_receipt_to_stock_by_id(
+                session, receipt_id=receipt.id, check_marking=True
+            )
+            await ensure_cross_docking_labels(
+                session,
+                receipt_id=receipt.id,
+                user_id=user.id,
+            )
         from dz_fastapi.services.one_c_outbox import enqueue_receipt_event
 
         await enqueue_receipt_event(session, receipt.id)
+        if not from_technical:
+            await _reconcile_technical_receipts(session, receipt)
         await session.commit()
 
     refresh_stmt = (
@@ -1275,6 +1331,8 @@ async def delete_supplier_receipt(
         raise LookupError("Документ поступления не найден")
     if receipt.posted_at is not None:
         raise ValueError("Нельзя удалить проведённый документ. Сначала распроведите его.")
+    if receipt.is_technical:
+        raise ValueError("Технический приход удалить нельзя: он заменится настоящим поступлением.")
 
     affected_order_item_ids = {
         int(item.supplier_order_item_id)
@@ -1337,8 +1395,7 @@ def _serialize_receipt_item(item: SupplierReceiptItem) -> dict:
         "marking_codes": list(item.marking_codes or []),
         "marking_check": item.marking_check,
         "gtd_code": item.gtd_code,
-        "country_code": item.country_code,
-        "country_name": item.country_name,
+        **_country_fields(item.country_code, item.country_name),
         "comment": item.comment,
         "warehouse_id": item.warehouse_id,
         "warehouse_name": (
@@ -1355,6 +1412,21 @@ def _serialize_receipt_item(item: SupplierReceiptItem) -> dict:
     }
 
 
+def _country_fields(code, name) -> dict:
+    """Код и название страны; недостающее достраиваем по справочнику ОКСМ."""
+    full_code, full_name = complete_country(code, name)
+    return {"country_code": full_code, "country_name": full_name}
+
+
+def _receipt_contract(receipt: SupplierReceipt, attr: str):
+    # contract подгружается только в детальной выборке; в списках не трогаем
+    # lazy-атрибут, чтобы не получить MissingGreenlet.
+    if "contract" not in receipt.__dict__:
+        return None
+    contract = receipt.__dict__["contract"]
+    return getattr(contract, attr) if contract is not None else None
+
+
 def serialize_supplier_receipt(receipt: SupplierReceipt) -> dict:
     return {
         "id": receipt.id,
@@ -1367,11 +1439,22 @@ def serialize_supplier_receipt(receipt: SupplierReceipt) -> dict:
         "source_message_id": receipt.source_message_id,
         "document_number": _normalize_receipt_document_number(receipt.document_number),
         "document_date": receipt.document_date,
+        "contract_id": receipt.contract_id,
+        "contract_number": _receipt_contract(receipt, "number"),
+        "contract_date": _receipt_contract(receipt, "contract_date"),
+        "contract_vat_rate": _receipt_contract(receipt, "vat_rate"),
+        "vat_rate": (
+            receipt.vat_rate
+            if receipt.vat_rate is not None
+            else _receipt_contract(receipt, "vat_rate")
+        ),
         "created_by_user_id": receipt.created_by_user_id,
         "created_by_email": (receipt.created_by_user.email if receipt.created_by_user else None),
         "created_at": receipt.created_at,
         "posted_at": receipt.posted_at,
         "comment": receipt.comment,
+        "is_technical": bool(receipt.is_technical),
+        "replaced_at": receipt.replaced_at,
         "has_price_alert": any(item.price_exceeds_order for item in receipt.items),
         **summarize_receipt_marking(receipt),
         "items": [_serialize_receipt_item(item) for item in receipt.items],
@@ -1387,6 +1470,7 @@ async def get_supplier_receipt_detail(
         select(SupplierReceipt)
         .options(
             joinedload(SupplierReceipt.provider),
+            joinedload(SupplierReceipt.contract),
             joinedload(SupplierReceipt.warehouse),
             joinedload(SupplierReceipt.created_by_user),
             selectinload(SupplierReceipt.items)
@@ -1408,6 +1492,9 @@ async def _reload_receipt_detail(session: AsyncSession, receipt_id: int) -> Supp
     return await get_supplier_receipt_detail(session, receipt_id=receipt_id)
 
 
+_UNSET = object()
+
+
 async def update_supplier_receipt(
     session: AsyncSession,
     *,
@@ -1416,6 +1503,9 @@ async def update_supplier_receipt(
     document_number: Optional[str] = None,
     document_date: Optional[date] = None,
     comment: Optional[str] = None,
+    contract_id=_UNSET,
+    vat_rate=_UNSET,
+    apply_warehouse_to_items: bool = False,
 ) -> SupplierReceipt:
     stmt = select(SupplierReceipt).where(SupplierReceipt.id == receipt_id)
     receipt = (await session.execute(stmt)).scalar_one_or_none()
@@ -1430,12 +1520,31 @@ async def update_supplier_receipt(
             explicit_warehouse_id=warehouse_id,
         )
         receipt.warehouse_id = warehouse.id
+        if apply_warehouse_to_items:
+            # Склад всего документа — и склад каждой позиции.
+            await session.execute(
+                update(SupplierReceiptItem)
+                .where(SupplierReceiptItem.receipt_id == receipt.id)
+                .values(warehouse_id=warehouse.id)
+            )
     if document_number is not None:
         receipt.document_number = document_number or None
     if document_date is not None:
         receipt.document_date = document_date
     if comment is not None:
         receipt.comment = comment or None
+    if contract_id is not _UNSET:
+        if contract_id is None:
+            receipt.contract_id = None
+        else:
+            contract = await session.get(ClientContract, int(contract_id))
+            if contract is None or contract.client_id != receipt.provider_id:
+                raise ValueError("Договор не относится к поставщику документа")
+            receipt.contract_id = contract.id
+            if vat_rate is _UNSET and receipt.vat_rate is None:
+                receipt.vat_rate = contract.vat_rate
+    if vat_rate is not _UNSET:
+        receipt.vat_rate = vat_rate
     await session.commit()
     return await _reload_receipt_detail(session, receipt_id)
 
@@ -1481,6 +1590,10 @@ async def update_supplier_receipt_item(
         if key in allowed:
             # warehouse_id may be explicitly set to None to clear the override
             setattr(item, key, value)
+    if "country_code" in fields or "country_name" in fields:
+        item.country_code, item.country_name = complete_country(
+            item.country_code, item.country_name
+        )
     await session.commit()
     await _refresh_receipt_links(
         session,
@@ -1506,6 +1619,7 @@ async def add_supplier_receipt_items(
 
     linked_supplier_order_item_ids: set[int] = set()
     linked_order_item_ids: set[int] = set()
+    reserved_site_quantities: dict[int, int] = {}
     for payload in items_payload:
         payload = dict(payload)
         payload, matched_site_order_item = await _enrich_receipt_payload_with_site_order_link(
@@ -1513,6 +1627,7 @@ async def add_supplier_receipt_items(
             provider_id=receipt.provider_id,
             payload=payload,
             linked_order_item_ids=linked_order_item_ids,
+            reserved_quantities=reserved_site_quantities,
         )
         supplier_order_item_id = payload.get("supplier_order_item_id")
         customer_order_item_id = None
@@ -1562,8 +1677,7 @@ async def add_supplier_receipt_items(
             price=payload.get("price"),
             total_price_with_vat=payload.get("total_price_with_vat"),
             gtd_code=payload.get("gtd_code"),
-            country_code=payload.get("country_code"),
-            country_name=payload.get("country_name"),
+            **_country_fields(payload.get("country_code"), payload.get("country_name")),
             comment=payload.get("comment"),
             warehouse_id=payload.get("warehouse_id"),
         )
@@ -1625,15 +1739,25 @@ async def create_manual_supplier_receipt(
     document_number: Optional[str] = None,
     document_date: Optional[date] = None,
     comment: Optional[str] = None,
+    contract_id: Optional[int] = None,
+    vat_rate=None,
 ) -> SupplierReceipt:
     warehouse = await resolve_warehouse_for_provider(
         session,
         provider_id=provider_id,
         explicit_warehouse_id=warehouse_id,
     )
+    if contract_id is not None:
+        contract = await session.get(ClientContract, int(contract_id))
+        if contract is None or contract.client_id != provider_id:
+            raise ValueError("Договор не относится к поставщику документа")
+        if vat_rate is None:
+            vat_rate = contract.vat_rate
     receipt = SupplierReceipt(
         provider_id=provider_id,
         warehouse_id=warehouse.id,
+        contract_id=contract_id,
+        vat_rate=vat_rate,
         document_number=document_number or None,
         document_date=document_date or now_moscow().date(),
         created_by_user_id=user.id,
@@ -1646,6 +1770,7 @@ async def create_manual_supplier_receipt(
 
     linked_supplier_order_item_ids: set[int] = set()
     linked_order_item_ids: set[int] = set()
+    reserved_site_quantities: dict[int, int] = {}
     for payload in items_payload:
         payload = dict(payload)
         payload, matched_site_order_item = await _enrich_receipt_payload_with_site_order_link(
@@ -1653,6 +1778,7 @@ async def create_manual_supplier_receipt(
             provider_id=provider_id,
             payload=payload,
             linked_order_item_ids=linked_order_item_ids,
+            reserved_quantities=reserved_site_quantities,
         )
         supplier_order_item_id = payload.get("supplier_order_item_id")
         customer_order_item_id = None
@@ -1694,8 +1820,7 @@ async def create_manual_supplier_receipt(
             price=payload.get("price"),
             total_price_with_vat=payload.get("total_price_with_vat"),
             gtd_code=payload.get("gtd_code"),
-            country_code=payload.get("country_code"),
-            country_name=payload.get("country_name"),
+            **_country_fields(payload.get("country_code"), payload.get("country_name")),
             comment=payload.get("comment"),
         )
         if matched_site_order_item is not None and new_item.autopart_id is None:

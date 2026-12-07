@@ -830,12 +830,24 @@ class ShipmentDocumentItemLotAllocationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class ShipmentOrderRef(BaseModel):
+    """Заказ клиента, к которому относится позиция реализации."""
+
+    id: int
+    number: Optional[str] = None
+    status: Optional[str] = None
+    received_at: Optional[datetime] = None
+    matched_by: str = "document"  # document — по связи строки, recent — по свежим заказам
+
+
 class ShipmentDocumentItemOut(BaseModel):
     id: int
     document_id: int
     autopart_id: int
     customer_order_item_id: Optional[int] = None
     source_customer_order_id: Optional[int] = None
+    orders: List[ShipmentOrderRef] = Field(default_factory=list)
+    shortage_quantity: int = 0
     assembly_pick_label_id: Optional[int] = None
     cross_docking_label_id: Optional[int] = None
     customer_oem: Optional[str] = None
@@ -906,6 +918,7 @@ class ShipmentDocumentUpdate(BaseModel):
 
 class ShipmentDocumentOut(BaseModel):
     id: int
+    stock_applied_at: Optional[datetime] = None
     doc_number: Optional[str] = None
     doc_date: datetime
     status: ShipmentDocumentStatus
@@ -931,6 +944,14 @@ class ShipmentDocumentOut(BaseModel):
 
 class ShipmentImportMatchRequest(BaseModel):
     autopart_id: int
+
+
+class ShipmentImportCreateRequest(BaseModel):
+    """Создать позицию номенклатуры из строки УПД и связать с ней строку."""
+
+    brand_id: int
+    name: Optional[str] = None
+    oem_number: Optional[str] = None
 
 
 class ShipmentDocumentListItem(BaseModel):

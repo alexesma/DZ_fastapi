@@ -683,6 +683,12 @@ class ProductionWave(Base):
     __tablename__ = "productionwave"
 
     number = Column(String(64), nullable=True, unique=True, index=True)
+    source_shipment_item_id = Column(
+        Integer,
+        ForeignKey("shipmentdocumentitem.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     warehouse_id = Column(
         Integer,
         ForeignKey("warehouse.id", ondelete="RESTRICT"),
@@ -1669,6 +1675,13 @@ class StockDocument(Base):
 
     __tablename__ = "stockdocument"
 
+    source_production_wave_id = Column(
+        Integer,
+        ForeignKey("productionwave.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+
     doc_type = Column(
         SAEnum(
             StockDocumentType,
@@ -1934,6 +1947,8 @@ class CustomerOrderPickLabel(Base):
     printed_by_user_id = Column(
         Integer, ForeignKey("app_user.id", ondelete="SET NULL"), nullable=True,
     )
+    picked_at = Column(DateTime(timezone=True), nullable=True)
+    picked_by_user_id = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
@@ -2024,6 +2039,8 @@ class ShipmentDocument(Base):
         nullable=True,
         unique=True,
     )
+    # Когда по импортной реализации списаны остатки (проведение из Диадока).
+    stock_applied_at = Column(DateTime(timezone=True), nullable=True)
     # Когда документу присвоен порядковый номер собственной серии. После
     # этого номер не меняется ни при повторном проведении, ни ответом УНФ.
     number_assigned_at = Column(DateTime(timezone=True), nullable=True)
@@ -2145,6 +2162,9 @@ class ShipmentDocumentItem(Base):
     import_country_name = Column(String(120), nullable=True)
     import_marking_codes = Column(JSON, nullable=True)
     import_vat_amount = Column(DECIMAL(14, 2), nullable=True)
+    # Сколько из строки не удалось списать со склада (недостача при проведении
+    # импортной реализации). Остаток по строке дописывается, когда товар придёт.
+    shortage_quantity = Column(Integer, nullable=False, default=0, server_default="0")
 
     document = relationship("ShipmentDocument", back_populates="items", lazy="noload")
     autopart = relationship("AutoPart", lazy="joined")

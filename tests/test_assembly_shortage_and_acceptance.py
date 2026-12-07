@@ -24,9 +24,10 @@ from dz_fastapi.services.auth import get_password_hash
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("printed", [False, True])
 async def test_own_stock_shortage_rejects_rest_and_creates_inventory(
     async_client, test_session, created_customers, created_autopart,
-    created_storage,
+    created_storage, printed,
 ):
     order = CustomerOrder(
         customer_id=created_customers[0].id, status="PROCESSED",
@@ -57,6 +58,19 @@ async def test_own_stock_shortage_rejects_rest_and_creates_inventory(
     autopart_id = created_autopart.id
     item_id, stock_item_id, order_id = item.id, stock_item.id, order.id
 
+    extra = {}
+    if printed:
+        test_session.add(User(id=1, email="picker@example.com", password_hash="unused",
+                              role=UserRole.MANAGER, status=UserStatus.ACTIVE))
+        await test_session.commit()
+        labels = await async_client.post(
+            "/customer-orders/assembly/own-labels/print",
+            json={"stock_item_ids": [stock_item_id], "per_unit": True},
+        )
+        assert [label["quantity"] for label in labels.json()] == [1, 1, 1]
+        extra = {"storage_location_id": created_storage.id,
+                 "pending_label_ids": [label["id"] for label in labels.json()]}
+
     too_many = await async_client.post(
         f"/customer-orders/assembly/own-stock/{stock_item_id}/shortage",
         json={"found_quantity": 4},
@@ -65,13 +79,23 @@ async def test_own_stock_shortage_rejects_rest_and_creates_inventory(
 
     done = await async_client.post(
         f"/customer-orders/assembly/own-stock/{stock_item_id}/shortage",
-        json={"found_quantity": 1, "comment": "пустая ячейка"},
+        json={"found_quantity": 1, "comment": "пустая ячейка", **extra},
     )
     assert done.status_code == 200, done.text
     data = done.json()
     assert data["rejected_quantity"] == 2
     assert data["found"] == 1
     assert data["location"] == storage_name
+    if printed:
+        root = "/customer-orders/assembly/own-labels"
+        remaining = (await async_client.get(root, params={"stock_item_id": stock_item_id})).json()
+        assert len(remaining) == 1 and remaining[0]["quantity"] == 1
+        new_id = remaining[0]["id"]
+        assert new_id not in extra["pending_label_ids"]
+        assert remaining[0]["print_count"] == 0
+        assert (await async_client.post(f"{root}/{new_id}/reprint")).status_code == 200
+        result = await async_client.post(f"{root}/confirm", json={"label_ids": [new_id]})
+        assert result.json()["quantity"] == 1
 
     test_session.expire_all()
     refreshed = await test_session.get(CustomerOrderItem, item_id)

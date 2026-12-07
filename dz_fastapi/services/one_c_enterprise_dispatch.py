@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from sqlalchemy import and_, case, exists, func, select, text
+from sqlalchemy import and_, case, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -24,16 +24,17 @@ from dz_fastapi.models.inventory import (
     ReturnFromCustomer,
     ReturnToSupplier,
     ShipmentDocument,
-    ShipmentDocumentStatus,
     StockDocument,
     StockDocumentItem,
     StockLot,
     StockMovement,
 )
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
+from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
 from dz_fastapi.models.partner import (
     CUSTOMER_ORDER_STATUS,
     SUPPLIER_ORDER_STATUS,
+    ClientContract,
     Customer,
     CustomerOrder,
     Provider,
@@ -43,8 +44,19 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.models.settings import CompanyProfile
+from dz_fastapi.services.diadoc_shipment_posting import (
+    exchangeable_shipment,
+    is_exchangeable_shipment,
+)
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status, send_body_message
 from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, event_body_objects
+from dz_fastapi.services.one_c_mapping_check import (
+    check_payload,
+    check_purchase_cost,
+    format_errors,
+    summarize,
+)
+from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
 from dz_fastapi.services.one_c_outbox import (
     ENTITY_CUSTOMER_ORDER,
     ENTITY_CUSTOMER_RETURN,
@@ -62,6 +74,11 @@ from dz_fastapi.services.one_c_outbox import (
     build_stock_document_snapshot,
     build_supplier_order_snapshot,
     enqueue_one_c_event,
+    event_can_be_rebuilt,
+)
+from dz_fastapi.services.one_c_production_dependencies import (
+    outstanding_production_dependencies,
+    production_wait_reason,
 )
 
 logger = logging.getLogger("dz_fastapi")
@@ -182,6 +199,24 @@ async def set_config(
         elif mode == "new":
             last_id = await session.scalar(select(func.max(OneCExchangeEvent.id))) or 0
             config.first_event_id = last_id + 1
+            if send_stock_documents:
+                # Неотправленные начальные остатки должны уйти первыми.
+                pending_opening = await session.scalar(
+                    select(func.min(OneCExchangeEvent.id))
+                    .join(
+                        StockDocument,
+                        and_(
+                            StockDocument.id == OneCExchangeEvent.entity_id,
+                            OneCExchangeEvent.entity_type == ENTITY_STOCK_DOCUMENT,
+                        ),
+                    )
+                    .where(
+                        StockDocument.reason == OPENING_REASON,
+                        OneCExchangeEvent.ed_message_no.is_(None),
+                    )
+                )
+                if pending_opening:
+                    config.first_event_id = min(config.first_event_id, pending_opening)
         elif config.first_event_id is None:
             last_id = await session.scalar(select(func.max(OneCExchangeEvent.id))) or 0
             config.first_event_id = last_id + 1
@@ -250,17 +285,59 @@ async def reconcile_transport(
     return changed
 
 
-async def _company(session: AsyncSession) -> dict[str, Any]:
-    profile = (await session.execute(select(CompanyProfile))).scalars().first()
-    if profile is None:
-        raise ValueError("Не заполнены реквизиты организации")
+def _company_payload(profile: CompanyProfile) -> dict[str, Any]:
     return {
         "short_name": profile.short_name,
         "full_name": profile.full_name,
         "inn": profile.inn,
         "kpp": profile.kpp,
         "is_individual_entrepreneur": profile.is_individual_entrepreneur,
+        "vat_payer": profile.vat_payer,
     }
+
+
+async def _company(session: AsyncSession, profile_id: int | None = None) -> dict[str, Any]:
+    """Реквизиты организации: основной или дополнительной (ИП продавца Ozon)."""
+    query = select(CompanyProfile)
+    if profile_id is None:
+        query = query.where(CompanyProfile.ozon_account_id.is_(None))
+    else:
+        query = query.where(CompanyProfile.id == profile_id)
+    profile = (await session.execute(query.order_by(CompanyProfile.id))).scalars().first()
+    if profile is None:
+        raise ValueError("Не заполнены реквизиты организации")
+    return _company_payload(profile)
+
+
+async def event_company_id(session: AsyncSession, event: OneCExchangeEvent) -> int | None:
+    """id организации документа: ИП Ozon для продаж через Ozon, иначе None (основная)."""
+    shipment_id = None
+    order_id = None
+    if event.entity_type == ENTITY_SHIPMENT:
+        shipment_id = event.entity_id
+    elif event.entity_type == ENTITY_CUSTOMER_ORDER:
+        order_id = event.entity_id
+    elif event.entity_type == ENTITY_CUSTOMER_RETURN:
+        shipment_id = await session.scalar(
+            select(ReturnFromCustomer.shipment_document_id).where(
+                ReturnFromCustomer.id == event.entity_id
+            )
+        )
+    else:
+        return None
+    link = select(OzonRecord.account_id).join(
+        OzonFulfillment, OzonFulfillment.record_id == OzonRecord.id
+    )
+    if shipment_id is not None:
+        link = link.where(OzonFulfillment.shipment_id == shipment_id)
+    else:
+        link = link.where(OzonFulfillment.order_id == order_id)
+    account = await session.scalar(link.limit(1))
+    if account is None:
+        return None
+    return await session.scalar(
+        select(CompanyProfile.id).where(CompanyProfile.ozon_account_id == account)
+    )
 
 
 async def _shipment_payload(
@@ -270,6 +347,12 @@ async def _shipment_payload(
 ) -> dict:
     """Реализация с текущим договором клиента и ссылкой на его заказ в УНФ."""
     payload = dict(event.payload)
+    if shipment.source_diadoc_document_id is not None:
+        if shipment.import_review:
+            raise ValueError("В реализации есть несопоставленные строки УПД")
+        # Старые pending-события не содержат фактических кодов из складских списаний.
+        if event_can_be_rebuilt(event):
+            payload = await build_shipment_snapshot(session, shipment.id)
     if shipment.number_assigned_at is not None:
         payload["accounting_number"] = shipment.doc_number
     party = dict(payload.get("customer") or {})
@@ -338,12 +421,35 @@ async def _current_payload(
                     "проверьте авто-черновик и исходное письмо"
                 )
         party = event.payload.get("provider") or {}
-        provider = await session.get(Provider, party.get("id")) if party.get("id") else None
+        provider = await session.get(Provider, receipt.provider_id) if receipt.provider_id else None
         if provider is None:
             raise ValueError("Поставщик поступления не найден")
-        if ensure_provider_contract(provider):
-            session.add(provider)
-            await session.flush()
+        if receipt.contract_id is not None:
+            contract = await session.get(ClientContract, receipt.contract_id)
+            if contract is None or contract.client_id != provider.id or contract.role != "supplier":
+                raise ValueError(f"В поступлении №{receipt.id} указан договор другого контрагента")
+            matches_main = (
+                contract.number == provider.one_c_contract_number
+                and contract.contract_date == provider.one_c_contract_date
+            )
+            contract_data = {
+                "id": contract.id,
+                "name": contract.name or contract.label,
+                "number": contract.number,
+                "date": contract.contract_date,
+                "guid": contract.one_c_guid
+                or (provider.one_c_contract_guid if matches_main else None),
+            }
+        else:
+            if ensure_provider_contract(provider):
+                session.add(provider)
+                await session.flush()
+            contract_data = {
+                "name": provider.one_c_contract_name,
+                "number": provider.one_c_contract_number,
+                "date": provider.one_c_contract_date,
+                "guid": provider.one_c_contract_guid,
+            }
         if repair_receipt:
             from dz_fastapi.services.inventory_stock import ensure_posted_receipt_stock
 
@@ -354,19 +460,14 @@ async def _current_payload(
             **current,
             "provider": {
                 **(current.get("provider") or party),
-                "one_c_contract": {
-                    "name": provider.one_c_contract_name,
-                    "number": provider.one_c_contract_number,
-                    "date": provider.one_c_contract_date,
-                    "guid": provider.one_c_contract_guid,
-                },
+                "one_c_contract": contract_data,
             },
         }
     if event.entity_type == ENTITY_SHIPMENT:
         shipment = await session.get(ShipmentDocument, event.entity_id)
         if shipment is None:
             raise ValueError("Реализация удалена")
-        if event.event_type == EVENT_POSTED and shipment.status != ShipmentDocumentStatus.POSTED:
+        if event.event_type == EVENT_POSTED and not is_exchangeable_shipment(shipment):
             raise ValueError("Реализация больше не проведена")
         if event.event_type == EVENT_CANCELLED:
             return event.payload
@@ -380,7 +481,27 @@ async def _current_payload(
             CUSTOMER_ORDER_STATUS.SENT,
         }:
             raise ValueError("Заказ клиента не готов к передаче в УНФ")
-        return event.payload
+        customer = await session.get(Customer, order.customer_id)
+        if customer is None:
+            raise ValueError(f"Покупатель заказа №{order.id} не найден")
+        if not (
+            customer.one_c_contract_guid
+            or customer.one_c_contract_name
+            or customer.one_c_contract_number
+        ):
+            raise ValueError(f"У покупателя заказа №{order.id} не задан основной договор для УНФ")
+        return {
+            **event.payload,
+            "customer": {
+                **event.payload["customer"],
+                "one_c_contract": {
+                    "name": customer.one_c_contract_name,
+                    "number": customer.one_c_contract_number,
+                    "date": customer.one_c_contract_date,
+                    "guid": customer.one_c_contract_guid,
+                },
+            },
+        }
     if event.entity_type == ENTITY_SUPPLIER_ORDER:
         if event.event_type == EVENT_CANCELLED:
             return event.payload
@@ -417,6 +538,10 @@ async def _current_payload(
             ReturnDocumentStatus.CONFIRMED,
         }:
             raise ValueError("Возврат ещё не отгружен/принят")
+        if (event.entity_type == ENTITY_CUSTOMER_RETURN
+                and document.source_kind == "ozon_fbs"
+                and document.status != ReturnDocumentStatus.CONFIRMED):
+            raise ValueError("Возврат Ozon ещё не принят на склад")
         return event.payload
     if event.entity_type == ENTITY_STOCK_DOCUMENT:
         document = await session.get(StockDocument, event.entity_id)
@@ -426,6 +551,16 @@ async def _current_payload(
             raise ValueError("Складской документ больше не проведён")
         return event.payload
     raise ValueError("Тип документа не поддерживается EnterpriseData")
+
+
+def _ready_customer_return():
+    return or_(
+        ReturnFromCustomer.status == ReturnDocumentStatus.CONFIRMED,
+        and_(
+            ReturnFromCustomer.status == ReturnDocumentStatus.SHIPPED,
+            ReturnFromCustomer.source_kind.is_distinct_from("ozon_fbs"),
+        ),
+    )
 
 
 async def current_event_payload(
@@ -485,7 +620,7 @@ async def _ensure_configured_events(
                     ReturnFromCustomer,
                     ENTITY_CUSTOMER_RETURN,
                     ReturnFromCustomer.doc_date,
-                    ReturnFromCustomer.status.in_(ready_return),
+                    _ready_customer_return(),
                     lambda current_session, document_id: build_return_snapshot(
                         current_session, return_id=document_id, to_supplier=False
                     ),
@@ -502,12 +637,21 @@ async def _ensure_configured_events(
             )
         )
     if config.send_stock_documents:
+        # Всё, что оприходовано раньше документа начальных остатков, уже в нём.
+        opening_cutoff = await session.scalar(
+            select(func.min(StockDocument.document_date)).where(
+                StockDocument.reason == OPENING_REASON
+            )
+        )
+        stock_ready = StockDocument.status == "posted"
+        if opening_cutoff is not None:
+            stock_ready = and_(stock_ready, StockDocument.document_date >= opening_cutoff)
         specs.append(
             (
                 StockDocument,
                 ENTITY_STOCK_DOCUMENT,
                 StockDocument.document_date,
-                StockDocument.status == "posted",
+                stock_ready,
                 build_stock_document_snapshot,
             )
         )
@@ -587,6 +731,7 @@ async def _ensure_configured_events(
                 OneCExchangeEvent.entity_type == entity_type,
                 OneCExchangeEvent.entity_id == model.id,
             )
+            .correlate(model)
             .scalar_subquery()
         )
         latest_is_cancelled = exists(
@@ -639,14 +784,38 @@ async def _ensure_configured_events(
     return created
 
 
-async def dispatch_next(session: AsyncSession) -> dict[str, Any]:
-    """Send one bounded message, after reconciling any prior FTP confirmation."""
+async def lock_enterprise_dispatch(session: AsyncSession) -> None:
     if session.get_bind().dialect.name == "postgresql":
         await session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"), {"key": _DISPATCH_LOCK_KEY}
         )
+
+
+def enabled_enterprise_entities(config: OneCEnterpriseConfig) -> list[str]:
+    configured = (
+        (config.send_receipts, (ENTITY_RECEIPT,)),
+        (config.send_shipments, (ENTITY_SHIPMENT,)),
+        (config.send_customer_orders, (ENTITY_CUSTOMER_ORDER,)),
+        (config.send_supplier_orders, (ENTITY_SUPPLIER_ORDER,)),
+        (config.send_returns, (ENTITY_CUSTOMER_RETURN, ENTITY_SUPPLIER_RETURN)),
+        (config.send_stock_documents, (ENTITY_STOCK_DOCUMENT,)),
+    )
+    return [entity for enabled, entities in configured if enabled for entity in entities]
+
+
+async def dispatch_next(
+    session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
+) -> dict[str, Any]:
+    """Send one bounded message, after reconciling any prior FTP confirmation."""
+    await lock_enterprise_dispatch(session)
     transport = await asyncio.to_thread(get_exchange_status)
-    reconciled = await reconcile_transport(session, transport)
+    # При замене непрочитанного сообщения его старый файл не сверяем с очередью:
+    # иначе события заново привяжутся к устаревшему файлу и пересборки не будет.
+    reconcile_view = dict(transport, pending_body=None) if replace_unread else transport
+    if skip_confirmed:
+        # Уже подтверждённый документ уходит заново: не привязываем его к старому файлу.
+        reconcile_view = dict(reconcile_view, last_confirmed_body=None)
+    reconciled = await reconcile_transport(session, reconcile_view)
     config = await session.get(OneCEnterpriseConfig, 1)
     result: dict[str, Any] = {
         "reconciled": reconciled,
@@ -660,27 +829,22 @@ async def dispatch_next(session: AsyncSession) -> dict[str, Any]:
     if transport["incoming_files"]:
         result["note"] = "Сначала нужно обработать входящее сообщение УНФ"
         return result
-    if transport["pending_body"]:
+    if transport["pending_body"] and not replace_unread:
         result["note"] = "Ожидаем чтения предыдущего сообщения УНФ"
         return result
-    entity_types = []
-    if config.send_receipts:
-        entity_types.append(ENTITY_RECEIPT)
-    if config.send_shipments:
-        entity_types.append(ENTITY_SHIPMENT)
-    if config.send_customer_orders:
-        entity_types.append(ENTITY_CUSTOMER_ORDER)
-    if config.send_supplier_orders:
-        entity_types.append(ENTITY_SUPPLIER_ORDER)
-    if config.send_returns:
-        entity_types.extend((ENTITY_CUSTOMER_RETURN, ENTITY_SUPPLIER_RETURN))
-    if config.send_stock_documents:
-        entity_types.append(ENTITY_STOCK_DOCUMENT)
+    entity_types = enabled_enterprise_entities(config)
     if not entity_types:
         result["note"] = "Не выбран ни один тип документа"
         return result
 
     batch_size = min(max(config.batch_size or 1, 1), _MAX_BATCH_SIZE)
+    dependencies = outstanding_production_dependencies()
+    waiting_for_production = exists(
+        select(1).where(
+            dependencies.c.entity_type == OneCExchangeEvent.entity_type,
+            dependencies.c.entity_id == OneCExchangeEvent.entity_id,
+        )
+    )
     candidates = (
         (
             await session.execute(
@@ -692,6 +856,7 @@ async def dispatch_next(session: AsyncSession) -> dict[str, Any]:
                     OneCExchangeEvent.ed_message_no.is_(None),
                     OneCExchangeEvent.ed_last_error.is_(None),
                     OneCExchangeEvent.ed_excluded_at.is_(None),
+                    or_(OneCExchangeEvent.event_type != EVENT_POSTED, ~waiting_for_production),
                 )
                 .order_by(
                     OneCExchangeEvent.payload["document_date"].as_string(),
@@ -699,16 +864,38 @@ async def dispatch_next(session: AsyncSession) -> dict[str, Any]:
                     OneCExchangeEvent.id,
                 )
                 .limit(_MAX_CANDIDATE_SCAN)
+                .with_for_update(of=OneCExchangeEvent, skip_locked=True)
             )
         )
         .scalars()
         .all()
     )
     if not candidates:
-        result["note"] = "Документов для отправки нет"
+        blocked = await session.scalar(
+            select(OneCExchangeEvent.id)
+            .where(
+                OneCExchangeEvent.id >= (config.first_event_id or 1),
+                OneCExchangeEvent.entity_type.in_(entity_types),
+                OneCExchangeEvent.event_type == EVENT_POSTED,
+                OneCExchangeEvent.ed_message_no.is_(None),
+                OneCExchangeEvent.ed_excluded_at.is_(None),
+                waiting_for_production,
+            )
+            .limit(1)
+        )
+        result["note"] = (
+            "Ожидается подтверждение проведения документов выпуска в УНФ"
+            if blocked else "Документов для отправки нет"
+        )
         return result
+    # В одно сообщение попадают документы одной организации: следующие уйдут отдельным.
+    company_ids = {event.id: await event_company_id(session, event) for event in candidates}
+    batch_company_id = company_ids[candidates[0].id]
+    candidates = [event for event in candidates if company_ids[event.id] == batch_company_id]
     try:
-        company = await _company(session)
+        company = await (
+            _company(session) if batch_company_id is None else _company(session, batch_company_id)
+        )
     except ValueError as exc:
         result["note"] = str(exc)
         return result
@@ -717,11 +904,18 @@ async def dispatch_next(session: AsyncSession) -> dict[str, Any]:
     seen_references: set[tuple[str, str | bytes]] = set()
     events: list[OneCExchangeEvent] = []
     blocked_event_ids: list[int] = []
+    # A full replay (including a resumed replay) must not create stock for old receipts.
+    repair_receipt = config.activation_mode != "history" and config.first_event_id != 1
     for event in candidates:
         if len(events) >= batch_size:
             break
         try:
-            payload = await _current_payload(session, event)
+            payload = await _current_payload(session, event, repair_receipt=repair_receipt)
+            problems = check_payload(event.entity_type, event.event_type, payload, company)
+            problems += await check_purchase_cost(session, event.entity_type, payload)
+            blocking = format_errors(problems)
+            if blocking:
+                raise ValueError(blocking)
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
         except (KeyError, TypeError, ValueError) as exc:
             event.ed_last_error = str(exc)
@@ -758,6 +952,7 @@ async def dispatch_next(session: AsyncSession) -> dict[str, Any]:
             send_body_message,
             references + documents,
             description=description,
+            **({"replace_unread": True} if replace_unread else {}),
         )
     except (KeyError, TypeError, ValueError) as exc:
         result["note"] = str(exc)
@@ -805,7 +1000,7 @@ async def history_audit(session: AsyncSession) -> dict[str, Any]:
                 func.count(ShipmentDocument.id),
                 func.min(ShipmentDocument.doc_date),
                 func.max(ShipmentDocument.doc_date),
-            ).where(ShipmentDocument.status == ShipmentDocumentStatus.POSTED)
+            ).where(exchangeable_shipment())
         )
     ).one()
 
@@ -859,9 +1054,7 @@ async def history_audit(session: AsyncSession) -> dict[str, Any]:
             ReturnFromCustomer,
             entity_type=ENTITY_CUSTOMER_RETURN,
             date_field=ReturnFromCustomer.doc_date,
-            ready_filter=ReturnFromCustomer.status.in_(
-                (ReturnDocumentStatus.SHIPPED, ReturnDocumentStatus.CONFIRMED)
-            ),
+            ready_filter=_ready_customer_return(),
         ),
         "supplier_returns": await _document_stats(
             ReturnToSupplier,
@@ -887,7 +1080,7 @@ async def history_audit(session: AsyncSession) -> dict[str, Any]:
         select(func.count(ShipmentDocument.id))
         .outerjoin(OneCExchangeEvent, shipment_events)
         .where(
-            ShipmentDocument.status == ShipmentDocumentStatus.POSTED,
+            exchangeable_shipment(),
             OneCExchangeEvent.id.is_(None),
         )
     )
@@ -1232,7 +1425,7 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
         posted_filter = (
             model.posted_at.is_not(None)
             if entity_type == ENTITY_RECEIPT
-            else model.status == ShipmentDocumentStatus.POSTED
+            else exchangeable_shipment()
         )
         ids = (
             (
@@ -1282,12 +1475,7 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
             ReturnFromCustomer,
             ENTITY_CUSTOMER_RETURN,
             ReturnFromCustomer.doc_date,
-            ReturnFromCustomer.status.in_(
-                (
-                    ReturnDocumentStatus.SHIPPED,
-                    ReturnDocumentStatus.CONFIRMED,
-                )
-            ),
+            _ready_customer_return(),
             lambda current_session, document_id: build_return_snapshot(
                 current_session, return_id=document_id, to_supplier=False
             ),
@@ -1346,3 +1534,101 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
             )
             created.append(event.id)
     return {"created_event_ids": created, "count": len(created)}
+
+
+async def resend_unread_event(
+    session: AsyncSession, event_id: int, *, as_new_message: bool = False
+) -> dict[str, Any]:
+    """Повторно собрать и отправить сообщение, которое УНФ не смогла прочитать.
+
+    Нужно после исправления формата документа: номер сообщения сохраняется,
+    файл обмена заменяется свежим. С ``as_new_message`` уже подтверждённый
+    документ уходит новым сообщением с очередным номером: УНФ обновит его
+    по тому же идентификатору (например, после исправления цен).
+    """
+    await lock_enterprise_dispatch(session)
+    event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
+    if event is None:
+        raise LookupError("Событие не найдено")
+    if event.ed_message_no is None:
+        raise ValueError("Событие ещё не отправлялось")
+    if reason := await production_wait_reason(session, event):
+        raise ValueError(reason)
+    transport = await asyncio.to_thread(get_exchange_status)
+    confirmed = int(event.ed_message_no) <= int(transport.get("peer_confirmed_our_no") or 0)
+    if confirmed and not as_new_message:
+        raise ValueError("УНФ уже подтвердила чтение этого сообщения")
+    event.ed_message_no = None
+    event.ed_sent_at = None
+    event.ed_last_error = None
+    if confirmed:
+        event.ed_transport_confirmed_at = None
+    await session.flush()
+    return await dispatch_next(
+        session, replace_unread=not confirmed, skip_confirmed=confirmed
+    )
+
+
+async def mapping_report(session: AsyncSession, event: OneCExchangeEvent) -> dict[str, Any]:
+    """Все проблемы сопоставления события: что УНФ не примет и по какому полю."""
+    company_id = await event_company_id(session, event)
+    try:
+        company = await (_company(session) if company_id is None else _company(session, company_id))
+        payload = await _current_payload(session, event, repair_receipt=False)
+    except (KeyError, TypeError, ValueError, LookupError) as exc:
+        return {
+            "event_id": event.id,
+            "entity_type": event.entity_type,
+            "entity_id": event.entity_id,
+            **summarize(
+                [
+                    {
+                        "severity": "error",
+                        "field": "document",
+                        "field_title": "Документ",
+                        "message": str(exc),
+                        "line": None,
+                        "document": event.entity_id,
+                    }
+                ]
+            ),
+        }
+    problems = check_payload(event.entity_type, event.event_type, payload, company)
+    problems += await check_purchase_cost(session, event.entity_type, payload)
+    return {
+        "event_id": event.id,
+        "entity_type": event.entity_type,
+        "entity_id": event.entity_id,
+        "document_number": payload.get("document_number"),
+        **summarize(problems),
+    }
+
+
+async def pending_mapping_reports(session: AsyncSession, *, limit: int = 50) -> dict[str, Any]:
+    """Отчёт по документам, которые ещё не ушли в УНФ: только с проблемами."""
+    config = await session.get(OneCEnterpriseConfig, 1)
+    entity_types = enabled_enterprise_entities(config) if config else []
+    events = (
+        (
+            await session.execute(
+                select(OneCExchangeEvent)
+                .where(
+                    OneCExchangeEvent.entity_type.in_(entity_types),
+                    OneCExchangeEvent.event_type.in_((EVENT_POSTED, EVENT_CANCELLED)),
+                    OneCExchangeEvent.ed_message_no.is_(None),
+                    OneCExchangeEvent.ed_excluded_at.is_(None),
+                )
+                .order_by(OneCExchangeEvent.id)
+                .limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    reports = [await mapping_report(session, event) for event in events]
+    with_problems = [report for report in reports if report["problems"]]
+    return {
+        "checked": len(reports),
+        "with_errors": sum(1 for report in reports if not report["ok"]),
+        "items": with_problems,
+    }

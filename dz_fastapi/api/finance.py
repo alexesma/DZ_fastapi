@@ -937,11 +937,19 @@ async def delete_bank_statement(
     stmt_id: int,
     session: AsyncSession = Depends(get_session),
 ):
-    from dz_fastapi.models.finance import BankStatement
+    from dz_fastapi.models.finance import BankStatement, BankTransaction
+    from dz_fastapi.models.ozon import OzonPayoutLink
 
     stmt = await session.get(BankStatement, stmt_id)
     if not stmt:
         raise HTTPException(status_code=404, detail="Выписка не найдена")
+    if await session.scalar(
+        select(OzonPayoutLink.id)
+        .join(BankTransaction, BankTransaction.id == OzonPayoutLink.transaction_id)
+        .where(BankTransaction.statement_id == stmt_id)
+        .limit(1)
+    ):
+        raise HTTPException(status_code=409, detail="С выпиской сверена выплата Ozon")
     await session.delete(stmt)
     await session.commit()
 

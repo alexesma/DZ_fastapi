@@ -530,6 +530,18 @@ async def process_diadoc_incoming_document(
         document.status = "registered"
     session.add(document)
     await session.commit()
+    try:
+        from dz_fastapi.services.client_contracts import attach_contract_to_receipts
+
+        await attach_contract_to_receipts(
+            session,
+            provider_id=target_provider_id,
+            file_path=document.local_file_path,
+            receipt_ids=[int(r) for r in (result.get("receipt_ids") or [])],
+        )
+    except Exception:  # договор вспомогательный: обработку документа не ломаем
+        await session.rollback()
+        logger.exception("Не удалось привязать договор к поступлению документа %s", document.id)
     return result
 
 

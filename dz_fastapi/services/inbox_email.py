@@ -39,6 +39,8 @@ from typing import Dict, List, Optional, Tuple
 import aiofiles
 from imap_tools import AND, MailboxLoginError
 
+import dz_fastapi.core.imap_patch  # noqa: F401  (чтение больших писем по IMAP)
+
 try:
     from imap_tools.errors import MailboxFolderSelectError
 except ImportError:

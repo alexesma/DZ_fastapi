@@ -804,30 +804,18 @@ async def start_production_wave(
     return await get_production_wave(session, wave_id)
 
 
-async def complete_production_wave(
+async def _consume_wave_items(
     session: AsyncSession,
-    *,
-    wave_id: int,
-    user_id: int,
-) -> ProductionWave:
-    wave = await _lock_wave(session, wave_id)
-    if wave.status != ProductionWaveStatus.IN_PROGRESS:
-        raise ValueError("Завершить можно только запущенную волну")
-    warehouse = await session.get(Warehouse, wave.warehouse_id)
-    location = await ensure_production_location(session, warehouse)
-    items = (
-        (
-            await session.execute(
-                select(ProductionWaveItem)
-                .where(ProductionWaveItem.wave_id == wave_id)
-                .options(selectinload(ProductionWaveItem.allocations))
-                .order_by(ProductionWaveItem.id)
-            )
-        )
-        .scalars()
-        .unique()
-        .all()
-    )
+    wave: ProductionWave,
+    items: list[ProductionWaveItem],
+    warehouse: Warehouse,
+    location: StorageLocation,
+):
+    """Списывает материалы по аллокациям и оприходует готовую продукцию.
+
+    Общая часть завершения волны и «выпуска по факту» (при реализации).
+    Возвращает время выпуска.
+    """
     allocations = [allocation for item in items for allocation in item.allocations]
     lot_ids = sorted({allocation.stock_lot_id for allocation in allocations})
     locked_lot_ids = (
@@ -950,6 +938,34 @@ async def complete_production_wave(
             allocation.consumed_quantity = quantity
             allocation.consumed_at = timestamp
         item.produced_quantity = item.planned_quantity
+    return timestamp
+
+
+async def complete_production_wave(
+    session: AsyncSession,
+    *,
+    wave_id: int,
+    user_id: int,
+) -> ProductionWave:
+    wave = await _lock_wave(session, wave_id)
+    if wave.status != ProductionWaveStatus.IN_PROGRESS:
+        raise ValueError("Завершить можно только запущенную волну")
+    warehouse = await session.get(Warehouse, wave.warehouse_id)
+    location = await ensure_production_location(session, warehouse)
+    items = (
+        (
+            await session.execute(
+                select(ProductionWaveItem)
+                .where(ProductionWaveItem.wave_id == wave_id)
+                .options(selectinload(ProductionWaveItem.allocations))
+                .order_by(ProductionWaveItem.id)
+            )
+        )
+        .scalars()
+        .unique()
+        .all()
+    )
+    timestamp = await _consume_wave_items(session, wave, items, warehouse, location)
 
     wave.status = ProductionWaveStatus.COMPLETED
     wave.total_produced_quantity = wave.total_planned_quantity

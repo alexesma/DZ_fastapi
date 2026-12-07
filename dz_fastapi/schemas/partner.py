@@ -2,13 +2,28 @@ import re
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from dz_fastapi.models.inventory import StockLotRole
 from dz_fastapi.schemas.autopart import AutoPartPricelist, AutoPartResponse
+from dz_fastapi.services.dispatch_calendar import DispatchCalendar
+
+
+def _split_order_emails(value):
+    """Адреса, записанные в одном элементе через запятую или «;», разбиваем на отдельные."""
+    if value is None or not isinstance(value, (list, tuple)):
+        return value
+    result: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            parts = [part.strip() for part in re.split(r"[,;\s]+", item) if part.strip()]
+            result.extend(parts)
+        else:
+            result.append(item)
+    return result
 
 
 class TypePrices(str, Enum):
@@ -263,6 +278,8 @@ class ProviderUpdate(BaseModel):
 
 
 class CustomerBase(ClientBase):
+    order_reply_mode: Optional[Literal["standard", "received", "manual"]] = None
+    dispatch_calendar: Optional[DispatchCalendar] = None
     legal_name: Optional[str] = Field(default=None, max_length=512)
     one_c_contract_name: Optional[str] = Field(default=None, max_length=255)
     one_c_contract_number: Optional[str] = Field(default=None, max_length=100)
@@ -692,6 +709,8 @@ class CustomerPriceListResponseShort(BaseModel):
 
 
 class CustomerResponseShort(BaseModel):
+    order_reply_mode: Optional[Literal["standard", "received", "manual"]] = None
+    dispatch_calendar: Optional[DispatchCalendar] = None
     id: int
     name: str
     legal_name: Optional[str] = None
@@ -803,6 +822,11 @@ class ProviderPriceListConfigBase(BaseModel):
     order_email_subject: Optional[str] = Field(default=None, max_length=255)
     order_email_to: Optional[str] = Field(default=None, max_length=500)
     order_emails: List[EmailStr] = Field(default_factory=list)
+
+    @field_validator("order_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value):
+        return _split_order_emails(value)
     min_price: Optional[float] = None
     max_price: Optional[float] = None
     min_quantity: Optional[int] = None
@@ -846,6 +870,11 @@ class ProviderPriceListConfigUpdate(BaseModel):
     order_email_subject: Optional[str] = Field(default=None, max_length=255)
     order_email_to: Optional[str] = Field(default=None, max_length=500)
     order_emails: Optional[List[EmailStr]] = None
+
+    @field_validator("order_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value):
+        return _split_order_emails(value)
     min_price: Optional[float] = None
     max_price: Optional[float] = None
     min_quantity: Optional[int] = None
@@ -2019,6 +2048,11 @@ class ProviderPriceListConfigOut(BaseModel):
     order_email_subject: str | None = None
     order_email_to: str | None = None
     order_emails: List[EmailStr] = Field(default_factory=list)
+
+    @field_validator("order_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value):
+        return _split_order_emails(value)
     start_row: int
     oem_col: int
     name_col: int | None = None

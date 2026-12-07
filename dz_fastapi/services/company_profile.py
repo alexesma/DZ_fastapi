@@ -25,7 +25,10 @@ PROFILE_FIELDS = (
 
 async def get_profile_row(session: AsyncSession) -> CompanyProfile | None:
     return (await session.execute(
-        select(CompanyProfile).order_by(CompanyProfile.id).limit(1)
+        select(CompanyProfile)
+        .where(CompanyProfile.ozon_account_id.is_(None))
+        .order_by(CompanyProfile.id)
+        .limit(1)
     )).scalar_one_or_none()
 
 

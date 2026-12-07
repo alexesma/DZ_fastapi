@@ -1,6 +1,6 @@
 """Customer-order assembly and realization packing endpoints."""
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,7 +16,6 @@ from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.inventory import (
     CrossDockingLabel,
     CustomerOrderPickLabel,
-    ProductMarkingCode,
     ReserveStatus,
     ShipmentDocument,
     ShipmentDocumentItem,
@@ -28,10 +27,14 @@ from dz_fastapi.models.inventory import (
 from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
 from dz_fastapi.models.user import User, UserRole
 from dz_fastapi.services.customer_assembly import (
+    _open_customer_order_condition,
+    confirm_own_pick,
     create_realization_draft,
     list_assembly,
     list_assembly_page,
     print_own_labels,
+    realization_preview,
+    refresh_pick_status,
     report_own_stock_shortage,
     update_cross_picks_bulk,
 )
@@ -40,6 +43,7 @@ from dz_fastapi.services.customer_order_stock_switch import (
     SWITCH_KEY,
     switch_unpicked_crosses_after_receipt,
 )
+from dz_fastapi.services.dispatch_calendar import DispatchCalendar, dispatch_plan
 from dz_fastapi.services.marking_code_parse import parse_marking_code
 from dz_fastapi.services.scan_codes import find_autoparts
 from dz_fastapi.services.shipment_marking_scan import (
@@ -58,7 +62,12 @@ class Selection(BaseModel):
     order_ids: list[int] = Field(min_length=1, max_length=100)
 
 
+class RealizationSelection(Selection):
+    preview_token: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
 class ShortageReport(BaseModel):
+    pending_label_ids: list[int] = Field(default_factory=list, max_length=1000)
     found_quantity: int = Field(ge=0)
     storage_location_id: int | None = None
     comment: str | None = Field(default=None, max_length=300)
@@ -73,7 +82,12 @@ class BulkPickSelection(BaseModel):
     items: list[BulkPickRow] = Field(min_length=1, max_length=200)
 
 
+class PickSelection(BaseModel):
+    label_ids: list[int] = Field(min_length=1, max_length=1000)
+
+
 class LabelSelection(BaseModel):
+    per_unit: bool = False
     stock_item_ids: list[int] = Field(min_length=1, max_length=200)
     storage_location_id: int | None = None
 
@@ -81,6 +95,10 @@ class LabelSelection(BaseModel):
 class BoxItem(BaseModel):
     shipment_item_id: int
     quantity: int = Field(gt=0)
+
+
+class BoxTransfer(BoxItem):
+    destination_box_id: int = Field(gt=0)
 
 
 class BoxScan(BaseModel):
@@ -114,6 +132,9 @@ async def get_assembly_page(
     date_to: date | None = None,
     search: str | None = None,
     view: Literal["work", "dates"] = "work",
+    dispatch_day: date | None = None,
+    include_unscheduled: bool = False,
+    grouped: bool = False,
     page: int = 1,
     page_size: int = 50,
     session: AsyncSession = Depends(get_session),
@@ -121,7 +142,8 @@ async def get_assembly_page(
     return await list_assembly_page(
         session, customer_id=customer_id, customer_group=customer_group,
         date_from=date_from, date_to=date_to, search=search,
-        open_only=view == "work", page=max(page, 1),
+        dispatch_day=dispatch_day, include_unscheduled=include_unscheduled,
+        open_only=view == "work", grouped=grouped, page=max(page, 1),
         page_size=min(max(page_size, 1), 100),
     )
 
@@ -214,7 +236,7 @@ async def print_own_stock_labels(
 ):
     try:
         result = await print_own_labels(
-            session, payload.stock_item_ids, user.id,
+            session, payload.stock_item_ids, user.id, per_unit=payload.per_unit,
             storage_location_id=payload.storage_location_id,
         )
         await session.commit()
@@ -241,7 +263,7 @@ async def get_own_stock_labels(stock_item_id: int,
 @router.post("/own-labels/{label_id}/reprint")
 async def reprint_own_stock_label(label_id: int,
                                   session: AsyncSession = Depends(get_session)):
-    label = await session.get(CustomerOrderPickLabel, label_id)
+    label = await session.get(CustomerOrderPickLabel, label_id, with_for_update=True)
     if label is None or label.cancelled_at is not None:
         raise HTTPException(status_code=404, detail="Этикетка не найдена")
     label.print_count += 1
@@ -257,7 +279,9 @@ async def cancel_own_stock_label(label_id: int,
     initial = await session.get(CustomerOrderPickLabel, label_id)
     if initial is None:
         raise HTTPException(status_code=404, detail="Этикетка не найдена")
-    stock_item = await session.get(StockOrderItem, initial.stock_order_item_id)
+    stock_item = await session.get(
+        StockOrderItem, initial.stock_order_item_id, with_for_update=True
+    )
     customer_item = (await session.get(CustomerOrderItem, stock_item.customer_order_item_id)
                      if stock_item else None)
     if customer_item is None:
@@ -268,7 +292,7 @@ async def cancel_own_stock_label(label_id: int,
     )
     label = (await session.execute(
         select(CustomerOrderPickLabel).where(CustomerOrderPickLabel.id == label_id)
-        .with_for_update(of=CustomerOrderPickLabel)
+        .with_for_update(of=CustomerOrderPickLabel).execution_options(populate_existing=True)
     )).scalar_one_or_none()
     if label is None or label.cancelled_at is not None:
         raise HTTPException(status_code=404, detail="Этикетка не найдена")
@@ -288,8 +312,11 @@ async def cancel_own_stock_label(label_id: int,
             reserve.status = ReserveStatus.RELEASED
             reserve.released_at = now_moscow()
     row = await session.get(StockOrderItem, label.stock_order_item_id)
-    if row:
+    if row and label.picked_at:
         row.picked_quantity = max(0, int(row.picked_quantity or 0) - int(label.quantity))
+        if not row.picked_quantity:
+            row.picked_at = row.picked_by_user_id = None
+        await refresh_pick_status(session, {row.stock_order_id})
     await session.commit()
     return {"cancelled": True}
 
@@ -300,42 +327,32 @@ async def preview_realization(
     session: AsyncSession = Depends(get_session),
 ):
     ids = sorted(set(payload.order_ids))
-    orders = await list_assembly(session, order_ids=ids, limit=len(ids))
+    orders = (await session.scalars(
+        select(CustomerOrder).where(
+            CustomerOrder.id.in_(ids), CustomerOrder.deleted_at.is_(None)
+        )
+    )).all()
     if len(orders) != len(ids):
         raise HTTPException(status_code=404, detail="Один из заказов не найден")
-    if len({order["customer_id"] for order in orders}) != 1:
+    if len({order.customer_id for order in orders}) != 1:
         raise HTTPException(status_code=409, detail="Выберите заказы одного клиента")
-    lines = []
-    for order in orders:
-        for item in order["items"]:
-            shippable = int(item["ordered"])
-            committed = int(item["committed"])
-            ready = int(item["ready"])
-            if shippable <= 0:
-                continue
-            lines.append({
-                "order_id": order["id"], "item_id": item["id"],
-                "order_number": order["number"],
-                "brand": item["brand"], "oem": item["oem"],
-                "ordered": shippable, "committed": committed,
-                "ready": ready,
-                "remaining_after_draft": max(0, shippable - committed - ready),
-            })
-    return {
-        "customer_name": orders[0]["customer_name"],
-        "orders": len(orders), "lines": lines,
-        "ready_total": sum(row["ready"] for row in lines),
-        "remaining_total": sum(row["remaining_after_draft"] for row in lines),
-    }
+    if any(order.external_source == "ozon" for order in orders):
+        raise HTTPException(
+            status_code=409, detail="Создайте реализацию по отправлению в разделе Ozon Seller"
+        )
+    assembly = await list_assembly(session, order_ids=ids, limit=len(ids))
+    return await realization_preview(session, orders, assembly)
 
 
 @router.post("/realizations", status_code=201)
 async def create_assembly_realization(
-    payload: Selection,
+    payload: RealizationSelection,
     session: AsyncSession = Depends(get_session),
 ):
     try:
-        doc = await create_realization_draft(session, payload.order_ids)
+        doc = await create_realization_draft(
+            session, payload.order_ids, preview_token=payload.preview_token,
+        )
         await session.commit()
         return {"id": doc.id, "doc_number": doc.doc_number}
     except ValueError as exc:
@@ -352,6 +369,14 @@ async def _draft(session: AsyncSession, document_id: int):
         raise HTTPException(status_code=404, detail="Черновик комплектации не найден")
     if doc.status != ShipmentDocumentStatus.DRAFT:
         raise HTTPException(status_code=409, detail="Редактировать можно только черновик")
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    pending = await session.scalar(select(OzonFulfillment.id).where(
+        OzonFulfillment.shipment_id == doc.id,
+        OzonFulfillment.assembly_state.in_(("pending", "marks_pending")),
+    ))
+    if pending:
+        raise HTTPException(status_code=409, detail="Сборка уже передана в Ozon")
     return doc
 
 
@@ -442,6 +467,51 @@ async def update_box(document_id: int, box_id: int, payload: BoxContents,
     return _box_out(box)
 
 
+@router.post("/realizations/{document_id}/boxes/{box_id}/transfer", status_code=204)
+async def transfer_box_item(
+    document_id: int, box_id: int, payload: BoxTransfer,
+    session: AsyncSession = Depends(get_session),
+):
+    await _draft(session, document_id)
+    if box_id == payload.destination_box_id:
+        raise HTTPException(status_code=400, detail="Выберите другую коробку")
+    boxes = {
+        box.id: box for box in await session.scalars(
+            select(ShipmentPackage).where(
+                ShipmentPackage.document_id == document_id,
+                ShipmentPackage.id.in_([box_id, payload.destination_box_id]),
+            ).options(selectinload(ShipmentPackage.items))
+        )
+    }
+    if len(boxes) != 2:
+        raise HTTPException(status_code=404, detail="Коробка не найдена в реализации")
+    origin = boxes[box_id]
+    destination = boxes[payload.destination_box_id]
+    if origin.sealed_at or destination.sealed_at:
+        raise HTTPException(status_code=409, detail="Откройте обе коробки для переноса")
+    source_row = next(
+        (row for row in origin.items if row.shipment_item_id == payload.shipment_item_id), None
+    )
+    if source_row is None or source_row.quantity < payload.quantity:
+        raise HTTPException(status_code=409, detail="В коробке недостаточно товара для переноса")
+    target_row = next(
+        (row for row in destination.items if row.shipment_item_id == payload.shipment_item_id),
+        None,
+    )
+    if source_row.quantity == payload.quantity:
+        await session.delete(source_row)
+    else:
+        source_row.quantity -= payload.quantity
+    if target_row is None:
+        session.add(ShipmentPackageItem(
+            package_id=destination.id, shipment_item_id=payload.shipment_item_id,
+            quantity=payload.quantity,
+        ))
+    else:
+        target_row.quantity += payload.quantity
+    await session.commit()
+
+
 @router.post("/realizations/{document_id}/boxes/{box_id}/scan")
 async def scan_into_box(document_id: int, box_id: int, payload: BoxScan,
                         session: AsyncSession = Depends(get_session),
@@ -456,10 +526,7 @@ async def scan_into_box(document_id: int, box_id: int, payload: BoxScan,
     # Код маркировки из нашего учёта закрепляем за отгрузкой: в УПД уйдёт
     # код именно той штуки, что легла в коробку.
     marking_item_id = None
-    parsed = parse_marking_code(code)
-    if parsed is not None and (await session.execute(
-        select(ProductMarkingCode.id).where(ProductMarkingCode.code == parsed.ki)
-    )).scalar_one_or_none() is not None:
+    if parse_marking_code(code) is not None:
         document = (await session.execute(
             select(ShipmentDocument).where(ShipmentDocument.id == document_id)
             .options(selectinload(ShipmentDocument.items))
@@ -521,8 +588,10 @@ async def scan_into_box(document_id: int, box_id: int, payload: BoxScan,
     target = next((row for row in matches
                    if placed.get(row.id, 0) < row.quantity), None)
     if target is None and marking_item_id is not None:
-        # Позиция уже разложена (например, по этикетке): штуку не добавляем,
-        # но код маркировки за отгрузкой закреплён.
+        if not any(row.shipment_item_id == marking_item_id for row in box.items):
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="Эта позиция разложена в других коробках")
+        # Позиция уже разложена по этикетке, её количество не меняется.
         await session.refresh(box, ["items"])
         await session.commit()
         return {"box": _box_out(box), "shipment_item_id": marking_item_id,
@@ -614,7 +683,7 @@ async def report_own_stock_shortage_endpoint(
     try:
         result = await report_own_stock_shortage(
             session, stock_item_id=stock_item_id,
-            found_quantity=payload.found_quantity,
+            found_quantity=payload.found_quantity, pending_label_ids=payload.pending_label_ids,
             storage_location_id=payload.storage_location_id,
             comment=payload.comment, user_id=user.id,
         )
@@ -658,3 +727,60 @@ async def report_own_stock_shortage_endpoint(
     except Exception:  # noqa: BLE001
         await session.rollback()
     return result
+
+
+class MoveDispatch(BaseModel):
+    current_day: date
+    action: Literal["next", "reset"]
+
+
+@router.post("/dispatch/{order_id}")
+async def move_dispatch(
+    order_id: int, data: MoveDispatch, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    if user.role not in (UserRole.ADMIN, UserRole.MANAGER):
+        raise HTTPException(403, "Перенос доступен менеджеру или администратору")
+    order = await session.scalar(
+        select(CustomerOrder)
+        .options(selectinload(CustomerOrder.customer))
+        .where(CustomerOrder.id == order_id, CustomerOrder.deleted_at.is_(None),
+               _open_customer_order_condition())
+        .with_for_update(of=CustomerOrder)
+    )
+    if not order:
+        raise HTTPException(409, "Нет открытого заказа с доступным количеством")
+    raw = order.customer.dispatch_calendar
+    current = dispatch_plan(raw, order.received_at, order.dispatch_override)
+    if not current or current["day"] != data.current_day:
+        raise HTTPException(409, "Расписание изменилось. Обновите список")
+    order.dispatch_override = None
+    if data.action == "next":
+        start = max(now_moscow().date(), current["day"]) + timedelta(days=1)
+        order.dispatch_override = DispatchCalendar.model_validate(raw).next_day(start)
+    plan = dispatch_plan(raw, order.received_at, order.dispatch_override)
+    await session.commit()
+    return plan
+
+
+@router.post("/own-labels/confirm")
+async def confirm_own_stock(
+    payload: PickSelection, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    from dz_fastapi.services.customer_orders import try_finalize_customer_order_response
+
+    try:
+        quantity, orders = await confirm_own_pick(session, payload.label_ids, user.id)
+        await session.commit()
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(409, str(exc)) from exc
+    errors = []
+    for order_id in orders:
+        try:
+            await try_finalize_customer_order_response(session, order_id=order_id)
+        except Exception:
+            await session.rollback()
+            errors.append(order_id)
+    return {"quantity": quantity, "order_ids": orders, "response_errors": errors}

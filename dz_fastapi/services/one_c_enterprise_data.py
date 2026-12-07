@@ -80,7 +80,7 @@ DEFAULT_SENDING: tuple[str, ...] = (
     "Документ.ВозвратТоваровОтПокупателя",
     "Документ.ВозвратТоваровПоставщику",
     "Документ.ОприходованиеТоваров",
-    "Документ.СписаниеТоваров",
+    "Документ.СписаниеЗапасов",
     "Справочник.Контрагенты",
     "Справочник.Договоры",
     "Справочник.Номенклатура",
@@ -98,7 +98,11 @@ def _types_from_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     raw = os.getenv(name)
     if raw is None:
         return default
-    return tuple(part.strip() for part in raw.split(",") if part.strip())
+    return tuple(dict.fromkeys(
+        "Документ.СписаниеЗапасов" if part == "Документ.СписаниеТоваров" else part
+        for value in raw.split(",")
+        if (part := value.strip())
+    ))
 
 
 SUPPORTED_SENDING: tuple[str, ...] = _types_from_env("ONE_C_ED_SENDING", DEFAULT_SENDING)
@@ -200,7 +204,8 @@ def parse_message(xml_bytes: bytes, *, file_name: str = "") -> IncomingMessage:
         if node is not None:
             peer_name = _decode_b64_name(_text(node.find(f"{{{MSG_NS}}}Name")))
             peer_prefix = _text(node.find(f"{{{MSG_NS}}}Prefix"))
-            peer_guid = _text(node.find(f"{{{MSG_NS}}}Code")) or peer_guid
+            # The contour can start with the recipient's node. NewFrom names the sender.
+            peer_guid = peer_guid or _text(node.find(f"{{{MSG_NS}}}Code"))
 
     # Пустой <Body/> — обычное служебное сообщение. Наличие самого контейнера
     # не означает, что 1С прислала объекты для загрузки.
@@ -816,6 +821,17 @@ def _process_exchange_directory_unlocked(
                 "error"
             ] = "Коды отправителя или получателя не совпадают с узлом"
             continue
+        if (
+            not state.get("last_peer_activity_at")
+            or message.message_no > int(
+                state.get("last_peer_activity_no") or state.get("last_peer_message_no") or 0
+            )
+            or message.received_no > int(state.get("peer_confirmed_our_no") or 0)
+        ):
+            state["last_peer_activity_at"] = now_moscow().isoformat()
+            state["last_peer_activity_no"] = max(
+                message.message_no, int(state.get("last_peer_activity_no") or 0)
+            )
         if foreign_documents and foreign_archive is None:
             files_with_body.append(name)
         else:
@@ -991,12 +1007,22 @@ def get_exchange_status(directory: Optional[str] = None) -> dict[str, Any]:
     state = load_state(directory) if os.path.isdir(directory) else {}
     peer_types = state.get("peer_object_types") or {}
     incoming = find_incoming_files(directory)
+    oldest_incoming = None
+    for name in incoming:
+        try:
+            modified = os.path.getmtime(os.path.join(directory, name))
+        except OSError:
+            continue
+        if oldest_incoming is None or modified < oldest_incoming:
+            oldest_incoming = modified
     incoming_messages = []
     for name in incoming[:10]:
         path = os.path.join(directory, name)
         info: dict[str, Any] = {"file": name}
         try:
-            info["modified_at"] = datetime.fromtimestamp(os.path.getmtime(path)).isoformat()
+            info["modified_at"] = datetime.fromtimestamp(
+                os.path.getmtime(path), tz=now_moscow().tzinfo
+            ).isoformat()
             if zipfile.is_zipfile(path):
                 with zipfile.ZipFile(path) as archive:
                     xml_files = [
@@ -1034,6 +1060,10 @@ def get_exchange_status(directory: Optional[str] = None) -> dict[str, Any]:
         "directory_exists": os.path.isdir(directory),
         "incoming_files": incoming,
         "incoming_messages": incoming_messages,
+        "oldest_incoming_modified_at": (
+            datetime.fromtimestamp(oldest_incoming, tz=now_moscow().tzinfo).isoformat()
+            if oldest_incoming is not None else None
+        ),
         "our_node_code": OUR_NODE_CODE,
         "peer_node_code": PEER_NODE_CODE,
         "declared_sending": list(SUPPORTED_SENDING),
@@ -1054,4 +1084,5 @@ def get_exchange_status(directory: Optional[str] = None) -> dict[str, Any]:
         "pending_body": state.get("pending_body"),
         "last_confirmed_body": state.get("last_confirmed_body"),
         "last_message_at": state.get("last_message_at"),
+        "last_peer_activity_at": state.get("last_peer_activity_at"),
     }

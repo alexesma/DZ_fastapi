@@ -219,3 +219,76 @@ async def test_stale_check_creates_actionable_admin_notification(
         item.payload["provider_config_id"] == created_pricelist_config.id
         for item in notifications
     )
+
+
+@pytest.mark.asyncio
+async def test_stale_reminder_stops_after_pricelist_is_refreshed(
+    test_session,
+    created_providers,
+    created_pricelist_config,
+    monkeypatch,
+):
+    from dz_fastapi.services import scheduler
+    from dz_fastapi.services.scheduler import notify_pricelist_stale_task
+
+    async def _always_run(*_args, **_kwargs):
+        return True, None
+
+    monkeypatch.setattr(scheduler, "_should_run_scheduled_job", _always_run)
+
+    admin = User(
+        name="Reminder Admin",
+        email="stale-reminder-admin@example.com",
+        password_hash="test",
+        role=UserRole.ADMIN,
+        status=UserStatus.ACTIVE,
+    )
+    created_pricelist_config.max_days_without_update = 1
+    old_date = now_moscow().date() - timedelta(days=5)
+    test_session.add_all(
+        [
+            admin,
+            created_pricelist_config,
+            PriceList(
+                provider_id=created_providers[0].id,
+                provider_config_id=created_pricelist_config.id,
+                date=old_date,
+                is_active=True,
+            ),
+        ]
+    )
+    await test_session.commit()
+
+    await check_provider_pricelist_staleness_task(app)
+
+    def _stale(rows):
+        return [n for n in rows if n.payload["notification_type"] == "pricelist_stale_action"]
+
+    async def _all():
+        return list(
+            (
+                await test_session.execute(
+                    select(AppNotification).where(AppNotification.user_id == admin.id)
+                )
+            ).scalars().all()
+        )
+
+    first = len(_stale(await _all()))
+    assert first == 1
+
+    # Пока прайс не обновлён, часовое напоминание приходит.
+    await notify_pricelist_stale_task(app)
+    assert len(_stale(await _all())) == 2
+
+    # После загрузки свежего прайса напоминания прекращаются.
+    test_session.add(
+        PriceList(
+            provider_id=created_providers[0].id,
+            provider_config_id=created_pricelist_config.id,
+            date=now_moscow().date(),
+            is_active=True,
+        )
+    )
+    await test_session.commit()
+    await notify_pricelist_stale_task(app)
+    assert len(_stale(await _all())) == 2

@@ -344,7 +344,7 @@ async def async_client(test_session: AsyncSession):
 
 @pytest_asyncio.fixture(scope="function", autouse=True)
 async def override_dependencies(
-    test_engine, test_session, test_schema_name, request
+    test_engine, test_session, test_schema_name, request, monkeypatch
 ):
     """
     Fixture that automatically overrides dependencies for all tests.
@@ -367,6 +367,14 @@ async def override_dependencies(
     # Use a temporary directory
     temp_upload_dir = tempfile.TemporaryDirectory()
     logger.debug(f"Temporary upload directory: {temp_upload_dir.name}")
+
+    from dz_fastapi.api import partner as partner_api
+    from dz_fastapi.services import customer_pricelist_jobs, process
+
+    # Database IDs repeat across xdist schemas. Keep their files isolated too.
+    artifact_root = Path(temp_upload_dir.name) / "customer_pricelists"
+    for module in (process, partner_api, customer_pricelist_jobs):
+        monkeypatch.setattr(module, "CUSTOMER_PRICELIST_ARTIFACT_ROOT", artifact_root)
 
     # Override UPLOAD_DIR
     async def override_get_upload_dir():

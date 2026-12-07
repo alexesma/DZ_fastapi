@@ -9,8 +9,11 @@ from sqlalchemy import select
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import StockLot
-from dz_fastapi.models.one_c import OneCExchangeEvent, OneCExchangeEventStatus
+from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent, OneCExchangeEventStatus
 from dz_fastapi.models.partner import (
+    CUSTOMER_ORDER_STATUS,
+    ClientContract,
+    CustomerOrder,
     Provider,
     SupplierOrder,
     SupplierOrderItem,
@@ -22,6 +25,19 @@ from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS
 from dz_fastapi.services.one_c_outbox import CHANNEL_JSON, get_or_create_delivery_batch
 
 
+@pytest.fixture(autouse=True)
+def skip_mapping_check(request, monkeypatch):
+    """Эти тесты подменяют сборку XML урезанным payload: проверка полей — в своих тестах."""
+    if "real_mapping_check" in request.keywords:
+        return
+
+    async def no_cost_problems(*_args):
+        return []
+
+    monkeypatch.setattr(dispatch, "check_payload", lambda *_args: [])
+    monkeypatch.setattr(dispatch, "check_purchase_cost", no_cost_problems)
+
+
 def _event(index: int) -> OneCExchangeEvent:
     return OneCExchangeEvent(
         entity_type="supplier_receipt",
@@ -31,6 +47,32 @@ def _event(index: int) -> OneCExchangeEvent:
         idempotency_key=f"enterprise-test:{index}",
         status=OneCExchangeEventStatus.PENDING,
     )
+
+
+@pytest.mark.asyncio
+async def test_customer_order_cancellation_is_queued_once(test_session, created_customers):
+    order = CustomerOrder(
+        customer_id=created_customers[0].id,
+        order_number="cancelled-ed-order",
+        deleted_at=now_moscow(),
+    )
+    test_session.add(order)
+    await test_session.flush()
+    posted = _event(order.id)
+    posted.entity_type = "customer_order"
+    posted.payload = {"document_id": order.id}
+    test_session.add(posted)
+    await test_session.flush()
+
+    config = OneCEnterpriseConfig(
+        send_customer_orders=True, send_supplier_orders=True, send_returns=True,
+    )
+    [cancelled_id] = await dispatch._ensure_configured_events(test_session, config)
+    cancelled = await test_session.get(OneCExchangeEvent, cancelled_id)
+    assert cancelled.entity_id == order.id
+    assert cancelled.event_type == "cancelled"
+    assert cancelled.ed_only is True
+    assert await dispatch._ensure_configured_events(test_session, config) == []
 
 
 @pytest.mark.asyncio
@@ -53,7 +95,7 @@ async def test_auto_dispatch_waits_for_read_and_does_not_mark_event_succeeded(
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
     sent = []
 
-    async def payload(_session, _event):
+    async def payload(_session, _event, *, repair_receipt):
         return {"document_id": 1}
 
     async def company(_session):
@@ -100,6 +142,66 @@ async def test_auto_dispatch_waits_for_read_and_does_not_mark_event_succeeded(
 
 
 @pytest.mark.asyncio
+async def test_production_chain_requires_posting_confirmation_in_order(test_session, monkeypatch):
+    from dz_fastapi.models.inventory import StockDocument, StockDocumentType
+    from dz_fastapi.models.one_c import OneCEnterpriseConfig
+    from dz_fastapi.services.diadoc_shipment_posting import apply_imported_shipment_stock
+    from dz_fastapi.services.one_c_production_dependencies import production_wait_reason
+    from tests.test_production_backflush import _world
+
+    _, _, _, shipment, _ = await _world(test_session, material_qty=10, wanted=3)
+    await apply_imported_shipment_stock(test_session, shipment.id)
+    stock_ids = {row.doc_type: row.id for row in await test_session.scalars(select(StockDocument))}
+    events = {
+        (row.entity_type, row.entity_id): row
+        for row in await test_session.scalars(select(OneCExchangeEvent))
+    }
+    writeoff = events["stock_document", stock_ids[StockDocumentType.MANUAL_WRITEOFF]]
+    receipt = events["stock_document", stock_ids[StockDocumentType.MANUAL_RECEIPT]]
+    sale = events["shipment", shipment.id]
+    test_session.add(OneCEnterpriseConfig(
+        enabled=True, send_receipts=False, send_stock_documents=True, send_shipments=True,
+        batch_size=10,
+    ))
+    await test_session.commit()
+    transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
+
+    async def payload(_session, event, *, repair_receipt):
+        return event.payload
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", lambda *_a, **_kw: {"message_no": 1})
+
+    first = await dispatch.dispatch_next(test_session)
+    assert first["sent_event_ids"] == [writeoff.id]
+    assert "списания сырья" in await production_wait_reason(test_session, receipt)
+    writeoff.ed_transport_confirmed_at = now_moscow()
+    writeoff.ed_unf_received_at = now_moscow()
+    writeoff.ed_unf_posted = False
+    await test_session.flush()
+    second = await dispatch.dispatch_next(test_session)
+    assert second["sent_event_ids"] == []
+    assert "проведения" in second["note"]
+
+    writeoff.ed_unf_posted = True
+    await test_session.flush()
+    third = await dispatch.dispatch_next(test_session)
+    assert third["sent_event_ids"] == [receipt.id]
+    assert "оприходования" in await production_wait_reason(test_session, sale)
+    receipt.ed_unf_received_at = now_moscow()
+    receipt.ed_unf_posted = True
+    await test_session.flush()
+    fourth = await dispatch.dispatch_next(test_session)
+    assert fourth["sent_event_ids"] == [sale.id]
+
+
+@pytest.mark.asyncio
 async def test_batch_dispatch_deduplicates_references_and_recovers_all_events(
     test_session,
     monkeypatch,
@@ -120,7 +222,8 @@ async def test_batch_dispatch_deduplicates_references_and_recovers_all_events(
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
     sent = []
 
-    async def payload(_session, event):
+    async def payload(_session, event, *, repair_receipt):
+        assert repair_receipt is False
         return {"document_id": event.entity_id}
 
     async def company(_session):
@@ -184,7 +287,7 @@ async def test_invalid_event_is_quarantined_without_blocking_next_document(
 
     transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
 
-    async def payload(_session, event):
+    async def payload(_session, event, *, repair_receipt):
         if event.entity_id == 40:
             raise ValueError("нет цены")
         return {"document_id": event.entity_id}
@@ -273,7 +376,7 @@ async def test_dispatch_skips_quarantined_event(test_session, monkeypatch):
         lambda: {"incoming_files": [], "pending_body": None, "last_confirmed_body": None},
     )
 
-    async def payload(*_args):
+    async def payload(*_args, repair_receipt):
         return {"document_id": ready.entity_id}
 
     monkeypatch.setattr(dispatch, "_current_payload", payload)
@@ -469,6 +572,65 @@ async def test_history_backfill_is_idempotent_and_isolated_from_json_queue(
 
 
 @pytest.mark.asyncio
+async def test_order_payload_uses_customer_contract_added_after_enqueue(
+    test_session, created_customers
+):
+    customer = created_customers[0]
+    order = CustomerOrder(
+        customer_id=customer.id,
+        order_number="contract-ed-order",
+        status=CUSTOMER_ORDER_STATUS.PROCESSED,
+    )
+    test_session.add(order)
+    await test_session.flush()
+    event = _event(order.id)
+    event.entity_type = "customer_order"
+    event.payload = {"document_id": order.id, "customer": {"id": customer.id}}
+    with pytest.raises(ValueError, match="не задан основной договор"):
+        await dispatch.current_event_payload(test_session, event)
+
+    customer.one_c_contract_number = "17"
+    customer.one_c_contract_date = date(2026, 2, 1)
+    payload = await dispatch.current_event_payload(test_session, event)
+
+    assert payload["customer"]["one_c_contract"]["number"] == "17"
+    assert "one_c_contract" not in event.payload["customer"]
+
+
+@pytest.mark.asyncio
+async def test_receipt_payload_prefers_selected_contract_over_provider_default(
+    test_session, created_providers
+):
+    provider = created_providers[0]
+    provider.one_c_contract_name = "Основной договор"
+    provider.one_c_contract_number = "1"
+    provider.one_c_contract_date = date(2026, 1, 1)
+    contract = ClientContract(
+        client_id=provider.id, role="supplier", number="2", contract_date=date(2026, 2, 1)
+    )
+    test_session.add(contract)
+    await test_session.flush()
+    receipt = SupplierReceipt(
+        provider_id=provider.id,
+        contract_id=contract.id,
+        document_number="CONTRACT-ED-2",
+        document_date=date(2026, 11, 5),
+        posted_at=now_moscow(),
+    )
+    test_session.add(receipt)
+    await test_session.flush()
+    event = _event(receipt.id)
+    event.payload = {"provider": {"id": provider.id}}
+
+    payload = await dispatch.current_event_payload(test_session, event, repair_receipt=False)
+
+    selected = payload["provider"]["one_c_contract"]
+    assert selected["id"] == contract.id
+    assert selected["number"] == "2"
+    assert selected["name"] == contract.label
+
+
+@pytest.mark.asyncio
 async def test_sale_payload_takes_the_current_customer_contract(
     test_session, created_customers
 ):
@@ -539,3 +701,257 @@ async def test_history_audit_lists_placeholder_contracts(test_session):
 
     assert [item["name"] for item in audit["providers_placeholder_contract"]] == ["NEWSUP"]
     assert audit["providers_missing_contract"] == []
+
+
+@pytest.mark.asyncio
+async def test_resend_unread_event_rebuilds_file_instead_of_rebinding_old_one(
+    test_session,
+    monkeypatch,
+):
+    event = _event(2)
+    event.ed_message_no = 9
+    event.ed_sent_at = now_moscow()
+    test_session.add(event)
+    await test_session.flush()
+    await dispatch.set_config(
+        test_session,
+        enabled=True,
+        send_receipts=True,
+        send_shipments=False,
+        include_history=True,
+    )
+    await test_session.commit()
+
+    transport = {
+        "incoming_files": [],
+        "peer_confirmed_our_no": 8,
+        "pending_body": {
+            "message_no": 9,
+            "description": f"supplier_receipt:2 event:{event.id}",
+            "sent_at": "2026-10-28T12:00:00+03:00",
+        },
+        "last_confirmed_body": None,
+    }
+    sent = []
+
+    async def payload(_session, _event, *, repair_receipt):
+        return {"document_id": 2}
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    def send(objects, *, description, replace_unread=False):
+        sent.append(replace_unread)
+        return {"message_no": 9}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", send)
+
+    result = await dispatch.resend_unread_event(test_session, event.id)
+
+    assert result["sent_event_id"] == event.id
+    assert sent == [True]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_event_can_be_sent_again_only_as_new_message(
+    test_session,
+    monkeypatch,
+):
+    event = _event(3)
+    event.ed_message_no = 5
+    event.ed_sent_at = now_moscow()
+    test_session.add(event)
+    await test_session.flush()
+    await dispatch.set_config(
+        test_session,
+        enabled=True,
+        send_receipts=True,
+        send_shipments=False,
+        include_history=True,
+    )
+    await test_session.commit()
+
+    transport = {
+        "incoming_files": [],
+        "peer_confirmed_our_no": 5,
+        "pending_body": None,
+        "last_confirmed_body": {
+            "message_no": 5,
+            "description": f"supplier_receipt:3 event:{event.id}",
+            "sent_at": "2026-10-28T12:00:00+03:00",
+        },
+    }
+    sent = []
+
+    async def payload(_session, _event, *, repair_receipt):
+        return {"document_id": 3}
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    def send(objects, *, description, replace_unread=False):
+        sent.append(replace_unread)
+        return {"message_no": 6}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", send)
+
+    with pytest.raises(ValueError):
+        await dispatch.resend_unread_event(test_session, event.id)
+    assert sent == []
+
+    result = await dispatch.resend_unread_event(test_session, event.id, as_new_message=True)
+
+    assert result["sent_event_id"] == event.id
+    assert sent == [False]
+
+
+@pytest.mark.asyncio
+async def test_ozon_documents_use_the_second_legal_entity_without_vat(
+    test_session,
+    created_customers,
+    created_autopart,
+):
+    from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentItem, Warehouse
+    from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
+    from dz_fastapi.models.partner import CustomerOrder
+    from dz_fastapi.models.settings import CompanyProfile
+    from dz_fastapi.services.one_c_enterprise_data_export import serialize_object
+    from dz_fastapi.services.one_c_outbox import build_shipment_snapshot
+
+    main = CompanyProfile(
+        short_name="ООО Главное", inn="7700000000", is_individual_entrepreneur=False
+    )
+    ozon = CompanyProfile(
+        short_name="ИП Озонов",
+        inn="770000000001",
+        is_individual_entrepreneur=True,
+        vat_payer=False,
+        ozon_account_id="123",
+    )
+    test_session.add_all([main, ozon])
+    await test_session.flush()
+    assert (await dispatch._company(test_session))["short_name"] == "ООО Главное"
+    assert (await dispatch._company(test_session, ozon.id))["vat_payer"] is False
+
+    warehouse = Warehouse(name="W")
+    test_session.add(warehouse)
+    await test_session.flush()
+    order = CustomerOrder(customer_id=created_customers[0].id, order_number="P-1")
+    shipment = ShipmentDocument(
+        customer_id=created_customers[0].id, warehouse_id=warehouse.id, doc_number="S-1"
+    )
+    other = ShipmentDocument(
+        customer_id=created_customers[0].id, warehouse_id=warehouse.id, doc_number="S-2"
+    )
+    record = OzonRecord(
+        account_id="123",
+        dataset="fbs",
+        external_id="P-1",
+        status="awaiting_packaging",
+        payload={},
+        synced_at=now_moscow(),
+    )
+    test_session.add_all([order, shipment, other, record])
+    await test_session.flush()
+    test_session.add(
+        OzonFulfillment(
+            record_id=record.id,
+            order_id=order.id,
+            warehouse_id=warehouse.id,
+            shipment_id=shipment.id,
+        )
+    )
+    await test_session.flush()
+
+    def event(entity_type, entity_id):
+        return OneCExchangeEvent(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            event_type="posted",
+            payload={},
+            idempotency_key=f"{entity_type}:{entity_id}",
+            status=OneCExchangeEventStatus.PENDING,
+        )
+
+    assert await dispatch.event_company_id(test_session, event("shipment", shipment.id)) == ozon.id
+    assert (
+        await dispatch.event_company_id(test_session, event("customer_order", order.id))
+        == ozon.id
+    )
+    assert await dispatch.event_company_id(test_session, event("shipment", other.id)) is None
+    assert await dispatch.event_company_id(test_session, event("supplier_receipt", 1)) is None
+
+    test_session.add(
+        ShipmentDocumentItem(
+            document_id=shipment.id,
+            autopart_id=created_autopart.id,
+            quantity=1,
+            price=Decimal("100"),
+            vat_rate=Decimal("22"),
+        )
+    )
+    await test_session.flush()
+    snapshot = await build_shipment_snapshot(test_session, shipment.id)
+    company = await dispatch._company(test_session, ozon.id)
+    xml = ET.tostring(
+        serialize_object("Документ.РеализацияТоваровУслуг", snapshot, company), encoding="unicode"
+    )
+    assert "НеОблагается>true<" in xml
+    assert "ИП Озонов" in xml
+
+
+@pytest.mark.real_mapping_check
+@pytest.mark.asyncio
+async def test_blocking_mapping_problem_names_the_field_in_the_journal(test_session, monkeypatch):
+    event = _event(60)
+    test_session.add(event)
+    await test_session.flush()
+    await dispatch.set_config(
+        test_session,
+        enabled=True,
+        send_receipts=True,
+        send_shipments=False,
+        include_history=True,
+        batch_size=1,
+    )
+    await test_session.commit()
+    transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
+
+    async def payload(_session, event, *, repair_receipt):
+        return {
+            "document_id": event.entity_id,
+            "document_number": "П-60",
+            "provider": {"id": 1, "name": "Поставщик", "inn": "7707083893", "kpp": "770701001"},
+            "items": [
+                {
+                    "item_id": 5,
+                    "oem": "A1",
+                    "brand": "X",
+                    "quantity": 1,
+                    "price": 0,
+                    "vat_rate": "22",
+                }
+            ],
+        }
+
+    async def company(_session):
+        return {"short_name": "Test", "inn": "7701234567"}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+
+    result = await dispatch.dispatch_next(test_session)
+
+    assert result["blocked_event_ids"] == [event.id]
+    assert "[Договор]" in event.ed_last_error
+    assert "[Номенклатура, строка 5]" in event.ed_last_error
+    assert "[Цена, строка 5]" in event.ed_last_error

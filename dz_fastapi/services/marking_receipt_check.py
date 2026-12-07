@@ -319,6 +319,7 @@ async def check_receipt_marking(
     *,
     use_gis: bool = True,
     force: bool = False,
+    marked_ids: Optional[set[int]] = None,
 ) -> bool:
     """Сверяет КИЗ строк поступления, результат пишет в строки.
 
@@ -335,10 +336,13 @@ async def check_receipt_marking(
 
     # Маркируемый по карточке товар проверяем, даже если поставщик не
     # прислал коды: «кодов 0 из N» — тоже расхождение.
-    marked = await autoparts_marked_by_category(
-        session,
-        [i.autopart_id for i in (receipt.items or []) if not i.marking_codes],
-    )
+    if marked_ids is None:
+        marked = await autoparts_marked_by_category(
+            session,
+            [i.autopart_id for i in (receipt.items or []) if not i.marking_codes],
+        )
+    else:
+        marked = marked_ids
     items = [
         i
         for i in (receipt.items or [])
@@ -457,13 +461,32 @@ async def check_receipt_marking(
     return True
 
 
+async def _marked_autopart_ids(
+    session: AsyncSession, receipts: list[SupplierReceipt]
+) -> set[int]:
+    from dz_fastapi.services.marking_codes import autoparts_marked_by_category
+
+    ids = {
+        int(i.autopart_id)
+        for receipt in receipts
+        for i in (receipt.items or [])
+        if i.autopart_id and not i.marking_codes
+    }
+    return await autoparts_marked_by_category(session, ids)
+
+
 async def check_receipts_marking_local(
     session: AsyncSession, receipts: Iterable[SupplierReceipt]
 ) -> None:
     """Ленивая локальная сверка для показа: пишет только недостающее."""
+    receipts = list(receipts)
+    # Один запрос на все документы вместо запроса на каждый (в списке их сотни).
+    marked_ids = await _marked_autopart_ids(session, receipts)
     changed = False
     for receipt in receipts:
-        if await check_receipt_marking(session, receipt, use_gis=False):
+        if await check_receipt_marking(
+            session, receipt, use_gis=False, marked_ids=marked_ids
+        ):
             changed = True
     if changed:
         await session.commit()

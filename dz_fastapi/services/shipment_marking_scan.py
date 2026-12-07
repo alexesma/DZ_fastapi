@@ -407,6 +407,15 @@ async def record_shipment_marking_scan(
         raise ShipmentMarkingScanError(
             "Код не числится в нашем учёте — передать его покупателю нельзя"
         )
+    from dz_fastapi.models.ozon import OzonFulfillment
+
+    ozon_state = await session.scalar(select(OzonFulfillment.assembly_state).where(
+        OzonFulfillment.shipment_id == document.id,
+    ))
+    if ozon_state and ozon_state != "new":
+        raise ShipmentMarkingScanError("Изменения кодов после передачи сборки в Ozon запрещены")
+    if ozon_state and parsed.has_crypto_tail:
+        row.raw_payload = {**(row.raw_payload or {}), "full_code": str(raw).strip()}
     scans = list(
         (
             await session.execute(

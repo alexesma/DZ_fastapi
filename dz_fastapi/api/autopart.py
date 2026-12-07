@@ -26,7 +26,7 @@ from fastapi import (
 from PIL import Image, ImageDraw, ImageOps
 from plotly.colors import qualitative
 from plotly.subplots import make_subplots
-from pydantic import conint
+from pydantic import BaseModel, Field, conint
 from sqlalchemy import case, func, or_
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -178,6 +178,81 @@ def _storage_to_response(
         is_system=bool(storage.system_code),
         autoparts=(list(getattr(storage, "autoparts", None) or []) if include_autoparts else []),
     )
+
+
+class SitePresenceItem(BaseModel):
+    brand: str = ""
+    oem: str = ""
+
+
+class SitePresenceRequest(BaseModel):
+    items: list[SitePresenceItem] = Field(default_factory=list, max_length=500)
+
+
+@router.post(
+    "/autoparts/site-offers/presence",
+    tags=["autopart", "offer"],
+    summary="Есть ли позиции из предложений сайта в номенклатуре",
+)
+async def site_offers_presence(
+    payload: SitePresenceRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """Для каждой пары «бренд + артикул» с сайта: есть ли карточка у нас.
+
+    Бренд сайта сопоставляется с нашим по имени и по синонимам. В ответе
+    ``autopart_id`` (если карточка есть) и ``brand_id`` (наш бренд с таким
+    именем, если он есть: им предзаполняется создание карточки).
+    """
+    oems = {preprocess_oem_number(item.oem) for item in payload.items if item.oem}
+    names = {str(item.brand or "").strip().upper() for item in payload.items if item.brand}
+    brands = {}
+    if names:
+        rows = (
+            await session.execute(select(Brand).where(func.upper(Brand.name).in_(names)))
+        ).scalars().all()
+        brands = {str(row.name).strip().upper(): row for row in rows}
+    parts: dict[str, list[tuple[int, int]]] = {}
+    if oems:
+        rows = (
+            await session.execute(
+                select(AutoPart.id, AutoPart.brand_id, AutoPart.oem_number).where(
+                    AutoPart.oem_number.in_(oems)
+                )
+            )
+        ).all()
+        for part_id, brand_id, oem_number in rows:
+            parts.setdefault(str(oem_number), []).append((int(part_id), int(brand_id)))
+    family_cache: dict[int, set[int]] = {}
+
+    async def family(brand: Brand) -> set[int]:
+        if brand.id not in family_cache:
+            related = await brand_crud.get_all_synonyms_bi_directional(
+                brand=brand, session=session
+            )
+            family_cache[brand.id] = {int(brand.id)} | {int(item.id) for item in related}
+        return family_cache[brand.id]
+
+    results = []
+    for item in payload.items:
+        oem = preprocess_oem_number(item.oem) if item.oem else ""
+        brand = brands.get(str(item.brand or "").strip().upper())
+        found = None
+        if oem and brand is not None:
+            allowed = await family(brand)
+            for part_id, part_brand_id in parts.get(oem, []):
+                if part_brand_id in allowed:
+                    found = part_id
+                    break
+        results.append(
+            {
+                "brand": item.brand,
+                "oem": item.oem,
+                "autopart_id": found,
+                "brand_id": int(brand.id) if brand is not None else None,
+            }
+        )
+    return {"results": results}
 
 
 @router.post(

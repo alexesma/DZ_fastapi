@@ -3,13 +3,15 @@
 from collections import defaultdict
 from datetime import date, datetime, time
 from decimal import Decimal
+from hashlib import sha256
+from json import dumps
 from uuid import uuid4
 
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 
-from dz_fastapi.core.time import now_moscow
+from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
 from dz_fastapi.models.autopart import StorageLocation
 from dz_fastapi.models.inventory import (
     CrossDockingLabel,
@@ -40,13 +42,18 @@ from dz_fastapi.models.partner import (
     CustomerOrderItem,
     StockOrder,
     StockOrderItem,
+    SupplierOrder,
+    SupplierOrderItem,
     SupplierReceipt,
     SupplierReceiptItem,
 )
+from dz_fastapi.services.company_profile import load_company_requisites
+from dz_fastapi.services.dispatch_calendar import dispatch_plan
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
+from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE, format_address
 
 ASSEMBLY_ACTION_PRIORITY = (
-    "check_source", "create_realization", "accept_receipt",
+    "check_source", "confirm_own_pick", "create_realization", "accept_receipt",
     "print_own_labels", "print_supplier_labels", "await_stock", "await_supplier",
 )
 
@@ -68,11 +75,20 @@ def _open_customer_order_condition():
     )
 
 
+def _received_day(received_at: datetime | None) -> date | None:
+    if received_at is None:
+        return None
+    local = received_at.astimezone(MOSCOW_TZ) if received_at.tzinfo else received_at
+    return local.date()
+
+
 async def list_assembly_page(
     session: AsyncSession, *, customer_id: int | None = None,
     customer_group: str | None = None, date_from: date | None = None,
     date_to: date | None = None, search: str | None = None,
-    open_only: bool = True, page: int = 1, page_size: int = 50,
+    dispatch_day: date | None = None,
+    include_unscheduled: bool = False,
+    grouped: bool = False, open_only: bool = True, page: int = 1, page_size: int = 50,
 ):
     stmt = select(CustomerOrder.id).where(CustomerOrder.deleted_at.is_(None))
     if customer_id is not None:
@@ -103,6 +119,38 @@ async def list_assembly_page(
                 CustomerOrderItem.name.ilike(pattern),
             )),
         ))
+    if grouped:
+        # Paginate complete departures, fetching expensive stock data only for this page.
+        meta = await session.execute(
+            stmt.add_columns(
+                CustomerOrder.customer_id, CustomerOrder.received_at,
+                CustomerOrder.dispatch_override, Customer.dispatch_calendar,
+            ).outerjoin(Customer, Customer.id == CustomerOrder.customer_id)
+            .order_by(CustomerOrder.received_at, CustomerOrder.id)
+        )
+        groups = defaultdict(list)
+        for oid, cid, received, override, calendar in meta:
+            plan = dispatch_plan(calendar, received, override)
+            received_day = _received_day(received)
+            if plan:
+                if dispatch_day and plan["day"] != dispatch_day:
+                    continue
+                slot = (0, plan["day"].toordinal(), plan["ready"].isoformat())
+            else:
+                if dispatch_day and (not include_unscheduled or received_day != dispatch_day):
+                    continue
+                slot = (1, -received_day.toordinal() if received_day else 0, "")
+            key = (slot, cid or 0, 0 if cid else oid)
+            groups[key].append(oid)
+        start = (page - 1) * page_size
+        keys = sorted(groups)[start:start + page_size]
+        ids = [oid for key in keys for oid in groups[key]]
+        rows = await list_assembly(session, order_ids=ids, limit=len(ids)) if ids else []
+        by_id = {row["id"]: row for row in rows}
+        return {
+            "items": [by_id[oid] for oid in ids if oid in by_id],
+            "total": len(groups), "page": page, "page_size": page_size,
+        }
     total = int(await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     ids = (await session.execute(
         stmt.order_by(CustomerOrder.received_at.desc(), CustomerOrder.id.desc())
@@ -294,6 +342,8 @@ def _sources(item, own_rows, own_labels, receipts, cross_by_receipt,
     result = []
     for stock_row in own_rows.get(item.id, []):
         for label in own_labels.get(stock_row.id, []):
+            if label.picked_at is None:
+                continue
             used = source_used[("own", label.id)]
             reserve = reserves_by_id.get(label.reserve_id)
             result.append({
@@ -372,6 +422,20 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
             select(Client.id, Client.name).where(Client.id.in_(supplier_ids))
         )).all())
 
+    supplier_lines = defaultdict(list)
+    item_ids = [item.id for order in orders for item in order.items]
+    if item_ids:
+        lines = await session.scalars(
+            select(SupplierOrderItem).join(
+                SupplierOrder, SupplierOrder.id == SupplierOrderItem.supplier_order_id
+            ).where(
+                SupplierOrderItem.customer_order_item_id.in_(item_ids),
+                SupplierOrder.status != "REMOVED",
+            )
+        )
+        for line in lines:
+            supplier_lines[line.customer_order_item_id].append(line)
+
     result = []
     for order in orders:
         items = []
@@ -398,6 +462,14 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
             stock_items = []
             for row in own_rows.get(item.id, []):
                 printed = sum(label.quantity for label in own_labels.get(row.id, []))
+                pending = [
+                    {"id": label.id, "quantity": label.quantity,
+                     "location_id": label.storage_location_id,
+                     "location": label.storage_location.name}
+                    for label in own_labels.get(row.id, []) if label.picked_at is None
+                ]
+                if pending:
+                    actions.add("confirm_own_pick")
                 missing = max(0, int(row.quantity or 0) - printed)
                 choices = location_choices.get(row.autopart_id, [])
                 fit = next((choice for choice in choices if choice[2] >= missing), None)
@@ -408,6 +480,8 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
                 ]
                 stock_items.append({
                     "id": row.id, "quantity": int(row.quantity or 0),
+                    "pending_labels": pending,
+                    "picked": printed - sum(label["quantity"] for label in pending),
                     "labeled": printed, "remaining": missing,
                     "location": fit[1] if fit else (
                         ", ".join(name for _, name, _ in choices) if choices else None
@@ -440,6 +514,8 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
             counts["received"] += received
             counts["rejected"] += max(int(item.reject_qty or 0), 0)
             counts["cross_labeled"] += cross_labeled
+            picked = sum(row["picked"] for row in stock_items)
+            counts["own_picked"] += picked
             counts["own_labeled"] += own_labeled
             counts["ready"] += available
             counts["committed"] += committed[item.id]
@@ -474,6 +550,21 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
             if (item.status == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK
                     and ordered > own_ordered):
                 actions.add("await_stock")
+            history = source_payload.get("approved_reorders") or {}
+            refusals = []
+            for line in supplier_lines[item.id]:
+                if line.confirmed_quantity is None or str(line.id) in history:
+                    continue
+                shortage = line.quantity - max(line.confirmed_quantity, line.received_quantity or 0)
+                if shortage > 0:
+                    refusals.append({"order_id": line.supplier_order_id, "quantity": shortage})
+            refused = sum(r["quantity"] for r in refusals)
+            counts["supplier_refused"] += refused
+            if item.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER:
+                counts["supplier_waiting"] += max(0, ordered - received - refused)
+            counts["reordered"] += sum(r["quantity"] for r in history.values())
+            counts["own_ordered"] += own_ordered
+            counts["outstanding"] += max(0, ordered - committed[item.id])
             items.append({
                 "id": item.id, "order_id": order.id,
                 "customer_id": order.customer_id,
@@ -481,6 +572,9 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
                 "actual_brand": item.actual_brand,
                 "actual_oem": item.actual_oem,
                 "source_switch": source_switch,
+                "refusals": refusals,
+                "replacements": list(history.values()),
+                "rejected": int(item.reject_qty or 0),
                 "supplier_names": list(dict.fromkeys(
                     name for name in (
                         [supplier_names.get(int(item.supplier_id))
@@ -490,8 +584,9 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
                     ) if name
                 )),
                 "price": price, "ordered": ordered, "own_ordered": own_ordered,
+                "requested": int(item.requested_qty or 0),
                 "received": received, "cross_labeled": cross_labeled,
-                "own_labeled": own_labeled, "committed": committed[item.id],
+                "own_picked": picked, "own_labeled": own_labeled, "committed": committed[item.id],
                 "ready": available,
                 "stock_item_ids": [row.id for row in own_rows.get(item.id, [])],
                 "stock_items": stock_items,
@@ -501,6 +596,16 @@ async def list_assembly(session: AsyncSession, *, customer_id: int | None = None
         result.append({
             "id": order.id, "number": order.order_number or str(order.id),
             "received_at": order.received_at,
+            "received_day": _received_day(order.received_at),
+            "reply_mode": getattr(order.customer, "order_reply_mode", None) or "standard",
+            "reply_state": (
+                "sent" if order.status == CUSTOMER_ORDER_STATUS.SENT else order.reply_state
+                or ("waiting" if order.order_config_id else "unconfigured")
+            ),
+            "dispatch": dispatch_plan(
+                getattr(order.customer, "dispatch_calendar", None),
+                order.received_at, order.dispatch_override,
+            ),
             "customer_id": order.customer_id,
             "customer_name": (
                 getattr(order.customer, "document_name", None)
@@ -620,15 +725,32 @@ async def _own_location_capacity(session: AsyncSession, autopart_id: int,
 
 async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
                            user_id: int,
-                           storage_location_id: int | None = None):
+                           storage_location_id: int | None = None, per_unit: bool = False):
     if not stock_item_ids or len(stock_item_ids) > 200:
         raise ValueError("Выберите от 1 до 200 складских позиций")
     rows = (await session.execute(
         select(StockOrderItem).where(StockOrderItem.id.in_(set(stock_item_ids)))
+        .order_by(StockOrderItem.id)
         .with_for_update()
     )).scalars().all()
     if len(rows) != len(set(stock_item_ids)):
         raise ValueError("Часть складских позиций не найдена")
+    # Lock in a stable order before distributing the selected batch oldest first.
+    priority = (await session.execute(
+        select(CustomerOrderItem.id, CustomerOrder.received_at, CustomerOrder.id)
+        .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+        .where(CustomerOrderItem.id.in_([row.customer_order_item_id for row in rows]))
+        .order_by(CustomerOrder.id).with_for_update(of=CustomerOrder)
+    )).all()
+    ranks = {entry[0]: rank for rank, entry in enumerate(sorted(
+        priority, key=lambda x: (x[1] is None, x[1], x[2])
+    ))}
+    rows.sort(key=lambda row: ranks.get(row.customer_order_item_id, len(ranks)))
+    await session.execute(
+        select(StockByLocation.id)
+        .where(StockByLocation.autopart_id.in_([row.autopart_id for row in rows]))
+        .order_by(StockByLocation.id).with_for_update()
+    )
     results = []
     for row in rows:
         if row.supplier_receipt_item_id is not None or row.customer_order_item_id is None:
@@ -643,6 +765,15 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
             select(CustomerOrder.id).where(CustomerOrder.id == order.id)
             .with_for_update()
         )
+        ozon_warehouse_id = None
+        if order.external_source == "ozon":
+            from dz_fastapi.models.ozon import OzonFulfillment
+
+            ozon_warehouse_id = await session.scalar(
+                select(OzonFulfillment.warehouse_id).where(OzonFulfillment.order_id == order.id)
+            )
+            if ozon_warehouse_id is None:
+                raise ValueError("У заказа Ozon не указан склад")
         existing = (await session.execute(
             select(func.coalesce(func.sum(CustomerOrderPickLabel.quantity), 0)).where(
                 CustomerOrderPickLabel.stock_order_item_id == row.id,
@@ -683,6 +814,8 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
         )).all()
         capacities = []
         for _, location in location_rows:
+            if ozon_warehouse_id is not None and location.warehouse_id != ozon_warehouse_id:
+                continue
             if storage_location_id is not None and location.id != storage_location_id:
                 continue
             capacity = await _own_location_capacity(session, row.autopart_id, location.id)
@@ -690,9 +823,14 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
                 capacities.append((location, capacity))
         first_fit = next((pair for pair in capacities if pair[1] >= needed), None)
         chosen = [first_fit] if first_fit else capacities
-        printed_qty = 0
         customer = await session.get(Customer, order.customer_id)
-        for location, capacity in chosen:
+        for location, capacity in (
+            (place, 1 if per_unit else available)
+            for place, available in chosen
+            for _ in range(min(needed, available) if per_unit else 1)
+        ):
+            if len(results) >= 1000:
+                raise ValueError("За один раз можно напечатать до 1000 этикеток")
             qty = min(needed, capacity)
             if qty <= 0:
                 continue
@@ -725,33 +863,128 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
                 ),
             })
             needed -= qty
-            printed_qty += qty
             if needed == 0:
                 break
-        row.picked_quantity = min(
-            int(row.quantity or 0), int(row.picked_quantity or 0) + printed_qty
-        )
     await session.flush()
     return results
 
 
-async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
+async def realization_preview(session: AsyncSession, orders, assembly):
+    customer = await session.get(Customer, orders[0].customer_id, populate_existing=True)
+    seller = await load_company_requisites(session)
+    contract = {
+        "name": customer.one_c_contract_name,
+        "number": customer.one_c_contract_number,
+        "date": customer.one_c_contract_date,
+        "guid": customer.one_c_contract_guid,
+    }
+    destination = customer.postal_address or customer.legal_address
+    requisites = {
+        "organization": seller["full_name"], "organization_inn": seller["inn"],
+        "organization_kpp": seller["kpp"],
+        "contract": contract, "delivery_address": destination,
+    }
+    warnings = []
+    if not seller["full_name"] or not seller["inn"]:
+        warnings.append("Проверьте название и ИНН в профиле нашей организации")
+    if not (contract["guid"] or contract["name"] or contract["number"]):
+        warnings.append("В карточке клиента не указан основной договор для 1С")
+    if not destination:
+        warnings.append("В карточке клиента не указан адрес доставки")
+
+    conflicts = []
+    for order in orders:
+        if order.external_source != PARTS_SOFT_SOURCE:
+            continue
+        payload = order.external_payload or {}
+        address = format_address(
+            payload.get("delivery_address") or payload.get("delivery_address_attributes")
+        )
+        if address and _normalized_address(address) != _normalized_address(destination):
+            conflicts.append(
+                f"Заказ {order.order_number or order.id}. "
+                f"Адрес заказа «{address}» расходится с адресом в карточке клиента "
+                f"«{destination or 'не задан'}»"
+            )
+
+    lines = []
+    for order in assembly:
+        for item in order["items"]:
+            shippable = item["ordered"]
+            ready = item["ready"]
+            committed = item["committed"]
+            rejected = max(item["rejected"], 0)
+            if not shippable and not rejected:
+                continue
+            lines.append({
+                "order_id": order["id"], "item_id": item["id"],
+                "order_number": order["number"], "brand": item["brand"], "oem": item["oem"],
+                "ordered": item["requested"], "rejected": rejected,
+                "price": item["price"],
+                "committed": committed, "ready": ready,
+                "remaining_after_draft": max(0, shippable - committed - ready),
+            })
+    signature = dumps(
+        [
+            sorted(order.id for order in orders), requisites,
+            sorted(lines, key=lambda row: row["item_id"]),
+        ],
+        sort_keys=True, default=str, ensure_ascii=False,
+    )
+    return {
+        "customer_name": customer.document_name, "orders": len(orders), "lines": lines,
+        "ready_total": sum(row["ready"] for row in lines),
+        "remaining_total": sum(row["remaining_after_draft"] for row in lines),
+        "rejected_total": sum(row["rejected"] for row in lines),
+        "requisites": requisites, "warnings": warnings, "conflicts": conflicts,
+        "preview_token": sha256(signature.encode()).hexdigest(),
+    }
+
+
+def _normalized_address(value):
+    return " ".join((value or "").casefold().replace(",", " ").split())
+
+
+async def create_realization_draft(
+    session: AsyncSession, order_ids: list[int], *,
+    warehouse_id: int | None = None, vat_by_item: dict[int, Decimal] | None = None,
+    preview_token: str | None = None,
+):
     if not order_ids or len(order_ids) > 100:
         raise ValueError("Выберите от 1 до 100 заказов клиента")
     selected_ids = sorted(set(order_ids))
     locked = (await session.execute(
-        select(CustomerOrder).where(CustomerOrder.id.in_(selected_ids)).with_for_update()
+        select(CustomerOrder).where(CustomerOrder.id.in_(selected_ids))
+        .order_by(CustomerOrder.id).with_for_update()
     )).scalars().all()
     if len(locked) != len(selected_ids) or any(row.deleted_at is not None for row in locked):
         raise ValueError("Один из заказов не найден")
+    if any(row.external_source == "ozon" for row in locked) and (
+        len(locked) != 1 or warehouse_id is None or vat_by_item is None
+    ):
+        raise ValueError("Создайте реализацию по этому отправлению в разделе Ozon Seller")
     customers = {row.customer_id for row in locked}
     if len(customers) != 1:
         raise ValueError("В один документ можно объединить только заказы одного клиента")
     data = await list_assembly(session, order_ids=selected_ids, limit=len(selected_ids))
+    if not any(row.external_source == "ozon" for row in locked):
+        preview = await realization_preview(session, locked, data)
+        if preview["conflicts"]:
+            raise ValueError(preview["conflicts"][0])
+        if preview_token and preview_token != preview["preview_token"]:
+            raise ValueError("Реквизиты или количества изменились. Откройте предпросмотр заново")
     warehouses = (await session.execute(
         select(Warehouse).where(Warehouse.is_active.is_(True)).order_by(Warehouse.id)
     )).scalars().all()
-    warehouse = warehouses[0] if len(warehouses) == 1 else await ensure_default_warehouse(session)
+    if warehouse_id is None:
+        warehouse = (
+            warehouses[0] if len(warehouses) == 1 else await ensure_default_warehouse(session)
+        )
+    else:
+        warehouse = next((row for row in warehouses if row.id == warehouse_id), None)
+        if warehouse is None:
+            raise ValueError("Выбранный склад недоступен")
+    location_ids = {location.id for location in warehouse.locations} if warehouse_id else set()
     doc = ShipmentDocument(
         customer_id=next(iter(customers)),
         customer_order_id=selected_ids[0] if len(selected_ids) == 1 else None,
@@ -768,6 +1001,8 @@ async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
         for item in order["items"]:
             remaining = int(item["ready"])
             for source in item["sources"]:
+                if warehouse_id is not None and source["location_id"] not in location_ids:
+                    continue
                 qty = min(remaining, int(source["free"]))
                 if qty <= 0:
                     continue
@@ -777,7 +1012,8 @@ async def create_realization_draft(session: AsyncSession, order_ids: list[int]):
                     customer_order_item_id=item["id"],
                     customer_oem=item["oem"], customer_brand=item["brand"],
                     customer_name=item["name"], quantity=qty,
-                    price=Decimal(str(item["price"])), vat_rate=Decimal("22.00"),
+                    price=Decimal(str(item["price"])),
+                    vat_rate=vat_by_item[item["id"]] if vat_by_item else Decimal("22.00"),
                     storage_location_id=source["location_id"],
                     reserve_id=source["reserve_id"],
                     preferred_lot_id=source["lot_id"],
@@ -825,6 +1061,8 @@ async def validate_assembly_quantity(session: AsyncSession,
         label = await session.get(CustomerOrderPickLabel, item.assembly_pick_label_id)
         if label is None or label.cancelled_at is not None:
             raise ValueError("Этикетка отбора отменена")
+        if label.picked_at is None:
+            raise ValueError("Сначала подтвердите сборку товара")
         used = sum(int(row.quantity or 0) for row in other_rows
                    if row.assembly_pick_label_id == label.id)
         if quantity + used > int(label.quantity or 0):
@@ -917,6 +1155,7 @@ async def report_own_stock_shortage(
     *,
     stock_item_id: int,
     found_quantity: int,
+    pending_label_ids: list[int] | None = None,
     storage_location_id: int | None,
     comment: str | None,
     user_id: int,
@@ -945,13 +1184,38 @@ async def report_own_stock_shortage(
         select(CustomerOrder.id).where(CustomerOrder.id == order.id).with_for_update()
     )
 
+    pending = []
+    if pending_label_ids:
+        pending = (await session.scalars(
+            select(CustomerOrderPickLabel).where(
+                CustomerOrderPickLabel.stock_order_item_id == row.id,
+                CustomerOrderPickLabel.id.in_(pending_label_ids),
+                CustomerOrderPickLabel.cancelled_at.is_(None),
+                CustomerOrderPickLabel.picked_at.is_(None),
+                CustomerOrderPickLabel.storage_location_id == storage_location_id,
+            ).order_by(CustomerOrderPickLabel.id).with_for_update()
+        )).all()
+        if len(pending) != len(set(pending_label_ids)):
+            raise ValueError("Этикетки изменились. Обновите список сборки")
+        for label in pending:
+            reserve = await session.get(
+                StockReserve, label.reserve_id, with_for_update={"of": StockReserve}
+            )
+            if (not reserve or reserve.status != ReserveStatus.ACTIVE
+                    or reserve.stock_order_item_id != row.id or reserve.quantity != label.quantity):
+                raise ValueError("Резерв на товар изменился")
+            label.cancelled_at = reserve.released_at = now_moscow()
+            reserve.status = ReserveStatus.RELEASED
+        await session.flush()
+
     labeled_row = int((await session.execute(
         select(func.coalesce(func.sum(CustomerOrderPickLabel.quantity), 0)).where(
             CustomerOrderPickLabel.stock_order_item_id == row.id,
             CustomerOrderPickLabel.cancelled_at.is_(None),
         )
     )).scalar_one())
-    remaining = int(row.quantity or 0) - labeled_row
+    remaining = (sum(label.quantity for label in pending) if pending_label_ids
+                 else int(row.quantity or 0) - labeled_row)
     found = int(found_quantity)
     if found < 0 or found > remaining:
         raise ValueError(f"Найдено должно быть от 0 до {remaining}")
@@ -1061,6 +1325,23 @@ async def report_own_stock_shortage(
             session_id=inventory.id, autopart_id=row.autopart_id,
             storage_location_id=location.id, expected_qty=system_qty,
         ))
+    # Keep the units physically found reserved while replacing invalid barcodes.
+    if pending and found:
+        replacement = StockReserve(
+            autopart_id=row.autopart_id, storage_location_id=location.id,
+            quantity=found, status=ReserveStatus.ACTIVE,
+            customer_order_item_id=customer_item.id, stock_order_item_id=row.id,
+            notes="Остаток после недостачи при сборке",
+        )
+        session.add(replacement)
+        await session.flush()
+        new_label = CustomerOrderPickLabel(
+            stock_order_item_id=row.id, storage_location_id=location.id,
+            reserve_id=replacement.id, quantity=found, barcode=uuid4().hex, print_count=0,
+        )
+        session.add(new_label)
+        await session.flush()
+        new_label.barcode = f"DZ-OWN-{new_label.id:010d}"
     note = (f"Заказ {order.order_number or order.id}: {customer_item.brand} "
             f"{customer_item.oem} — по системе {system_qty}, не хватило {shortage} шт.")
     inventory.notes = f"{inventory.notes}\n{note}".strip() if inventory.notes else note
@@ -1104,3 +1385,84 @@ async def accept_receipts_for_printed_labels(
         return 0
     await update_cross_picks_bulk(session, targets, user_id=user_id)
     return len(targets)
+
+
+async def confirm_own_pick(session: AsyncSession, label_ids: list[int], user_id: int):
+    ids = sorted(set(label_ids))
+    if not ids or len(ids) > 1000:
+        raise ValueError("Выберите от 1 до 1000 этикеток")
+    stock_ids = select(CustomerOrderPickLabel.stock_order_item_id).where(
+        CustomerOrderPickLabel.id.in_(ids)
+    )
+    rows = (await session.scalars(
+        select(StockOrderItem).where(StockOrderItem.id.in_(stock_ids))
+        .order_by(StockOrderItem.id).with_for_update().execution_options(populate_existing=True)
+    )).all()
+    stock = {row.id: row for row in rows}
+    items = (await session.execute(
+        select(CustomerOrderItem, CustomerOrder)
+        .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+        .where(CustomerOrderItem.id.in_([row.customer_order_item_id for row in rows]))
+        .order_by(CustomerOrder.id).with_for_update(of=CustomerOrder)
+    )).all()
+    orders = {item.id: order.id for item, order in items
+              if order.deleted_at is None and item.status == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK}
+    labels = (await session.scalars(
+        select(CustomerOrderPickLabel).where(CustomerOrderPickLabel.id.in_(ids))
+        .order_by(CustomerOrderPickLabel.id).with_for_update()
+    )).all()
+    if len(labels) != len(ids):
+        raise ValueError("Список этикеток изменился. Обновите страницу")
+    reserves = {reserve.id: reserve for reserve in (await session.scalars(
+        select(StockReserve)
+        .where(StockReserve.id.in_([label.reserve_id for label in labels if not label.picked_at]))
+        .order_by(StockReserve.id).with_for_update(of=StockReserve)
+        .execution_options(populate_existing=True)
+    )).all()}
+    changed = set()
+    total = 0
+    stamp = now_moscow()
+    for label in labels:
+        row = stock.get(label.stock_order_item_id)
+        if (label.cancelled_at or not row or row.customer_order_item_id not in orders
+                or row.supplier_receipt_item_id is not None):
+            raise ValueError("Заказ или этикетка больше не активны")
+        if label.picked_at:
+            continue
+        if not label.print_count:
+            raise ValueError("Сначала напечатайте новую этикетку после недостачи")
+        reserve = reserves.get(label.reserve_id)
+        if (not reserve or reserve.status != ReserveStatus.ACTIVE
+                or reserve.stock_order_item_id != row.id or reserve.autopart_id != row.autopart_id
+                or reserve.storage_location_id != label.storage_location_id
+                or reserve.quantity != label.quantity):
+            raise ValueError("Проверьте резерв по этикетке " + label.barcode)
+        if row.picked_quantity + label.quantity > row.quantity:
+            raise ValueError("Количество сборки превышает заказ")
+        label.picked_at = row.picked_at = stamp
+        label.picked_by_user_id = row.picked_by_user_id = user_id
+        row.picked_quantity += label.quantity
+        total += label.quantity
+        changed.add(orders[row.customer_order_item_id])
+    await session.flush()
+    if changed:
+        await refresh_pick_status(session, {row.stock_order_id for row in rows})
+    return total, sorted(changed)
+
+
+async def refresh_pick_status(session: AsyncSession, order_ids):
+    await session.flush()
+    orders = (await session.scalars(
+        select(StockOrder).where(StockOrder.id.in_(order_ids))
+        .order_by(StockOrder.id).with_for_update().execution_options(populate_existing=True)
+    )).all()
+    incomplete = set((await session.scalars(
+        select(StockOrderItem.stock_order_id).where(
+            StockOrderItem.stock_order_id.in_(order_ids),
+            StockOrderItem.picked_quantity < StockOrderItem.quantity,
+        )
+    )).all())
+    for order in orders:
+        if order.status in (STOCK_ORDER_STATUS.NEW, STOCK_ORDER_STATUS.COMPLETED):
+            order.status = (STOCK_ORDER_STATUS.NEW if order.id in incomplete
+                            else STOCK_ORDER_STATUS.COMPLETED)

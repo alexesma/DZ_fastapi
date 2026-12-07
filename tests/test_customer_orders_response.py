@@ -3277,7 +3277,7 @@ async def test_parse_text_response_using_supplier_response_config(
 
 
 @pytest.mark.asyncio
-async def test_auto_confirm_timeout_sets_decision_without_receipt(
+async def test_auto_confirm_timeout_creates_unposted_draft_receipt(
     monkeypatch,
     test_session,
     created_providers,
@@ -3334,10 +3334,22 @@ async def test_auto_confirm_timeout_sets_decision_without_receipt(
     ).scalars().all()
 
     assert result["timeout_auto_confirmed_orders"] == 1
-    assert result["created_receipts"] == 0
-    assert result["draft_receipts"] == 0
+    assert result["created_receipts"] == 1
+    assert result["draft_receipts"] == 1
     assert item.confirmed_quantity == 3
-    assert receipts == []
+    assert len(receipts) == 1
+    draft = receipts[0]
+    assert draft.posted_at is None
+    assert draft.source_message_id is None
+    lines = (
+        await test_session.execute(
+            select(SupplierReceiptItem).where(SupplierReceiptItem.receipt_id == draft.id)
+        )
+    ).scalars().all()
+    assert [(row.supplier_order_item_id, row.received_quantity) for row in lines] == [
+        (item.id, 3)
+    ]
+    assert (item.received_quantity or 0) == 0
 
 
 @pytest.mark.asyncio
@@ -4142,3 +4154,31 @@ def test_config_sender_emails_has_no_duplicates():
     )
     assert _config_sender_emails(config) == ["meh_order@stparts.ru", "other@stparts.ru"]
     assert _config_sender_emails(SimpleNamespace(order_email=None, order_emails=None)) == []
+
+
+@pytest.mark.asyncio
+async def test_send_supplier_orders_never_sends_empty_order(
+    monkeypatch, test_session, created_providers
+):
+    provider = created_providers[0]
+    provider.email_contact = "supplier@example.com"
+    order = SupplierOrder(
+        provider_id=provider.id,
+        status=SUPPLIER_ORDER_STATUS.SCHEDULED,
+    )
+    test_session.add(order)
+    await test_session.commit()
+    order_id = order.id
+
+    async def must_not_send(*args, **kwargs):
+        raise AssertionError("empty supplier order must not be emailed")
+
+    monkeypatch.setattr(
+        "dz_fastapi.services.customer_orders._send_email_attachment_async",
+        must_not_send,
+    )
+
+    result = await send_supplier_orders(test_session, [order_id])
+
+    assert result == {"sent": 0, "failed": 0, "skipped_empty": 1}
+    assert await test_session.get(SupplierOrder, order_id) is None

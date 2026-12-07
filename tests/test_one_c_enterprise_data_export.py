@@ -36,7 +36,7 @@ DOCUMENT = {
     "items": [ITEM],
     "customer": PARTY,
     "provider": PROVIDER,
-    "warehouse": {"name": "Основной"},
+    "warehouse": {"name": "Основной склад"},
 }
 
 
@@ -71,10 +71,19 @@ def test_document_references_and_stable_guid(kind: str, party_path: str):
     assert _value(first, "Склад/Наименование") == "Основной склад"
 
 
-def test_logical_order_warehouse_uses_the_physical_unf_warehouse():
-    document = {**DOCUMENT, "warehouse": {"name": "Склад Заказа"}}
+def test_order_warehouse_is_mirrored_as_its_own_unf_warehouse(monkeypatch):
+    monkeypatch.delenv("ONE_C_WAREHOUSE_GUIDS", raising=False)
+    document = {**DOCUMENT, "warehouse": {"id": 2, "name": "Склад Заказа"}}
+    first = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", document, COMPANY))
+    second = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", document, COMPANY))
+    assert _value(first, "Склад/Наименование") == "Склад Заказа"
+    assert _value(first, "Склад/Ссылка")
+    assert _value(first, "Склад/Ссылка") == _value(second, "Склад/Ссылка")
+
+    guid = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setenv("ONE_C_WAREHOUSE_GUIDS", '{"Склад Заказа": "%s"}' % guid)
     root = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", document, COMPANY))
-    assert _value(root, "Склад/Наименование") == "Основной склад"
+    assert _value(root, "Склад/Ссылка") == guid
 
 
 def test_unnumbered_supplier_receipt_keeps_stable_unf_number():
@@ -299,6 +308,41 @@ def test_receipt_carries_the_supplier_document_number_and_date():
     ) is None
 
 
+def test_customer_order_references_contract_without_changing_document_identity():
+    customer = {**PARTY, "one_c_contract": {"number": "7", "date": "2026-02-01"}}
+    objects = event_body_objects(
+        "customer_order", "posted", {**DOCUMENT, "customer": customer}, COMPANY
+    )
+    contract, order = objects[1], objects[-1]
+    assert _value(contract, "КлючевыеСвойства/ВидДоговора") == "СПокупателем"
+    assert _value(order, "ДанныеВзаиморасчетов/Договор/Номер") == "7"
+    assert _value(order, "ДанныеВзаиморасчетов/Договор/Ссылка") == _value(
+        contract, "КлючевыеСвойства/Ссылка"
+    )
+    assert _value(order, "КлючевыеСвойства/Ссылка") == event_document_ref("customer_order", 123)
+    fields = [child.tag.rsplit("}", 1)[-1] for child in order]
+    settlements = fields.index("ДанныеВзаиморасчетов")
+    assert fields.index("Контрагент") < settlements < fields.index("Товары")
+
+
+def test_supplier_document_contracts_have_distinct_references():
+    references = []
+    for contract_id in (1, 2):
+        provider = {
+            **PROVIDER,
+            "one_c_contract": {**PROVIDER["one_c_contract"], "id": contract_id},
+        }
+        objects = event_body_objects(
+            "supplier_receipt", "posted", {**DOCUMENT, "provider": provider}, COMPANY
+        )
+        contract, receipt = objects[1], objects[-1]
+        reference = _value(contract, "КлючевыеСвойства/Ссылка")
+        assert reference
+        assert _value(receipt, "ДанныеВзаиморасчетов/Договор/Ссылка") == reference
+        references.append(reference)
+    assert references[0] != references[1]
+
+
 def test_sale_references_the_customer_contract_and_order():
     customer = {
         **PARTY,
@@ -376,3 +420,40 @@ def test_marked_return_rejects_incomplete_unit_list():
 
     with pytest.raises(ValueError, match="Число КИ"):
         object_xml("Документ.ВозвратТоваровПоставщику", document, COMPANY)
+
+
+def test_writeoff_package_uses_centimeters_in_catalogue_and_document():
+    package = {**ITEM["autopart"], "brand": "DRAGONZAP", "oem": "DZPACKAGE"}
+    document = {
+        **DOCUMENT,
+        "document_type": "manual_writeoff",
+        "items": [{**ITEM, "autopart": package, "quantity": 60, "cost_price": "0.05"}],
+    }
+
+    catalogue, writeoff = event_body_objects("stock_document", "posted", document, COMPANY)
+    assert writeoff.tag == f"{{{DATA_NS}}}Документ.СписаниеЗапасов"
+    assert _value(writeoff, "КлючевыеСвойства/ВидОперации") == "СписаниеСобственныхТоваров"
+    assert _value(writeoff, "Товары/Строка/ТипЗапасов") == "СобственныеТовары"
+    unit = "ЕдиницаИзмерения/ДанныеКлассификатора/Код"
+    assert _value(catalogue, unit) == "004"
+    assert _value(writeoff, f"Товары/Строка/{unit}") == "004"
+    assert _value(writeoff, "Товары/Строка/Количество") == "60"
+
+
+def test_vat_none_is_exported_as_not_taxable():
+    from xml.etree import ElementTree as ET
+
+    from dz_fastapi.services.one_c_enterprise_data_export import _vat
+
+    def fields(rate):
+        parent = ET.Element("Строка")
+        _vat(parent, rate)
+        return {node.tag.rsplit("}", 1)[-1]: node.text for node in list(parent)[0]}
+
+    assert fields("none") == {
+        "РасчетнаяСтавка": "false",
+        "НеОблагается": "true",
+        "ВидСтавки": "Общая",
+    }
+    assert fields("22")["Ставка"] == "22"
+    assert fields("22")["НеОблагается"] == "false"

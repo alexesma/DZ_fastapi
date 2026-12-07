@@ -17,6 +17,7 @@ import logging
 import os
 import time
 from datetime import date
+from decimal import Decimal
 from typing import Literal, Optional
 from urllib.parse import quote
 
@@ -32,7 +33,7 @@ from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.diadoc import DiadocIncomingDocument, DiadocOutgoingDocument
-from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
+from dz_fastapi.models.inventory import ShipmentDocument
 from dz_fastapi.models.one_c import (
     OneCEnterpriseConfig,
     OneCExchangeBatch,
@@ -49,6 +50,8 @@ from dz_fastapi.schemas.one_c import (
     OneCOutboxEnvelope,
     OneCOutboxPingResponse,
 )
+from dz_fastapi.services.diadoc_shipment_posting import is_exchangeable_shipment
+from dz_fastapi.services.one_c_document_map import build_document_map, event_stage
 from dz_fastapi.services.one_c_enterprise_data import (
     get_exchange_status as get_enterprise_data_status,
 )
@@ -68,6 +71,9 @@ from dz_fastapi.services.one_c_enterprise_dispatch import (
     current_event_payload,
     dispatch_next,
     history_audit,
+    lock_enterprise_dispatch,
+    mapping_report,
+    pending_mapping_reports,
     quarantine_history_problems,
     reconcile_transport,
     set_config,
@@ -85,6 +91,8 @@ from dz_fastapi.services.one_c_exchange import (
     list_shipments_for_1c,
     reset_shipments_sync_status,
 )
+from dz_fastapi.services.one_c_exchange_cadence import exchange_cadence
+from dz_fastapi.services.one_c_operator_queue import IssueKind, list_operator_issues
 from dz_fastapi.services.one_c_outbox import (
     CHANNEL_COMMERCEML,
     CHANNEL_JSON,
@@ -104,6 +112,8 @@ from dz_fastapi.services.one_c_outbox import (
     serialize_one_c_batch,
     serialize_one_c_event,
 )
+from dz_fastapi.services.one_c_production_dependencies import production_wait_reason
+from dz_fastapi.services.one_c_shipment_chain import duplicate_chains, shipment_chain
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -381,6 +391,84 @@ async def enterprise_data_auto_status(
 
 
 @router.get(
+    "/enterprise-data/document-map",
+    summary="Карта документов: где создаётся, куда уходит и на какой стадии стоит",
+)
+async def enterprise_data_document_map(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await build_document_map(session)
+
+
+@router.get(
+    "/enterprise-data/mapping-check",
+    summary="Проверка сопоставления документов с УНФ до отправки",
+)
+async def enterprise_data_mapping_check(
+    event_id: int | None = Query(default=None, gt=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    if event_id is not None:
+        event = await session.get(OneCExchangeEvent, event_id)
+        if event is None:
+            raise HTTPException(status_code=404, detail="Событие обмена не найдено")
+        return await mapping_report(session, event)
+    return await pending_mapping_reports(session, limit=limit)
+
+
+@router.get(
+    "/enterprise-data/shipment-chain/{shipment_id}",
+    summary="Цепочка реализации: УНФ, УПД, сверка строк, сумм и кодов",
+)
+async def enterprise_data_shipment_chain(
+    shipment_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    try:
+        return await shipment_chain(session, shipment_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get(
+    "/enterprise-data/duplicate-chains",
+    summary="Реализации с дублями документа УНФ или УПД",
+)
+async def enterprise_data_duplicate_chains(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await duplicate_chains(session)
+
+
+@router.get(
+    "/enterprise-data/cadence",
+    summary="Каденция обмена: время отправки и чтения сообщений, интервалы между запусками",
+)
+async def enterprise_data_cadence(
+    days: int = Query(default=3, ge=1, le=30),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await exchange_cadence(session, days=days)
+
+
+@router.get("/enterprise-data/operator-issues", summary="Расхождения для оператора УНФ")
+async def enterprise_data_operator_issues(
+    kind: IssueKind,
+    limit: int = Query(default=30, ge=1, le=100),
+    before_id: int | None = Query(default=None, gt=0),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await list_operator_issues(session, kind=kind, limit=limit, before_id=before_id)
+
+
+@router.get(
     "/enterprise-data/history/audit",
     summary="Проверить полноту исторических документов и договоров перед переносом",
 )
@@ -389,6 +477,145 @@ async def enterprise_data_history_audit(
     _: User = Depends(require_admin),
 ):
     return await history_audit(session)
+
+
+@router.get(
+    "/enterprise-data/opening-balance/preview",
+    summary="Предпросмотр документа начальных остатков для 1С",
+)
+async def enterprise_data_opening_balance_preview(
+    warehouse_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_opening_balance import preview_opening_balance
+
+    try:
+        return await preview_opening_balance(session, warehouse_id=warehouse_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+class OpeningBalanceRequest(BaseModel):
+    document_date: date
+    confirm: str = ""
+    warehouse_id: Optional[int] = None
+
+
+@router.post(
+    "/enterprise-data/opening-balance",
+    summary="Создать документ начальных остатков и поставить в очередь 1С",
+)
+async def enterprise_data_opening_balance_create(
+    body: OpeningBalanceRequest,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from datetime import datetime, time
+
+    from dz_fastapi.services.one_c_opening_balance import create_opening_balance_event
+
+    if body.confirm != "OPENING":
+        raise HTTPException(status_code=400, detail="Нужно подтверждение OPENING")
+    try:
+        result = await create_opening_balance_event(
+            session,
+            document_date=datetime.combine(body.document_date, time(9, 0)),
+            warehouse_id=body.warehouse_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.post(
+    "/enterprise-data/opening-balance/refill-prices",
+    summary="Дозаполнить нулевые цены в документе начальных остатков",
+)
+async def enterprise_data_opening_balance_refill_prices(
+    fallback_price: Optional[Decimal] = Query(
+        default=None,
+        gt=0,
+        description="Цена для строк, у которых закупочную цену найти нельзя",
+    ),
+    warehouse_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_opening_balance import refill_opening_balance_prices
+
+    try:
+        result = await refill_opening_balance_prices(
+            session, warehouse_id=warehouse_id, fallback_price=fallback_price
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await session.commit()
+    return result
+
+
+class OpeningBalanceRebase(BaseModel):
+    unf_stock: dict[str, int] = Field(
+        description="Остатки склада в 1С по названию номенклатуры (весь склад)"
+    )
+
+
+@router.post(
+    "/enterprise-data/opening-balance/rebase",
+    summary="Пересобрать документ начальных остатков как разницу с остатками 1С",
+)
+async def enterprise_data_opening_balance_rebase(
+    data: OpeningBalanceRebase,
+    apply: bool = Query(default=False, description="Без apply — только расчёт"),
+    warehouse_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_opening_balance import rebase_opening_balance_on_unf
+
+    try:
+        result = await rebase_opening_balance_on_unf(
+            session, unf_stock=data.unf_stock, warehouse_id=warehouse_id, apply=apply
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if apply:
+        await session.commit()
+    return result
+
+
+@router.post(
+    "/enterprise-data/opening-balance/unf-excess",
+    summary="Списать в УНФ излишек сверх наших остатков склада",
+)
+async def enterprise_data_unf_excess_writeoff(
+    data: OpeningBalanceRebase,
+    document_date: date = Query(description="Дата документа списания"),
+    apply: bool = Query(default=False, description="Без apply — только расчёт"),
+    warehouse_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from datetime import datetime, time
+
+    from dz_fastapi.services.one_c_opening_balance import create_unf_excess_writeoff
+
+    try:
+        result = await create_unf_excess_writeoff(
+            session,
+            unf_stock=data.unf_stock,
+            document_date=datetime.combine(document_date, time(9, 0)),
+            warehouse_id=warehouse_id,
+            apply=apply,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if apply:
+        await session.commit()
+    return result
 
 
 @router.post(
@@ -434,9 +661,9 @@ async def enterprise_data_auto_update(
                 }
             )
         if data.send_stock_documents:
-            required.update(
-                {"Документ.ОприходованиеТоваров", "Документ.СписаниеТоваров"}
-            )
+            # Списания без приёма в УНФ упадут отдельным событием на отправке;
+            # оприходование (в т.ч. начальные остатки) от них не зависит.
+            required.add("Документ.ОприходованиеТоваров")
         unsupported = sorted(required - negotiated)
         if unsupported:
             raise HTTPException(
@@ -564,6 +791,31 @@ async def enterprise_data_dispatch_next(
     return result
 
 
+@router.post(
+    "/enterprise-data/events/{event_id}/resend",
+    summary="Повторно отправить сообщение, которое УНФ не смогла прочитать",
+)
+async def enterprise_data_resend(
+    event_id: int,
+    new_message: bool = Query(
+        default=False,
+        description="Отправить уже подтверждённый документ новым сообщением",
+    ),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_enterprise_dispatch import resend_unread_event
+
+    try:
+        result = await resend_unread_event(session, event_id, as_new_message=new_message)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return result
+
+
 @router.post("/enterprise-data/reconcile", summary="Сверить подтверждения чтения УНФ с очередью")
 async def enterprise_data_reconcile(
     session: AsyncSession = Depends(get_session),
@@ -624,7 +876,17 @@ async def enterprise_data_incoming_file(
 
 
 async def _company_for_enterprise_data(session: AsyncSession) -> dict:
-    profile = (await session.execute(select(CompanyProfile))).scalars().first()
+    profile = (
+        (
+            await session.execute(
+                select(CompanyProfile)
+                .where(CompanyProfile.ozon_account_id.is_(None))
+                .order_by(CompanyProfile.id)
+            )
+        )
+        .scalars()
+        .first()
+    )
     if profile is None:
         raise HTTPException(status_code=409, detail="Не заполнены реквизиты организации")
     return {
@@ -633,6 +895,7 @@ async def _company_for_enterprise_data(session: AsyncSession) -> dict:
         "inn": profile.inn,
         "kpp": profile.kpp,
         "is_individual_entrepreneur": profile.is_individual_entrepreneur,
+        "vat_payer": profile.vat_payer,
     }
 
 
@@ -691,16 +954,19 @@ async def enterprise_data_send(
 ):
     """Ручная пробная отправка: статус события не меняется, автоматического
     подтверждения нет — результат проверяется в УНФ."""
-    event = await session.get(OneCExchangeEvent, event_id)
+    await lock_enterprise_dispatch(session)
+    event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
     if event is None:
         raise HTTPException(status_code=404, detail="Событие обмена не найдено")
+    if reason := await production_wait_reason(session, event):
+        raise HTTPException(status_code=409, detail=reason)
     if event.entity_type == ENTITY_RECEIPT:
         receipt = await session.get(SupplierReceipt, event.entity_id)
         if receipt is None or receipt.posted_at is None:
             raise HTTPException(status_code=409, detail="Поступление больше не проведено")
     elif event.entity_type == ENTITY_SHIPMENT:
         shipment = await session.get(ShipmentDocument, event.entity_id)
-        if shipment is None or shipment.status != ShipmentDocumentStatus.POSTED:
+        if shipment is None or not is_exchangeable_shipment(shipment):
             raise HTTPException(status_code=409, detail="Реализация больше не проведена")
     company = await _company_for_enterprise_data(session)
     entity_type = event.entity_type
@@ -934,6 +1200,7 @@ async def list_exchange_cards(
                     "excluded_at": event.ed_excluded_at,
                     "exclusion_reason": event.ed_exclusion_reason,
                 },
+                "stages": event_stage(event),
                 "diadoc": diadoc,
             }
         )

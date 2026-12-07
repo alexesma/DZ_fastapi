@@ -119,6 +119,7 @@ from dz_fastapi.services.email import (
     describe_email_delivery,
     get_outbound_email_transport,
     send_email_with_attachment,
+    send_via_resend_fallback,
 )
 from dz_fastapi.services.email_outbox import (
     cancel_superseded_customer_pricelist_outbox,
@@ -3431,6 +3432,42 @@ def _pricelist_payload_fingerprint(
     return digest.hexdigest()[:16]
 
 
+def _short_send_error(text: str | None) -> str | None:
+    """Суть отказа почтового сервера без служебных деталей подключения."""
+    if not text:
+        return None
+    match = re.search(r"\((\d{3}),\s*b?['\"]([^'\"]+)['\"]\)", text)
+    if match:
+        return f"сервер ответил {match.group(1)}: {match.group(2)}"
+    return text.strip().splitlines()[-1][:300]
+
+
+async def _last_pricelist_send_error(
+    session: AsyncSession, customer_pricelist_id: int | None
+) -> str | None:
+    """Причина последнего отказа при отправке этого прайса (из журнала писем)."""
+    if customer_pricelist_id is None:
+        return None
+    try:
+        from dz_fastapi.models.email_send_log import EmailSendLog
+
+        text = (
+            await session.execute(
+                select(EmailSendLog.last_error)
+                .where(
+                    EmailSendLog.source == "pricelist",
+                    EmailSendLog.source_id == int(customer_pricelist_id),
+                    EmailSendLog.status == "failed",
+                )
+                .order_by(EmailSendLog.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    except Exception:  # noqa: BLE001 - причина нужна для текста, не для логики
+        return None
+    return _short_send_error(text)
+
+
 async def send_pricelist(
     session: AsyncSession,
     df_excel: pd.DataFrame | None,
@@ -3550,6 +3587,15 @@ async def send_pricelist(
                     body=body,
                     attachment_bytes=attachment_bytes,
                     attachment_filename=attachment_filename,
+                    log_source="pricelist",
+                    log_source_id=(
+                        int(customer_pricelist_id)
+                        if customer_pricelist_id is not None
+                        else None
+                    ),
+                    # Несколько адресов: при неудаче ниже письмо уйдёт каждому
+                    # отдельно, общий повтор продублировал бы рассылку.
+                    auto_retry=len(relay_recipients) <= 1,
                     # Resend помнит ключ 24 часа и отвечает 409, если с тем же
                     # ключом пришло другое тело (другие получатели, тема или
                     # файл после перегенерации). Поэтому в ключ входит отпечаток
@@ -3602,6 +3648,12 @@ async def send_pricelist(
                             body=body,
                             attachment_bytes=attachment_bytes,
                             attachment_filename=attachment_filename,
+                            log_source="pricelist",
+                            log_source_id=(
+                                int(customer_pricelist_id)
+                                if customer_pricelist_id is not None
+                                else None
+                            ),
                             resend_idempotency_key=(
                                 f"customer-pricelist/{customer_pricelist_id}"
                                 f"/sender/{sender_key}/single"
@@ -3649,6 +3701,40 @@ async def send_pricelist(
                         "Failed to create rejected recipients notification: %s",
                         notify_exc,
                     )
+        fallback_error: str | None = None
+        used_fallback = False
+        if not sent:
+            # Основной канал не справился ни со всеми адресами сразу, ни с каждым
+            # по отдельности: последняя попытка через резервный канал (Resend).
+            fallback_delivered: list[str] = []
+            fallback_errors: list[str] = []
+            for recipient in relay_recipients:
+                ok, error = await loop.run_in_executor(
+                    None,
+                    partial(
+                        send_via_resend_fallback,
+                        recipient,
+                        subject,
+                        body,
+                        attachment_bytes,
+                        attachment_filename,
+                    ),
+                )
+                if ok:
+                    fallback_delivered.append(recipient)
+                elif error:
+                    fallback_errors.append(error)
+            if fallback_delivered:
+                sent = used_fallback = True
+                logger.warning(
+                    "Customer pricelist sent via Resend fallback: config=%s "
+                    "customer=%s recipients=%s",
+                    config.id,
+                    customer.id,
+                    ", ".join(fallback_delivered),
+                )
+            else:
+                fallback_error = fallback_errors[0] if fallback_errors else None
         if not sent:
             sender = account.email if account else EMAIL_NAME
             if customer_pricelist_id is not None:
@@ -3667,9 +3753,13 @@ async def send_pricelist(
                     recipients=relay_recipients,
                     error="Почтовый транспорт не подтвердил отправку",
                 )
+            reason = await _last_pricelist_send_error(session, customer_pricelist_id)
             raise RuntimeError(
                 "Почтовый транспорт не подтвердил отправку прайс-листа "
-                f"с адреса {sender or 'не указан'}"
+                f"клиенту «{customer.name}» (конфигурация «{config.name}») "
+                f"с адреса {sender or 'не указан'}, в том числе через резервный канал"
+                + (f". Причина: {reason}" if reason else "")
+                + (f". Резервный канал: {fallback_error}" if fallback_error else "")
             )
         if customer_pricelist_id is not None:
             await record_customer_pricelist_delivery_channel(
@@ -3686,9 +3776,13 @@ async def send_pricelist(
                 account_id=(getattr(account, "id", None) if account else None),
                 recipients=relay_recipients,
                 error=(
-                    "Отклонены адреса: " + ", ".join(rejected_recipients)
-                    if rejected_recipients
-                    else None
+                    "Отправлено через резервный канал Resend"
+                    if used_fallback
+                    else (
+                        "Отклонены адреса: " + ", ".join(rejected_recipients)
+                        if rejected_recipients
+                        else None
+                    )
                 ),
             )
 

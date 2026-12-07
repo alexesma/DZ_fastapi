@@ -20,6 +20,8 @@ import aiofiles
 import httpx
 import pandas as pd
 
+import dz_fastapi.core.imap_patch  # noqa: F401  (чтение больших писем по IMAP)
+
 try:
     from imap_tools import AND, MailBox, MailBoxSsl
     from imap_tools.errors import MailboxFolderSelectError
@@ -34,7 +36,7 @@ except ImportError:  # pragma: no cover - fallback for older imap_tools
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, Side
 from openpyxl.utils import get_column_letter
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.sql import func
@@ -87,6 +89,8 @@ from dz_fastapi.models.partner import (
     StockOrderItem,
     SupplierOrder,
     SupplierOrderItem,
+    SupplierReceipt,
+    SupplierReceiptItem,
 )
 from dz_fastapi.services.credit_control import assert_customer_credit_available
 from dz_fastapi.services.customer_order_identity import (
@@ -95,7 +99,11 @@ from dz_fastapi.services.customer_order_identity import (
     match_customer_order,
 )
 from dz_fastapi.services.customer_order_routing import compare_order_pricelists
-from dz_fastapi.services.email import build_email_delivery_kwargs, send_email_with_attachment
+from dz_fastapi.services.email import (
+    build_email_delivery_kwargs,
+    send_email_with_attachment,
+    send_via_resend_fallback,
+)
 from dz_fastapi.services.google_oauth import refresh_google_access_token
 from dz_fastapi.services.notifications import create_admin_notifications
 from dz_fastapi.services.process import (
@@ -2721,6 +2729,12 @@ def _format_numeric_for_excel(value: Optional[float]) -> object:
     return round(parsed, 2)
 
 
+def _supplier_order_clean_oem(oem: str) -> str:
+    """Артикул для заказа поставщику: без дефисов, пробелов и прочих
+    спецсимволов — только буквы и цифры."""
+    return re.sub(r"[\W_]+", "", oem or "")
+
+
 def _build_supplier_order_rows(
     order: SupplierOrder,
 ) -> tuple[list[dict[str, object]], int, float]:
@@ -2730,7 +2744,9 @@ def _build_supplier_order_rows(
     for index, item in enumerate(order.items or [], start=1):
         autopart = item.autopart
         brand_name = autopart.brand.name if autopart and autopart.brand else ""
-        oem_number = item.oem_number or (autopart.oem_number if autopart else "") or ""
+        oem_number = _supplier_order_clean_oem(
+            item.oem_number or (autopart.oem_number if autopart else "") or ""
+        )
         part_name = item.autopart_name or (autopart.name if autopart else "") or ""
         quantity = int(item.quantity or 0)
         price = float(item.price) if item.price is not None else 0.0
@@ -3239,6 +3255,8 @@ async def _send_forwarded_customer_order_email(
             attachment_bytes,
             filename,
             False,
+            log_source="customer_forward",
+            log_source_id=order_id,
             **kwargs,
         )
         logger.info(
@@ -3973,14 +3991,18 @@ async def _send_order_response_email(
             attachment_bytes,
             order.response_file_name,
             False,
+            log_source="customer_reply",
+            log_source_id=order.id,
             **kwargs,
         )
         order.status = (
             CUSTOMER_ORDER_STATUS.PROCESSED if override_email else CUSTOMER_ORDER_STATUS.SENT
         )
+        order.reply_state = "test" if override_email else "sent"
         order.error_details = None
     except Exception as exc:
         logger.error("Failed to send order response: %s", exc, exc_info=True)
+        order.reply_state = "failed"
         _mark_order_error(order, f"Ошибка отправки ответа: {exc}")
     await session.commit()
 
@@ -3988,6 +4010,7 @@ async def _send_order_response_email(
 async def _is_customer_order_ready_for_response(
     session: AsyncSession,
     order: CustomerOrder,
+    quantities: dict | None = None,
 ) -> bool:
     if not order.items:
         return False
@@ -4019,51 +4042,77 @@ async def _is_customer_order_ready_for_response(
         .all()
     )
 
+    reply_mode = await session.scalar(
+        select(Customer.order_reply_mode).where(Customer.id == order.customer_id)
+    )
+    if reply_mode == "manual":
+        return False
+
+    accepted = {}
+    if reply_mode == "received":
+        rows = await session.execute(
+            select(SupplierReceiptItem, StockOrderItem.picked_quantity)
+            .join(SupplierReceipt, SupplierReceipt.id == SupplierReceiptItem.receipt_id)
+            .join(StockOrderItem, StockOrderItem.supplier_receipt_item_id == SupplierReceiptItem.id)
+            .where(
+                SupplierReceiptItem.customer_order_item_id.in_(customer_order_item_ids),
+                SupplierReceipt.posted_at.is_not(None),
+            )
+        )
+        by_receipt = {}
+        for receipt, picked in rows:
+            key = receipt.customer_order_item_id
+            previous = by_receipt.get(receipt.id, 0)
+            qty = min(int(receipt.received_quantity or 0), previous + int(picked or 0))
+            by_receipt[receipt.id] = qty
+            accepted[key] = accepted.get(key, 0) + qty - previous
+
+    replaced = {
+        key for item in order.items
+        for key, info in (item.source_payload or {}).get("approved_reorders", {}).items()
+        if info.get("full")
+    }
     supplier_by_customer_item = {
         int(row.customer_order_item_id): row
         for row in supplier_rows
-        if row.customer_order_item_id is not None
+        if row.customer_order_item_id is not None and str(row.id) not in replaced
     }
-    stock_by_customer_item = {
-        int(row.customer_order_item_id): row
-        for row in stock_rows
-        if row.customer_order_item_id is not None
-    }
+    picked = Counter()
+    for row in stock_rows:
+        if row.supplier_receipt_item_id is None:
+            picked[row.customer_order_item_id] += min(
+                int(row.quantity or 0), int(row.picked_quantity or 0)
+            )
 
     for item in order.items or []:
         requested_qty = max(int(item.requested_qty or 0), 0)
         status_value = item.status
 
-        if status_value == CUSTOMER_ORDER_ITEM_STATUS.REJECTED:
-            continue
-
-        if status_value == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK:
-            stock_item = stock_by_customer_item.get(int(item.id))
-            if stock_item is None:
-                return False
-            expected_qty = max(
-                int(stock_item.quantity or requested_qty),
-                requested_qty,
-            )
-            picked_qty = int(stock_item.picked_quantity or 0)
-            if picked_qty < expected_qty:
-                return False
-            continue
-
-        if status_value == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER:
-            supplier_item = supplier_by_customer_item.get(int(item.id))
-            if supplier_item is None:
-                return False
-            received_qty = int(supplier_item.received_quantity or 0)
-            confirmed_qty = supplier_item.confirmed_quantity
-            if received_qty >= requested_qty:
-                continue
-            if confirmed_qty is not None:
-                continue
+        target = item.ship_qty if item.ship_qty is not None else requested_qty
+        if target < 0 or target > requested_qty:
             return False
-
-        return False
-
+        if status_value == CUSTOMER_ORDER_ITEM_STATUS.REJECTED:
+            target = 0
+        elif status_value == CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK:
+            if not target or picked[item.id] < target:
+                return False
+        elif status_value == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER:
+            supplier = supplier_by_customer_item.get(item.id)
+            if supplier is None:
+                return False
+            confirmed = supplier.confirmed_quantity
+            received = int(supplier.received_quantity or 0)
+            if reply_mode == "received":
+                if not target or accepted.get(item.id, 0) < target:
+                    return False
+            elif received < target:
+                if confirmed is None:
+                    return False
+                target = min(target, max(0, received, confirmed))
+        else:
+            return False
+        if quantities is not None:
+            quantities[item.id] = target
     return True
 
 
@@ -4123,6 +4172,7 @@ async def try_finalize_customer_order_response(
         await session.execute(
             select(CustomerOrder)
             .options(selectinload(CustomerOrder.items))
+            .execution_options(populate_existing=True)
             .where(
                 CustomerOrder.id == order_id,
                 CustomerOrder.deleted_at.is_(None),
@@ -4131,29 +4181,65 @@ async def try_finalize_customer_order_response(
     ).scalar_one_or_none()
     if not order:
         return False
-    if order.status == CUSTOMER_ORDER_STATUS.SENT:
+    if order.status != CUSTOMER_ORDER_STATUS.PROCESSED or order.reply_state:
         return False
     if not order.order_config_id:
         return False
-    if not order.response_file_path or not os.path.isfile(order.response_file_path):
-        return False
     if not _customer_order_auto_reply_enabled():
         return False
-    if not await _is_customer_order_ready_for_response(session, order):
+    quantities = {}
+    if not await _is_customer_order_ready_for_response(session, order, quantities):
         return False
 
     config = await crud_customer_order_config.get_by_id(
         session=session,
         config_id=order.order_config_id,
     )
-    if not config:
+    if not config or config.customer_id != order.customer_id or not config.is_active:
         return False
-
-    await _send_order_response_email(session, config, order)
-    return order.status in (
-        CUSTOMER_ORDER_STATUS.SENT,
-        CUSTOMER_ORDER_STATUS.PROCESSED,
+    source = await _load_order_source_file(order)
+    if not source or not order.source_filename:
+        return False
+    filename = os.path.basename(order.source_filename)
+    parsed, _, _, buffer, ext = _parse_order_attachment(source, filename, config)
+    # Do not change fulfilment quantities when generating the customer's attachment.
+    answers = [
+        CustomerOrderItem(
+            row_index=item.row_index, requested_price=item.requested_price,
+            ship_qty=quantities[item.id],
+            reject_qty=int(item.requested_qty or 0) - quantities[item.id],
+        )
+        for item in order.items
+    ]
+    totals = _response_row_totals(answers)
+    if {row.row_index: row.requested_qty for row in parsed} != {
+        index: ship + reject for index, (ship, reject, _) in totals.items()
+    }:
+        logger.warning("Response rows differ from source for order %s", order_id)
+        return False
+    attachment = _build_order_response_buffer(ext, buffer, config, answers)
+    # Claim before contacting the mail service. Ambiguous delivery needs manual review.
+    claimed = await session.scalar(
+        update(CustomerOrder).where(
+            CustomerOrder.id == order_id, CustomerOrder.deleted_at.is_(None),
+            CustomerOrder.status == CUSTOMER_ORDER_STATUS.PROCESSED,
+            CustomerOrder.reply_state.is_(None),
+        ).values(reply_state="sending").returning(CustomerOrder.id)
     )
+    if claimed is None:
+        return False
+    await _write_order_response_file(order, filename, ext, attachment)
+    await session.commit()
+    try:
+        await _send_order_response_email(session, config, order, attachment.getvalue())
+    except Exception:
+        await session.rollback()
+        await session.execute(update(CustomerOrder).where(
+            CustomerOrder.id == order_id, CustomerOrder.reply_state == "sending",
+        ).values(reply_state="failed"))
+        await session.commit()
+        raise
+    return order.reply_state in ("sent", "test")
 
 
 async def _complete_imported_order_processing(
@@ -4919,6 +5005,7 @@ async def retry_customer_order(
     order = await crud_customer_order.get_by_id(session=session, order_id=order_id)
     if not order:
         raise LookupError("Order not found")
+    order_id = order.id
     if (
         (order.external_payload or {}).get("pricelist_routing", {}).get("basis")
         == "review_required"
@@ -4935,6 +5022,23 @@ async def retry_customer_order(
     )
     if not config:
         raise ValueError("Order config not found")
+    if not config.is_active:
+        # Конфигурацию отключили (например, дубль «на удаление»): заказ,
+        # застрявший на ней, переводим на единственную активную настройку
+        # клиента, иначе повтор всегда падает на отключённой.
+        active = [
+            candidate
+            for candidate in await crud_customer_order_config.list_by_customer_id(
+                session=session, customer_id=order.customer_id
+            )
+            if candidate.is_active
+            and (candidate.pricelist_config_id or candidate.reference_pricelist_config_id)
+        ]
+        if len(active) == 1:
+            config = active[0]
+            order.order_config_id = config.id
+            session.add(order)
+            await session.commit()
 
     if order.response_file_path and os.path.isfile(order.response_file_path):
         if _customer_order_auto_reply_enabled():
@@ -5052,7 +5156,7 @@ async def retry_customer_order(
         )
     except Exception as exc:
         await session.rollback()
-        order = await session.get(CustomerOrder, order.id)
+        order = await session.get(CustomerOrder, order_id)
         if not order:
             raise ValueError("Order not found after retry rollback") from exc
         reason = f"Ошибка повторной обработки: {exc}"
@@ -5107,6 +5211,37 @@ async def retry_customer_order_errors_for_config(
     return stats
 
 
+async def _manual_order_provider_config_id(
+    session: AsyncSession,
+    provider_id: int,
+    items: list[dict],
+) -> int | None:
+    """Прайс, к которому относится заказ, собранный из поиска по артикулу.
+
+    Берём прайс из позиций (его передаёт страница), иначе определяем по
+    последнему прайсу, где есть позиция. Если позиции из разных прайсов
+    или прайс не определился — заказ остаётся без привязки.
+    """
+    config_ids: set[int | None] = set()
+    for item in items:
+        config_id = item.get("provider_config_id")
+        if config_id is None and item.get("autopart_id"):
+            _, _, config_id = await _latest_supplier_item_offer(
+                session,
+                provider_id=provider_id,
+                provider_config_id=None,
+                autopart_id=int(item["autopart_id"]),
+            )
+        config_ids.add(int(config_id) if config_id is not None else None)
+    if len(config_ids) != 1 or None in config_ids:
+        return None
+    config_id = next(iter(config_ids))
+    config = await session.get(ProviderPriceListConfig, config_id)
+    if config is None or config.provider_id != provider_id:
+        return None
+    return config_id
+
+
 async def create_manual_supplier_order(
     session: AsyncSession,
     provider_id: int,
@@ -5150,6 +5285,7 @@ async def create_manual_supplier_order(
                 "quantity": quantity,
                 "multiplicity": multiplicity,
                 "price": price_value,
+                "provider_config_id": item.get("provider_config_id"),
                 "min_delivery_day": item.get("min_delivery_day"),
                 "max_delivery_day": item.get("max_delivery_day"),
             }
@@ -5157,8 +5293,12 @@ async def create_manual_supplier_order(
     if not cleaned_items:
         raise ValueError("Items list is empty")
 
+    provider_config_id = await _manual_order_provider_config_id(
+        session, provider_id, cleaned_items
+    )
     supplier_order = SupplierOrder(
         provider_id=provider_id,
+        provider_config_id=provider_config_id,
         status=SUPPLIER_ORDER_STATUS.NEW,
         source_type=ORDER_TRACKING_SOURCE.SEARCH_OFFERS.value,
         created_by_user_id=created_by_user_id,
@@ -6429,18 +6569,28 @@ async def process_customer_orders(
             )
 
 
-async def _resolve_supplier_order_config(
+def _config_order_recipients(config: Optional[ProviderPriceListConfig]) -> list[str]:
+    recipients = _normalize_email_list(getattr(config, "order_emails", None))
+    if not recipients:
+        recipients = _normalize_email_list(getattr(config, "order_email_to", None))
+    return recipients
+
+
+async def _resolve_supplier_order_configs(
     session: AsyncSession,
     order: SupplierOrder,
-) -> Optional[ProviderPriceListConfig]:
-    """Настройка прайса для адресов, темы и пр. при отправке заказа.
+) -> list[ProviderPriceListConfig]:
+    """Настройки прайса, чьи адреса, тема и пр. относятся к заказу.
 
-    Если у поставщика не включено деление заказов по прайсам, заказ хранится
-    без ``provider_config_id``; тогда настройку берём из позиций клиентского
-    заказа, по которым он собран. Однозначной считаем единственную настройку.
+    1. Заказ привязан к одному прайсу — он.
+    2. Иначе прайсы из позиций клиентского заказа, по которым собран заказ
+       (их может быть несколько, если деление по прайсам выключено).
+    3. Иначе (позиции добавлены вручную) — активные прайсы поставщика
+       с заполненными адресами заказа. Раньше в этих случаях письмо
+       уходило на почту из «Контактов», минуя адреса заказов.
     """
     if order.provider_config is not None:
-        return order.provider_config
+        return [order.provider_config]
     config_ids = {
         int(config_id)
         for config_id in (
@@ -6460,9 +6610,109 @@ async def _resolve_supplier_order_config(
         ).all()
         if config_id is not None
     }
-    if len(config_ids) != 1:
-        return None
-    return await session.get(ProviderPriceListConfig, config_ids.pop())
+    if config_ids:
+        configs = (
+            await session.scalars(
+                select(ProviderPriceListConfig)
+                .where(ProviderPriceListConfig.id.in_(config_ids))
+                .order_by(ProviderPriceListConfig.id)
+            )
+        ).all()
+        return list(configs)
+    configs = (
+        await session.scalars(
+            select(ProviderPriceListConfig)
+            .where(
+                ProviderPriceListConfig.provider_id == order.provider_id,
+                ProviderPriceListConfig.is_active.is_(True),
+            )
+            .order_by(ProviderPriceListConfig.id)
+        )
+    ).all()
+    return [config for config in configs if _config_order_recipients(config)]
+
+
+# Повторы отправки заказа поставщику: паузы между попытками растут, чтобы
+# переждать временный сбой почты, но не засыпать поставщика письмами.
+SUPPLIER_ORDER_RETRY_DELAYS_MIN = (1, 2, 3, 5)
+SUPPLIER_ORDER_MAX_SEND_ATTEMPTS = len(SUPPLIER_ORDER_RETRY_DELAYS_MIN) + 1
+SUPPLIER_ORDER_NO_RECIPIENT_ERROR = "Не указан адрес получателя заказа"
+# Старые заказы в ERROR сами не повторяем и не поднимаем тревогу: устаревший
+# заказ поставщику нельзя отправлять без решения человека.
+SUPPLIER_ORDER_RETRY_WINDOW = timedelta(hours=48)
+SUPPLIER_ORDER_ALERT_WINDOW = timedelta(days=7)
+
+
+def _as_moscow(value: datetime | None) -> datetime | None:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=ZoneInfo("Europe/Moscow"))
+    return value
+
+
+def _supplier_order_retry_delay(attempts: int) -> timedelta:
+    index = min(max(int(attempts or 1) - 1, 0), len(SUPPLIER_ORDER_RETRY_DELAYS_MIN) - 1)
+    return timedelta(minutes=SUPPLIER_ORDER_RETRY_DELAYS_MIN[index])
+
+
+def _supplier_order_error_is_permanent(order: SupplierOrder) -> bool:
+    """Ошибки, которые повтор не исправит: нужно вмешательство человека."""
+    return str(order.last_send_error or "").startswith(SUPPLIER_ORDER_NO_RECIPIENT_ERROR)
+
+
+def _supplier_order_retry_due(order: SupplierOrder, now: datetime) -> bool:
+    if order.status != SUPPLIER_ORDER_STATUS.ERROR or order.sent_at is not None:
+        return False
+    if _supplier_order_error_is_permanent(order):
+        return False
+    created = _as_moscow(order.created_at)
+    if created is not None and now - created > SUPPLIER_ORDER_RETRY_WINDOW:
+        return False
+    attempts = int(order.send_attempts or 0)
+    if attempts >= SUPPLIER_ORDER_MAX_SEND_ATTEMPTS:
+        return False
+    last = _as_moscow(order.last_send_attempt_at)
+    if last is None:
+        return True
+    return now - last >= _supplier_order_retry_delay(attempts)
+
+
+async def collect_supplier_order_send_alerts(session: AsyncSession) -> list[dict]:
+    """Заказы, которые не ушли и сами уже не уйдут; помечает, что сообщили."""
+    orders = (
+        await session.execute(
+            select(SupplierOrder)
+            .options(joinedload(SupplierOrder.provider))
+            .where(
+                SupplierOrder.status == SUPPLIER_ORDER_STATUS.ERROR,
+                SupplierOrder.send_alerted_at.is_(None),
+                SupplierOrder.created_at >= now_moscow() - SUPPLIER_ORDER_ALERT_WINDOW,
+            )
+            .with_for_update(of=SupplierOrder, skip_locked=True)
+        )
+    ).scalars().all()
+    alerts = []
+    now = now_moscow()
+    for order in orders:
+        permanent = _supplier_order_error_is_permanent(order)
+        exhausted = int(order.send_attempts or 0) >= SUPPLIER_ORDER_MAX_SEND_ATTEMPTS
+        too_old_to_retry = (
+            order.created_at is not None
+            and now - _as_moscow(order.created_at) > SUPPLIER_ORDER_RETRY_WINDOW
+        )
+        if not (permanent or exhausted or too_old_to_retry):
+            continue
+        order.send_alerted_at = now
+        alerts.append(
+            {
+                "id": order.id,
+                "provider": order.provider.name if order.provider else None,
+                "attempts": int(order.send_attempts or 0),
+                "error": str(order.last_send_error or "")[:300],
+                "permanent": permanent,
+            }
+        )
+    await session.commit()
+    return alerts
 
 
 async def send_supplier_orders(
@@ -6487,6 +6737,7 @@ async def send_supplier_orders(
     orders = result.unique().scalars().all()
     sent = 0
     failed = 0
+    skipped_empty = 0
 
     account = await _get_out_account(session, "orders_out")
     smtp_kwargs = {}
@@ -6495,8 +6746,17 @@ async def send_supplier_orders(
     default_stub_email = await _supplier_order_stub_address_from_settings(session)
 
     for order in orders:
+        if not order.items:
+            # Все позиции убрали (удалили в заказе поставщику или клиент
+            # отказался): пустое письмо поставщику уходить не должно.
+            logger.info("Supplier order %s has no items: not sent, removed", order.id)
+            if order.status in (SUPPLIER_ORDER_STATUS.NEW, SUPPLIER_ORDER_STATUS.SCHEDULED):
+                await session.delete(order)
+            skipped_empty += 1
+            continue
         order.last_send_attempt_at = now_moscow()
         order.last_send_error = None
+        order.send_attempts = int(order.send_attempts or 0) + 1
         provider = order.provider
         is_manual_search_order = order.source_type == ORDER_TRACKING_SOURCE.SEARCH_OFFERS.value
         # Заглушка задаётся в карточке поставщика; ручные заказы из поиска
@@ -6510,14 +6770,15 @@ async def send_supplier_orders(
                 or default_stub_email
             )
         )
-        order_config = await _resolve_supplier_order_config(session, order)
-        configured_recipients = _normalize_email_list(
-            getattr(order_config, "order_emails", None)
-        )
-        if not configured_recipients:
-            configured_recipients = _normalize_email_list(
-                getattr(order_config, "order_email_to", None)
-            )
+        order_configs = await _resolve_supplier_order_configs(session, order)
+        # Тема и название прайса берутся только когда прайс один; при
+        # нескольких прайсах адреса объединяем, тема остаётся стандартной.
+        order_config = order_configs[0] if len(order_configs) == 1 else None
+        configured_recipients: list[str] = []
+        for candidate in order_configs:
+            for address in _config_order_recipients(candidate):
+                if address not in configured_recipients:
+                    configured_recipients.append(address)
         original_recipient = (
             ",".join(configured_recipients)
             or _build_supplier_order_recipient(provider, use_override=False)
@@ -6525,7 +6786,7 @@ async def send_supplier_orders(
         to_email = override_email or original_recipient
         if not to_email:
             order.status = SUPPLIER_ORDER_STATUS.ERROR
-            order.last_send_error = "Не указан адрес получателя заказа"
+            order.last_send_error = SUPPLIER_ORDER_NO_RECIPIENT_ERROR
             failed += 1
             continue
 
@@ -6586,11 +6847,38 @@ async def send_supplier_orders(
                 attachment_bytes,
                 attachment_filename,
                 True,
+                log_source="supplier_order",
+                log_source_id=order.id,
+                auto_retry=False,
                 **smtp_kwargs,
             )
             # Транспорт почты не бросает исключение, а возвращает False
             # (например, SMTP-порт закрыт): без проверки заказ ложно
             # помечался бы отправленным.
+            if delivered is False and (
+                int(order.send_attempts or 0) >= SUPPLIER_ORDER_MAX_SEND_ATTEMPTS
+            ):
+                # Последняя попытка основного канала не удалась — запасной
+                # канал Resend, чтобы заказ не остался неотправленным.
+                delivered, fallback_error = await asyncio.to_thread(
+                    send_via_resend_fallback,
+                    to_email,
+                    subject,
+                    body,
+                    attachment_bytes,
+                    attachment_filename,
+                    True,
+                )
+                if delivered:
+                    logger.warning(
+                        "Supplier order %s sent via Resend fallback", order.id
+                    )
+                else:
+                    logger.error(
+                        "Supplier order %s Resend fallback failed: %s",
+                        order.id,
+                        fallback_error,
+                    )
             if delivered is False:
                 raise RuntimeError(
                     "Письмо не отправлено: ошибка почтового транспорта, "
@@ -6599,6 +6887,7 @@ async def send_supplier_orders(
             order.status = SUPPLIER_ORDER_STATUS.SENT
             order.sent_at = now_moscow()
             order.last_send_error = None
+            order.send_alerted_at = None
             sent += 1
         except Exception as exc:
             logger.error(
@@ -6612,7 +6901,10 @@ async def send_supplier_orders(
             failed += 1
 
     await session.commit()
-    return {"sent": sent, "failed": failed}
+    result = {"sent": sent, "failed": failed}
+    if skipped_empty:
+        result["skipped_empty"] = skipped_empty
+    return result
 
 
 def _latest_supplier_order_cutoff(
@@ -6668,6 +6960,18 @@ async def send_scheduled_supplier_orders(session: AsyncSession) -> Dict[str, int
         )
     ).scalars().all()
     order_ids = []
+    # Не ушедшие заказы повторяем сами: раньше после первой ошибки заказ
+    # оставался в ERROR навсегда, пока кто-то не нажмёт «Отправить».
+    retry_orders = (
+        await session.execute(
+            select(SupplierOrder)
+            .where(SupplierOrder.status == SUPPLIER_ORDER_STATUS.ERROR)
+            .with_for_update(of=SupplierOrder, skip_locked=True)
+        )
+    ).scalars().all()
+    order_ids.extend(
+        order.id for order in retry_orders if _supplier_order_retry_due(order, now)
+    )
     for order in orders:
         if order.status == SUPPLIER_ORDER_STATUS.SCHEDULED:
             order_ids.append(order.id)
