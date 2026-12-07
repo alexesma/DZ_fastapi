@@ -133,6 +133,7 @@ async def get_assembly_page(
     search: str | None = None,
     view: Literal["work", "dates"] = "work",
     dispatch_day: date | None = None,
+    include_unscheduled: bool = False,
     grouped: bool = False,
     page: int = 1,
     page_size: int = 50,
@@ -141,7 +142,8 @@ async def get_assembly_page(
     return await list_assembly_page(
         session, customer_id=customer_id, customer_group=customer_group,
         date_from=date_from, date_to=date_to, search=search,
-        dispatch_day=dispatch_day, open_only=view == "work", grouped=grouped, page=max(page, 1),
+        dispatch_day=dispatch_day, include_unscheduled=include_unscheduled,
+        open_only=view == "work", grouped=grouped, page=max(page, 1),
         page_size=min(max(page_size, 1), 100),
     )
 

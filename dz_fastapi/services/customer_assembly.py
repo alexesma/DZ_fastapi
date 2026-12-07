@@ -80,6 +80,7 @@ async def list_assembly_page(
     customer_group: str | None = None, date_from: date | None = None,
     date_to: date | None = None, search: str | None = None,
     dispatch_day: date | None = None,
+    include_unscheduled: bool = False,
     grouped: bool = False, open_only: bool = True, page: int = 1, page_size: int = 50,
 ):
     stmt = select(CustomerOrder.id).where(CustomerOrder.deleted_at.is_(None))
@@ -123,8 +124,11 @@ async def list_assembly_page(
         groups = defaultdict(list)
         for oid, cid, received, override, calendar in meta:
             plan = dispatch_plan(calendar, received, override)
-            if dispatch_day and (not plan or plan["day"] != dispatch_day):
-                continue
+            if dispatch_day:
+                if plan and plan["day"] != dispatch_day:
+                    continue
+                if not plan and not include_unscheduled:
+                    continue
             key = (plan["ready"].isoformat() if plan else "~", cid or 0, 0 if cid else oid)
             groups[key].append(oid)
         start = (page - 1) * page_size

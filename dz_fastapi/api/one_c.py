@@ -91,6 +91,7 @@ from dz_fastapi.services.one_c_exchange import (
     list_shipments_for_1c,
     reset_shipments_sync_status,
 )
+from dz_fastapi.services.one_c_exchange_cadence import exchange_cadence
 from dz_fastapi.services.one_c_operator_queue import IssueKind, list_operator_issues
 from dz_fastapi.services.one_c_outbox import (
     CHANNEL_COMMERCEML,
@@ -442,6 +443,18 @@ async def enterprise_data_duplicate_chains(
     _: User = Depends(require_admin),
 ):
     return await duplicate_chains(session)
+
+
+@router.get(
+    "/enterprise-data/cadence",
+    summary="Каденция обмена: время отправки и чтения сообщений, интервалы между запусками",
+)
+async def enterprise_data_cadence(
+    days: int = Query(default=3, ge=1, le=30),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await exchange_cadence(session, days=days)
 
 
 @router.get("/enterprise-data/operator-issues", summary="Расхождения для оператора УНФ")

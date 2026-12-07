@@ -174,3 +174,21 @@ async def test_paginate_complete_departures(async_client, test_session, created_
     })
     assert selected.json()["total"] == 1
     assert [row["number"] for row in selected.json()["items"]] == ["RUN-0", "RUN-1"]
+
+    test_session.add(CustomerOrder(
+        customer_id=created_customers[1].id, order_number="NO-SCHEDULE",
+        status="PROCESSED", received_at=today,
+        items=[CustomerOrderItem(
+            oem="XYZ", brand="TEST", requested_qty=1, ship_qty=1, status="SUPPLIER",
+        )],
+    ))
+    await test_session.commit()
+    with_unscheduled = await async_client.get("/customer-orders/assembly/page", params={
+        "grouped": True, "dispatch_day": today.date().isoformat(),
+        "include_unscheduled": True,
+    })
+    assert with_unscheduled.status_code == 200, with_unscheduled.text
+    data = with_unscheduled.json()
+    assert data["total"] == 2
+    assert [row["number"] for row in data["items"]] == ["RUN-0", "RUN-1", "NO-SCHEDULE"]
+    assert data["items"][-1]["dispatch"] is None
