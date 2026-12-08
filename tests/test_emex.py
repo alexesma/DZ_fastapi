@@ -402,3 +402,14 @@ async def test_emex_unknown_job_is_resolved_by_admin(
 
     with pytest.raises(Exception, match="не ждёт"):
         await resolve_emex_job(job.id, EmexResolveInput(document_id=1), None, test_session)
+
+
+def test_price_parts_stay_below_gateway_body_limit():
+    offer = {
+        "makeName": "BOSCH", "detailNumber": "A123456789", "price": 1250.5,
+        "quantity": 6, "pack": 2, "partDescription": "Фильтр масляный двигателя",
+    }
+    parts = list(emex.encode_parts([offer] * 20_000))
+    assert len(parts) > 1
+    assert all(sum(len(row) + 1 for row in rows) < 512 * 1024 for _, rows in parts)
+    assert sum(len(rows) for _, rows in parts) == 20_000

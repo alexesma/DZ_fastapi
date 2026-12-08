@@ -65,7 +65,8 @@ async def request(client, method, path, *, params=None, payload=None, content=No
     try:
         result = response.json()
     except ValueError as exc:
-        raise EmexError(f"Emex вернул ответ без JSON (HTTP {response.status_code})",
+        hint = " Слишком большой блок прайса" if response.status_code == 413 else ""
+        raise EmexError(f"Emex вернул ответ без JSON (HTTP {response.status_code}).{hint}",
                         status=response.status_code) from exc
     if not isinstance(result, dict):
         raise EmexError("Неожиданный формат ответа Emex")
@@ -104,7 +105,8 @@ def offer_rows(rows, *, in_stock: bool, seen=None) -> Iterator[dict]:
         }
 
 
-def encode_parts(offers, *, max_rows=10_000, max_bytes=8 * 1024 * 1024):
+# Шлюз Emex отвечает HTTP 413 на тела порядка мегабайта, поэтому блоки небольшие.
+def encode_parts(offers, *, max_rows=5_000, max_bytes=512 * 1024):
     part, rows, size = 1, [], 0
     for offer in offers:
         encoded = json.dumps(offer, ensure_ascii=False, separators=(",", ":")).encode()
