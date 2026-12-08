@@ -833,6 +833,9 @@ def process_telegram_once(
     return sent
 
 
+_LAST_PRINTERS: list[str] | None = None
+
+
 def process_print_once(client: ApiClient, config: RelayConfig,
                        register: bool = False) -> int:
     """Spool assigned jobs once; never automatically reprint an uncertain job."""
@@ -841,7 +844,20 @@ def process_print_once(client: ApiClient, config: RelayConfig,
     printers = installed_printers()
     if register:
         client.register_printers(config.print_machine_id, printers)
-        logger.info("Обнаружено принтеров Windows: %d", len(printers))
+        global _LAST_PRINTERS
+        if printers != _LAST_PRINTERS:
+            _LAST_PRINTERS = list(printers)
+            logger.info(
+                "Принтеры Windows переданы на сервер (компьютер %s): %s",
+                config.print_machine_id, ", ".join(printers) or "список пуст",
+            )
+            if not printers:
+                logger.warning(
+                    "Windows не показал ни одного принтера этому пользователю. "
+                    "Запустите программу под тем же пользователем, у которого "
+                    "установлены принтеры, и проверьте DZEmailRelay.exe "
+                    "--check-printers"
+                )
     jobs = client.claim_print_jobs(config.print_machine_id)
     for job in jobs:
         try:
@@ -977,6 +993,14 @@ def main() -> int:
         )
     config = load_config(str(config_path))
     logger.info("Версия релея: %s", RELAY_VERSION)
+    if config.print_enabled:
+        logger.info("Печать включена, компьютер в DragonZap: %s",
+                    config.print_machine_id)
+    else:
+        logger.info(
+            'Печать выключена: принтеры не передаются на сервер. '
+            'Включите её в config.json: "printing": {"enabled": true}'
+        )
     client = ApiClient(config)
     client.login()
     global UNCONFIRMED

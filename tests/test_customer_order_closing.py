@@ -281,3 +281,56 @@ async def test_refresh_marks_shipped_and_partial(
     assert changed == 2
     assert states[full.id] == "shipped"
     assert states[part.id] == "partial"
+
+
+@pytest.mark.asyncio
+async def test_evening_closing_answers_emex_with_reduced_quantity(
+    test_session, created_customers, created_providers, monkeypatch
+):
+    import json
+
+    import httpx
+
+    from dz_fastapi.models.partner import CustomerPriceListConfig
+    from dz_fastapi.services import customer_order_closing, emex, emex_orders
+
+    customer = created_customers[0]
+    price_config = CustomerPriceListConfig(
+        customer_id=customer.id, name="Emex", emex_price_list_code="ABCD"
+    )
+    test_session.add(price_config)
+    await test_session.flush()
+    order, item = await _order(test_session, customer, received_at=_msk(2026, 11, 16))
+    order.external_source = "emex"
+    order.external_order_id = "t-1"
+    order.external_payload = {
+        "config_id": price_config.id,
+        "remote": {
+            "priceListCode": "ABCD", "orderDetailSubId": 1001, "status": "new",
+            "orderedQuantity": 5, "confirmedQuantity": None,
+        },
+    }
+    await _supplier_row(test_session, created_providers[0], item, quantity=5, received=2)
+    await test_session.commit()
+
+    sent = []
+
+    def mock(req):
+        sent.append(json.loads(req.content))
+        return httpx.Response(200, json={"items": [
+            {"orderDetailSubId": 1001, "confirmedQuantity": 2, "status": "confirmed"}
+        ]})
+
+    monkeypatch.setattr(
+        emex_orders, "emex_client",
+        lambda config_id: httpx.AsyncClient(
+            base_url=emex.EMEX_URL, transport=httpx.MockTransport(mock)
+        ),
+    )
+    monkeypatch.setenv("CUSTOMER_ORDER_AUTO_REPLY_ENABLED", "1")
+
+    await close_unfulfilled_wholesale_items(test_session, now=_msk(2026, 11, 17, 21))
+    answered = await customer_order_closing.answer_emex_orders(test_session, [order.id])
+
+    assert answered == [order.id]
+    assert sent == [{"items": [{"orderDetailSubId": 1001, "quantity": 2}]}]

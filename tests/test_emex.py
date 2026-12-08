@@ -372,3 +372,33 @@ async def test_emex_stickers_use_one_remote_document_and_dedicated_printer(
     with pytest.raises(ValueError, match="Emex"):
         await emex_stickers.cancel_unstarted_stickers(test_session, shipment.id)
     await test_session.rollback()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("document_id", [456, None])
+async def test_emex_unknown_job_is_resolved_by_admin(
+    test_session, document_id,
+):
+    from dz_fastapi.api.print_jobs import EmexResolveInput, resolve_emex_job
+    from dz_fastapi.models.printing import PrintDevice, PrintJob
+
+    printer = PrintDevice(machine_id="warehouse", display_name="Tape", system_name="Zebra")
+    test_session.add(printer)
+    await test_session.flush()
+    job = PrintJob(
+        request_key="emex-stickers-resolve", device_id=printer.id, kind="label",
+        title="Emex", html="", status="emex_unknown", error="Проверьте документ",
+        emex_context={"config_id": 1, "shipment_id": 7, "create_started": True},
+    )
+    test_session.add(job)
+    await test_session.commit()
+
+    await resolve_emex_job(job.id, EmexResolveInput(document_id=document_id), None, test_session)
+    await test_session.refresh(job)
+
+    assert job.status == "emex_prepare" and job.error is None
+    assert job.emex_context.get("document_id") == document_id
+    assert job.emex_context.get("create_started") == (True if document_id else None)
+
+    with pytest.raises(Exception, match="не ждёт"):
+        await resolve_emex_job(job.id, EmexResolveInput(document_id=1), None, test_session)

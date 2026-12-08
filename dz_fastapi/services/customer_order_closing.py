@@ -280,7 +280,46 @@ async def run_evening_closing(session: AsyncSession) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             await session.rollback()
             logger.exception("Не удалось обновить ответ клиенту: order_id=%s", order_id)
+    stats["emex_answered"] = await answer_emex_orders(session, stats["changed_order_ids"])
     return stats
+
+
+async def answer_emex_orders(session: AsyncSession, order_ids: list[int]) -> list[int]:
+    """Сообщить Emex новое количество по заказам, которые закрыл вечерний отказ.
+
+    Заказы Emex отвечаются через API, а не файлом, поэтому без этого шага Emex
+    так и ждал бы прежнее количество. Отвечаем только при включённом автоответе
+    клиентам; иначе заказ остаётся для кнопки «Ответить» на вкладке Emex.
+    """
+    from dz_fastapi.services.customer_orders import _customer_order_auto_reply_enabled
+    from dz_fastapi.services.emex import EmexError
+    from dz_fastapi.services.emex_orders import SOURCE, respond_orders
+
+    if not order_ids or not _customer_order_auto_reply_enabled():
+        return []
+    orders = (
+        await session.scalars(
+            select(CustomerOrder)
+            .options(selectinload(CustomerOrder.items))
+            .where(CustomerOrder.id.in_(order_ids), CustomerOrder.external_source == SOURCE)
+        )
+    ).all()
+    answered: list[int] = []
+    for order in orders:
+        config_id = (order.external_payload or {}).get("config_id")
+        if not config_id:
+            continue
+        quantity = sum(int(item.ship_qty or 0) for item in order.items)
+        try:
+            await respond_orders(session, int(config_id), {order.id: quantity})
+            answered.append(order.id)
+        except (EmexError, KeyError):
+            await session.rollback()
+            logger.warning(
+                "Emex: ответ после вечернего отказа не отправлен, order_id=%s", order.id,
+                exc_info=True,
+            )
+    return answered
 
 
 async def refresh_open_fulfillment_states(

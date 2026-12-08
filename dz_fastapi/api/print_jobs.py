@@ -71,6 +71,11 @@ class PrintJobInput(BaseModel):
         return value
 
 
+class EmexResolveInput(BaseModel):
+    # Номер документа Emex, если он найден в кабинете; None — документа там нет.
+    document_id: int | None = Field(default=None, ge=1)
+
+
 class PrintErrorInput(BaseModel):
     error: str = Field(min_length=1, max_length=2000)
 
@@ -332,6 +337,32 @@ async def retry_job(
     job.status = "emex_prepare" if job.emex_context and not job.pdf_base64 else "pending"
     job.claimed_by = None
     job.claimed_at = None
+    job.error = None
+    await session.commit()
+    return _job_out(job)
+
+
+@router.post("/admin/jobs/{job_id}/emex-resolve")
+async def resolve_emex_job(
+    job_id: int,
+    data: EmexResolveInput,
+    _admin: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_session),
+):
+    """Закрыть неопределённое создание документа Emex после сверки в кабинете."""
+    job = await session.get(PrintJob, job_id, with_for_update={"of": PrintJob})
+    if job is None or not job.emex_context:
+        raise HTTPException(status_code=404, detail="Задание Emex не найдено")
+    if job.status != "emex_unknown":
+        raise HTTPException(status_code=409, detail="Задание не ждёт сверки с Emex")
+    context = dict(job.emex_context)
+    if data.document_id:
+        context["document_id"] = data.document_id
+    else:
+        context.pop("document_id", None)
+        context.pop("create_started", None)
+    job.emex_context = context
+    job.status = "emex_prepare"
     job.error = None
     await session.commit()
     return _job_out(job)
