@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -17,7 +17,10 @@ from dz_fastapi.models.etrn import (
 )
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
+    ShipmentDocumentItem,
     ShipmentDocumentStatus,
+    ShipmentPackage,
+    ShipmentPackageItem,
     StockOrderPackage,
     StockOrderPackageItem,
 )
@@ -116,43 +119,72 @@ async def add_shipments(
         raise TripError("В рейс после закрытия погрузки добавлять нельзя")
     stops = {s.customer_id: s for s in trip.stops if s.customer_id}
     for shipment_id in shipment_ids:
-        shipment = await _get(session, ShipmentDocument, shipment_id, "Реализация")
+        shipment = await session.get(
+            ShipmentDocument, shipment_id, populate_existing=True,
+            with_for_update={"of": ShipmentDocument},
+        )
+        if shipment is None:
+            raise TripError(f"Реализация не найдена (id={shipment_id})")
         if shipment.status == ShipmentDocumentStatus.CANCELLED:
             raise TripError(f"Реализация {shipment_id} отменена")
         other = await session.scalar(
             select(TripShipment).where(TripShipment.shipment_id == shipment.id)
         )
-        if other is not None:
-            if other.trip_id == trip.id:
-                continue
-            raise TripError(
-                f"Реализация {shipment_id} уже в рейсе №{other.trip_id}"
-            )
-        stop = stops.get(shipment.customer_id)
-        if stop is None and shipment.customer_id:
-            stop = TripStop(
-                trip_id=trip.id, sequence=len(trip.stops) + 1,
-                customer_id=shipment.customer_id,
-            )
-            session.add(stop)
-            await session.flush()
-            stops[shipment.customer_id] = stop
-            trip.stops.append(stop)
-        session.add(TripShipment(
-            trip_id=trip.id, shipment_id=shipment.id,
-            stop_id=stop.id if stop else None,
-        ))
-        packages = (await session.scalars(
-            select(StockOrderPackage)
-            .join(StockOrder, StockOrder.id == StockOrderPackage.stock_order_id)
-            .where(StockOrder.shipment_document_id == shipment.id)
-        )).all()
-        for package in packages:
-            session.add(TripPackage(
-                trip_id=trip.id, package_id=package.id, shipment_id=shipment.id
+        if other is not None and other.trip_id != trip.id:
+            raise TripError(f"Реализация {shipment_id} уже в рейсе №{other.trip_id}")
+        if other is None:
+            stop = stops.get(shipment.customer_id)
+            if stop is None and shipment.customer_id:
+                stop = TripStop(
+                    trip_id=trip.id, sequence=len(trip.stops) + 1,
+                    customer_id=shipment.customer_id,
+                )
+                session.add(stop)
+                await session.flush()
+                stops[shipment.customer_id] = stop
+                trip.stops.append(stop)
+            session.add(TripShipment(
+                trip_id=trip.id, shipment_id=shipment.id,
+                stop_id=stop.id if stop else None,
             ))
+        if shipment.assembly_managed:
+            await _add_realization_boxes(session, trip, shipment)
+        elif other is None:
+            packages = (await session.scalars(
+                select(StockOrderPackage)
+                .join(StockOrder, StockOrder.id == StockOrderPackage.stock_order_id)
+                .where(StockOrder.shipment_document_id == shipment.id)
+            )).all()
+            for package in packages:
+                session.add(TripPackage(
+                    trip_id=trip.id, package_id=package.id, shipment_id=shipment.id,
+                ))
     await session.commit()
     return await load_trip(session, trip_id)
+
+
+async def _add_realization_boxes(session: AsyncSession, trip: Trip, shipment: ShipmentDocument):
+    if shipment.status != ShipmentDocumentStatus.POSTED:
+        raise TripError(f"Проведите реализацию {shipment.id} перед добавлением коробок в рейс")
+    legacy = await session.scalar(select(TripPackage.id).where(
+        TripPackage.trip_id == trip.id, TripPackage.shipment_id == shipment.id,
+        TripPackage.package_id.is_not(None),
+    ).limit(1))
+    if legacy is not None:
+        return
+    boxes = (await session.scalars(
+        select(ShipmentPackage).where(ShipmentPackage.document_id == shipment.id)
+    )).all()
+    if not boxes or any(box.sealed_at is None for box in boxes):
+        raise TripError(f"В реализации {shipment.id} нет полного комплекта закрытых коробок")
+    existing = set(await session.scalars(select(TripPackage.shipment_package_id).where(
+        TripPackage.trip_id == trip.id, TripPackage.shipment_id == shipment.id,
+    )))
+    for box in boxes:
+        if box.id not in existing:
+            session.add(TripPackage(
+                trip_id=trip.id, shipment_package_id=box.id, shipment_id=shipment.id,
+            ))
 
 
 # ------------------------------------------------------------ погрузка
@@ -166,7 +198,7 @@ def loading_progress(trip: Trip) -> dict[str, Any]:
         "expected": len(expected),
         "loaded": len(loaded),
         "missing": [
-            {"trip_package_id": p.id, "barcode": p.package.barcode,
+            {"trip_package_id": p.id, "barcode": p.barcode,
              "shipment_id": p.shipment_id}
             for p in missing
         ],
@@ -180,12 +212,17 @@ async def scan_package(
     if trip.status not in ("planned", "loading"):
         raise TripError("Погрузка этого рейса уже закрыта")
     code = (barcode or "").strip()
-    row = next((p for p in trip.packages if p.package.barcode == code), None)
+    row = next((p for p in trip.packages if p.barcode == code), None)
     if row is None:
         elsewhere = await session.scalar(
             select(TripPackage.trip_id)
-            .join(StockOrderPackage, StockOrderPackage.id == TripPackage.package_id)
-            .where(StockOrderPackage.barcode == code)
+            .outerjoin(StockOrderPackage, StockOrderPackage.id == TripPackage.package_id)
+            .outerjoin(ShipmentPackage, ShipmentPackage.id == TripPackage.shipment_package_id)
+            .where(or_(
+                StockOrderPackage.barcode == code,
+                ("DZ-BOX-" + cast(ShipmentPackage.document_id, String)
+                 + "-" + cast(ShipmentPackage.number, String)) == code,
+            ))
         )
         if elsewhere is not None:
             raise TripError(f"Коробка {code} относится к рейсу №{elsewhere}")
@@ -206,6 +243,14 @@ async def close_loading(
     trip = await load_trip(session, trip_id)
     if trip.status not in ("planned", "loading"):
         raise TripError("Погрузка уже закрыта")
+    for link in trip.shipments:
+        shipment = await session.get(
+            ShipmentDocument, link.shipment_id, populate_existing=True,
+            with_for_update={"of": ShipmentDocument},
+        )
+        if shipment is not None and shipment.assembly_managed:
+            await _add_realization_boxes(session, trip, shipment)
+    trip = await load_trip(session, trip_id)
     progress = loading_progress(trip)
     if progress["missing"] and not (note or "").strip():
         codes = ", ".join(m["barcode"] for m in progress["missing"][:10])
@@ -242,7 +287,7 @@ async def hand_over(
         raise TripError("Результат: delivered, refused или lost")
     if result == "delivered" and not (received_by or "").strip():
         raise TripError("Укажите, кто принял коробки")
-    by_code = {p.package.barcode: p for p in trip.packages}
+    by_code = {p.barcode: p for p in trip.packages}
     now = now_moscow()
     for code in barcodes:
         row = by_code.get(code.strip())
@@ -275,18 +320,27 @@ async def _warehouse_address(session: AsyncSession) -> Optional[TransportAddress
 
 
 async def cargo_weight(
-    session: AsyncSession, package_ids: list[int]
+    session: AsyncSession, package_ids: list[int], shipment_package_ids: list[int] | None = None,
 ) -> tuple[float, int]:
-    """Масса брутто коробок, кг, и число позиций без известного веса."""
-    if not package_ids:
-        return 0.0, 0
-    rows = (await session.execute(
-        select(StockOrderPackageItem.quantity, AutoPart.weight)
-        .join(StockOrderItem,
-              StockOrderItem.id == StockOrderPackageItem.stock_order_item_id)
-        .outerjoin(AutoPart, AutoPart.id == StockOrderItem.autopart_id)
-        .where(StockOrderPackageItem.package_id.in_(package_ids))
-    )).all()
+    """Масса коробок, кг, и число позиций без известного веса."""
+    rows = []
+    if package_ids:
+        rows.extend((await session.execute(
+            select(StockOrderPackageItem.quantity, AutoPart.weight)
+            .join(StockOrderItem, StockOrderItem.id == StockOrderPackageItem.stock_order_item_id)
+            .outerjoin(AutoPart, AutoPart.id == StockOrderItem.autopart_id)
+            .where(StockOrderPackageItem.package_id.in_(package_ids))
+        )).all())
+    if shipment_package_ids:
+        rows.extend((await session.execute(
+            select(ShipmentPackageItem.quantity, AutoPart.weight)
+            .join(
+                ShipmentDocumentItem,
+                ShipmentDocumentItem.id == ShipmentPackageItem.shipment_item_id,
+            )
+            .outerjoin(AutoPart, AutoPart.id == ShipmentDocumentItem.autopart_id)
+            .where(ShipmentPackageItem.package_id.in_(shipment_package_ids))
+        )).all())
     total = sum(int(qty) * float(weight) for qty, weight in rows if weight)
     unknown = sum(1 for _, weight in rows if not weight)
     return round(total, 3), unknown
@@ -313,7 +367,8 @@ async def waybill_prefill(
     customer_packages = [p for p in trip.packages if p.shipment_id in doc_ids]
     places = len(customer_packages)
     computed, unknown = await cargo_weight(
-        session, [p.package_id for p in customer_packages]
+        session, [p.package_id for p in customer_packages if p.package_id is not None],
+        [p.shipment_package_id for p in customer_packages if p.shipment_package_id is not None],
     )
     weight = gross_weight if gross_weight else computed
     stop = next((s for s in trip.stops if s.customer_id == customer_id), None)
@@ -585,7 +640,7 @@ async def trip_view(session: AsyncSession, trip: Trip) -> dict[str, Any]:
         "loading": progress,
         "packages": [
             {
-                "barcode": p.package.barcode,
+                "barcode": p.barcode,
                 "shipment_id": p.shipment_id,
                 "loaded_at": p.loaded_at,
                 "handed_over_at": p.handed_over_at,

@@ -13,13 +13,14 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.notification import AppNotification, AppNotificationLevel
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
 from dz_fastapi.services.notifications import create_admin_notifications
+from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status
 from dz_fastapi.services.one_c_enterprise_dispatch import enabled_enterprise_entities
 from dz_fastapi.services.one_c_production_dependencies import (
@@ -110,7 +111,7 @@ async def exchange_health(
                 *scope,
                 OneCExchangeEvent.event_type == "posted",
                 OneCExchangeEvent.ed_transport_confirmed_at.is_not(None),
-                OneCExchangeEvent.ed_unf_posted.is_(None),
+                or_(~current_unf_answer(), OneCExchangeEvent.ed_unf_posted.is_(None)),
             )
         )
     ).one()

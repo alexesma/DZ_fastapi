@@ -21,7 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from dz_fastapi.core.time import now_moscow
+from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentItem,
@@ -68,8 +68,9 @@ def next_working_day(day: date) -> date:
 
 def closing_deadline(received_at: datetime) -> datetime:
     """Момент, после которого непоступившие позиции заказа уходят в отказ."""
+    local = received_at.astimezone(MOSCOW_TZ) if received_at.tzinfo else received_at
     return datetime.combine(
-        next_working_day(received_at.date()), time(CLOSING_HOUR, 0), tzinfo=received_at.tzinfo
+        next_working_day(local.date()), time(CLOSING_HOUR, 0), tzinfo=MOSCOW_TZ,
     )
 
 

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.models.inventory import ReturnDocumentStatus, ReturnToSupplier, ShipmentDocument
@@ -176,6 +176,16 @@ DOCUMENT_MAP: list[dict[str, Any]] = [
 _EXPORTABLE = tuple(_EVENT_OBJECT_TYPES) + ("stock_document",)
 
 
+def current_unf_answer():
+    return and_(
+        OneCExchangeEvent.ed_unf_received_at.is_not(None),
+        or_(
+            OneCExchangeEvent.ed_sent_at.is_(None),
+            OneCExchangeEvent.ed_unf_received_at >= OneCExchangeEvent.ed_sent_at,
+        ),
+    )
+
+
 def _stage_expression():
     return case(
         (OneCExchangeEvent.ed_excluded_at.is_not(None), "quarantine"),
@@ -188,6 +198,7 @@ def _stage_expression():
         ),
         (OneCExchangeEvent.ed_message_no.is_(None), "queued"),
         (OneCExchangeEvent.ed_transport_confirmed_at.is_(None), "sent"),
+        (~current_unf_answer(), "read"),
         (OneCExchangeEvent.ed_unf_posted.is_(True), "posted"),
         (OneCExchangeEvent.ed_unf_posted.is_(False), "unposted"),
         (OneCExchangeEvent.ed_unf_received_at.is_not(None), "created"),
@@ -201,22 +212,24 @@ def event_stage(event: OneCExchangeEvent) -> dict[str, Any]:
     ``None`` значит «не подтверждено»: УНФ приняла сообщение, но о документе
     ничего не сообщила.
     """
+    delivered = event.ed_transport_confirmed_at is not None
+    answered = delivered and event.ed_unf_received_at is not None and (
+        event.ed_sent_at is None or event.ed_unf_received_at >= event.ed_sent_at
+    )
     if event.ed_excluded_at is not None:
         name = "quarantine"
     elif event.ed_message_no is None:
         name = "error" if event.ed_last_error else "queued"
     elif event.ed_transport_confirmed_at is None:
         name = "sent"
+    elif not answered:
+        name = "read"
     elif event.ed_unf_posted is True:
         name = "posted"
     elif event.ed_unf_posted is False:
         name = "unposted"
-    elif event.ed_unf_received_at is not None:
-        name = "created"
     else:
-        name = "read"
-    delivered = event.ed_transport_confirmed_at is not None
-    answered = event.ed_unf_received_at is not None
+        name = "created"
     return {
         "stage": name,
         "title": STAGE_TITLES[name],

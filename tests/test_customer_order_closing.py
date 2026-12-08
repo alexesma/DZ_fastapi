@@ -35,6 +35,7 @@ def _msk(year, month, day, hour=12):
     "received, expected",
     [
         (_msk(2026, 11, 16), date(2026, 11, 17)),  # пн → вт
+        (datetime.fromisoformat("2026-11-16T22:00:00+00:00"), date(2026, 11, 18)),
         (_msk(2026, 11, 20), date(2026, 11, 23)),  # пт → пн
         (_msk(2026, 11, 21), date(2026, 11, 23)),  # сб → пн
     ],

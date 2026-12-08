@@ -1,5 +1,14 @@
 """Рейсы: перевозка реализаций клиентам, погрузка и передача коробок."""
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 
 from dz_fastapi.core.db import Base
@@ -122,7 +131,10 @@ class TripPackage(Base):
     )
     package_id = Column(
         Integer, ForeignKey("stockorderpackage.id", ondelete="CASCADE"),
-        nullable=False, index=True,
+        nullable=True, index=True,
+    )
+    shipment_package_id = Column(
+        Integer, ForeignKey("shipmentpackage.id", ondelete="RESTRICT"), nullable=True,
     )
     shipment_id = Column(
         Integer, ForeignKey("shipmentdocument.id", ondelete="SET NULL"),
@@ -140,6 +152,20 @@ class TripPackage(Base):
     trip = relationship("Trip", back_populates="packages")
     package = relationship("StockOrderPackage", lazy="selectin")
 
+    shipment_package = relationship("ShipmentPackage", lazy="selectin")
+
+    @property
+    def barcode(self) -> str:
+        if self.shipment_package is not None:
+            box = self.shipment_package
+            return f"DZ-BOX-{box.document_id}-{box.number}"
+        return self.package.barcode
+
     __table_args__ = (
         UniqueConstraint("package_id", name="uq_trip_package_once"),
+        UniqueConstraint("shipment_package_id", name="uq_trip_shipment_package_once"),
+        CheckConstraint(
+            "(package_id IS NULL) <> (shipment_package_id IS NULL)",
+            name="ck_trip_package_source",
+        ),
     )

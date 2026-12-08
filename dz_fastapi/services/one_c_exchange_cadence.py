@@ -33,7 +33,7 @@ def summarize_cadence(
     gaps = [_minutes(b - a) for a, b in zip(confirmed, confirmed[1:])]
     tolerance = max(2.0, expected_minutes * 0.3)
     on_schedule = [
-        g for g in gaps if abs(g - expected_minutes) <= tolerance or g % expected_minutes <= 1
+        g for g in gaps if abs(g - expected_minutes) <= tolerance
     ]
     return {
         "expected_interval_minutes": expected_minutes,

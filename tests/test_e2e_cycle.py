@@ -199,6 +199,47 @@ async def test_evening_and_morning_orders_go_into_one_shipment(
     shipments = (await test_session.execute(select(ShipmentDocument))).scalars().all()
     assert len(shipments) == 1
 
+    from dz_fastapi.services import trips
+
+    created_autopart.weight = Decimal("0.5")
+    await test_session.commit()
+    shipment_id = created.json()["id"]
+    boxes_url = f"/customer-orders/assembly/realizations/{shipment_id}/boxes"
+    for line in lines:
+        box = await async_client.post(boxes_url)
+        assert box.status_code == 201, box.text
+        box_url = f"{boxes_url}/{box.json()['id']}"
+        packed = await async_client.put(box_url, json={"items": [
+            {"shipment_item_id": line["id"], "quantity": line["quantity"]},
+        ]})
+        assert packed.status_code == 200, packed.text
+        sealed = await async_client.post(f"{box_url}/seal")
+        assert sealed.status_code == 200, sealed.text
+
+    posted = await async_client.post(f"/inventory/shipments/{shipment_id}/post/")
+    assert posted.status_code == 200, posted.text
+    trip = await trips.create_trip(test_session, {
+        "planned_at": datetime(2026, 12, 8, 15, tzinfo=MOSCOW_TZ),
+        "kind": "own", "shipment_ids": [shipment_id],
+    }, user_id=None)
+    trip_id = trip.id
+    boxes = [f"DZ-BOX-{shipment_id}-{number}" for number in (1, 2)]
+    assert {row.barcode for row in trip.packages} == set(boxes)
+    prefill, _ = await trips.waybill_prefill(test_session, trip, customer.id)
+    assert prefill["cargo"][0]["places"] == 2
+    assert prefill["cargo"][0]["gross_weight"] == 2.5
+    await trips.scan_package(test_session, trip_id, boxes[0], None)
+    with pytest.raises(trips.TripError, match="Не отсканировано коробок: 1"):
+        await trips.close_loading(test_session, trip_id, None)
+    await trips.scan_package(test_session, trip_id, boxes[1], None)
+    await trips.close_loading(test_session, trip_id, None)
+    await trips.depart(test_session, trip_id)
+    delivered = await trips.hand_over(
+        test_session, trip_id, barcodes=boxes, received_by="Тестовый получатель",
+    )
+    assert delivered["status"] == "completed"
+    assert delivered["handed_over"] == 2
+
 
 @pytest.mark.asyncio
 async def test_mixed_shipment_own_supplier_and_marked_item(
@@ -592,6 +633,7 @@ async def test_one_c_rejects_contract_then_resend_updates_same_document(
     # УНФ прочитала сообщение, но документ не провела: нет договора
     transport["peer_confirmed_our_no"] = 21
     stored = await test_session.get(OneCExchangeEvent, event_id, populate_existing=True)
+    stored.ed_unf_received_at = now_moscow() - timedelta(seconds=1)
     stored.ed_unf_posted = False
     stored.ed_last_error = "УНФ вернула состояние, не соответствующее операции: не проведено"
     await test_session.commit()
@@ -617,6 +659,16 @@ async def test_one_c_rejects_contract_then_resend_updates_same_document(
     )).scalars().all()
     assert len(events) == 1
     assert events[0].ed_message_no == 22
+
+    from dz_fastapi.services.one_c_document_map import event_stage
+
+    assert event_stage(events[0])["stage"] == "sent"
+    events[0].ed_transport_confirmed_at = now_moscow()
+    assert event_stage(events[0])["stage"] == "read"
+    assert event_stage(events[0])["posted"] is None
+    events[0].ed_unf_received_at = now_moscow()
+    events[0].ed_unf_posted = True
+    assert event_stage(events[0])["stage"] == "posted"
 
 
 @pytest.mark.asyncio

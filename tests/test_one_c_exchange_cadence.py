@@ -17,6 +17,12 @@ def test_regular_schedule_is_recognised():
     assert summary["on_schedule_share"] == 1.0
 
 
+def test_skipped_intervals_do_not_count_as_on_schedule():
+    summary = summarize_cadence(_messages(0, 30, 45, 105), expected_minutes=15)
+    assert summary["on_schedule_share"] == 0.33
+    assert summary["longest_gap_minutes"] == 60
+
+
 def test_manual_runs_do_not_look_like_a_schedule():
     summary = summarize_cadence(_messages(0, 4, 47, 51), expected_minutes=15)
     assert summary["on_schedule_share"] < 0.5
