@@ -95,8 +95,9 @@ async def test_emex_replace_uses_saved_snapshot_and_waits_for_status(
     await test_session.rollback()
     await emex.refresh_pending_prices(async_sessionmaker(test_session.bind, expire_on_commit=False))
     await test_session.refresh(price)
-    assert price.generation_status == ("send_failed" if rejected else "sent")
-    assert (price.published_at is not None) == (not rejected)
+    assert price.generation_status == "sent"
+    assert price.published_at is not None
+    assert price.send_error is None
     assert price.generation_summary["emex"]["rejectedRows"] == rejected
     assert sum(path.endswith("/replace") for _, path in calls) == 1
 

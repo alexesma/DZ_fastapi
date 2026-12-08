@@ -292,14 +292,16 @@ async def refresh_pending_prices(session_factory, *, limit=20):
                 **meta, "status": status, "rejectedRows": rejected,
                 "unknownBrandsCount": unknown, "errors": errors,
             })
-            if status == "completed" and not rejected and not unknown:
+            if status == "completed":
+                # Emex применил прайс. Отклонённые строки — предупреждение в истории
+                # публикаций (поле warning), а не отказ всей публикации.
                 row.generation_status = "sent"
                 row.sent_at = row.published_at = now_moscow()
                 config = await session.get(CustomerPriceListConfig, row.customer_config_id)
                 if config and config.emex_price_list_code == code:
                     config.last_sent_at = row.sent_at
                 row.send_error = None
-            elif status in {"completed", "failed"}:
+            elif status == "failed":
                 row.generation_status = "send_failed"
                 row.send_error = (
                     f"Emex {code}: {status}, ошибок строк {rejected}, неизвестных брендов {unknown}"

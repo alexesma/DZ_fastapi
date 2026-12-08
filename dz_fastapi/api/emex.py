@@ -165,7 +165,21 @@ async def publications(config_id: int, session: AsyncSession = Depends(get_sessi
         CustomerPriceList.customer_config_id == config_id,
         CustomerPriceList.generation_summary["emex"]["session_id"].as_string().is_not(None),
     ).order_by(CustomerPriceList.id.desc()).limit(30))).all()
-    return [{"id": row[0], "generated_at": row[1], "error": row[2], **row[3]} for row in rows]
+    result = []
+    for row in rows:
+        meta = row[3]
+        rejected = int(meta.get("rejectedRows") or 0)
+        unknown = int(meta.get("unknownBrandsCount") or 0)
+        warning = None
+        if meta.get("status") == "completed" and (rejected or unknown):
+            warning = (
+                f"Принято с предупреждением: отклонено строк {rejected}, "
+                f"неизвестных брендов {unknown}"
+            )
+        result.append({
+            "id": row[0], "generated_at": row[1], "error": row[2], "warning": warning, **meta,
+        })
+    return result
 
 
 @router.post("/{config_id}/operations/{operation}")
