@@ -4399,9 +4399,10 @@ async def delete_shipment_item(
 async def post_shipment(
     doc_id: int,
     session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ):
     try:
-        result = await post_shipment_document(session, doc_id)
+        result = await post_shipment_document(session, doc_id, user_id=current_user.id)
     except CreditLimitExceeded as exc:
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except ValueError as exc:
@@ -4413,6 +4414,7 @@ async def post_shipment(
         reserves_released=result["reserves_released"],
         lots_consumed=result["lot_ids"],
         credit_warning=result.get("credit_warning"),
+        emex_stickers=result.get("emex_stickers"),
     )
 
 

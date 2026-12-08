@@ -445,6 +445,8 @@ def customer_pricelist_sends_email(config: CustomerPriceListConfig) -> bool:
 def customer_pricelist_requires_draft(
     config: CustomerPriceListConfig,
 ) -> bool:
+    if getattr(config, "emex_price_list_code", None) and not config.emex_auto_publish:
+        return True
     return bool(_customer_pricelist_setting(config, "REQUIRE_DRAFT_APPROVAL", False))
 
 
@@ -3482,6 +3484,10 @@ async def send_pricelist(
     attachment_content_type: str | None = None,
     customer_pricelist_id: int | None = None,
 ) -> str:
+    if getattr(config, "emex_price_list_code", None):
+        from dz_fastapi.services.emex import publish_pricelist
+
+        return await publish_pricelist(session, config, customer_pricelist_id)
     logger.debug("Build customer pricelist attachment")
     to_email = None
     if to_emails:
@@ -5130,6 +5136,7 @@ async def _process_customer_pricelist_unlocked(
     # отправляет: прайс остаётся черновиком до подтверждения оператором.
     publish_only = (
         delivery_mode == "auto"
+        and not getattr(config, "emex_price_list_code", None)
         and not customer_pricelist_sends_email(config)
         and not customer_pricelist_requires_draft(config)
     )
@@ -5175,7 +5182,7 @@ async def _process_customer_pricelist_unlocked(
     recipients = config.emails or (
         [customer.email_outgoing_price] if customer.email_outgoing_price else []
     )
-    if should_send and not recipients:
+    if should_send and not recipients and not getattr(config, "emex_price_list_code", None):
         # Расписание есть, получателей нет — это рабочий случай, а не
         # ошибка: клиент заказывает через сайт и прайс по почте не
         # получает. Весь конвейер отрабатывает, файл собирается, прайс

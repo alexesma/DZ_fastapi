@@ -1045,6 +1045,16 @@ def start_scheduler(app: FastAPI):
         replace_existing=True,
     )
 
+    scheduler.add_job(
+        import_emex_orders_task, "interval", args=[app], minutes=10,
+        id="emex_import_orders", replace_existing=True, max_instances=1, coalesce=True,
+    )
+
+    scheduler.add_job(
+        prepare_emex_stickers_task, "interval", args=[app], seconds=15,
+        id="emex_prepare_stickers", replace_existing=True, max_instances=1, coalesce=True,
+    )
+
     # ── 5. Отправка прайсов клиентам ─────────────────────────────────────
     # Проверяем пользовательские расписания круглосуточно каждую минуту.
     # Тяжёлая генерация запускается только когда наступило время конфигурации.
@@ -2797,6 +2807,18 @@ async def _pricelist_config_label(session, config_id: int) -> str:
         return f"Конфигурация прайса #{config_id}"
 
 
+async def prepare_emex_stickers_task(app: FastAPI):
+    from dz_fastapi.services.emex_stickers import prepare_sticker_jobs
+
+    await prepare_sticker_jobs(app.state.session_factory)
+
+
+async def import_emex_orders_task(app: FastAPI):
+    from dz_fastapi.services.emex_orders import scheduled_import
+
+    await scheduled_import(app.state.session_factory)
+
+
 async def send_scheduled_customer_pricelists_task(app: FastAPI):
     """
     Проверяет расписания customer pricelist configs и отправляет,
@@ -2814,6 +2836,13 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
     ) as trace:
         async_session_factory = app.state.session_factory
         now = now_moscow()
+
+        from dz_fastapi.services.emex import pending_price_filter, refresh_pending_prices
+
+        try:
+            await refresh_pending_prices(async_session_factory)
+        except Exception:
+            logger.exception("Не удалось обновить статусы загрузок Emex")
 
         try:
             async with async_session_factory() as session:
@@ -2864,8 +2893,14 @@ async def send_scheduled_customer_pricelists_task(app: FastAPI):
                             )
                         ).all()
                     )
+                emex_pending_configs = set((await session.scalars(
+                    select(CustomerPriceList.customer_config_id)
+                    .where(pending_price_filter()).distinct()
+                )).all())
                 pending = []
                 for config in configs:
+                    if config.id in emex_pending_configs:
+                        continue
                     if not config.schedule_days or not config.schedule_times:
                         continue
                     scheduled_at = _latest_due_customer_pricelist_schedule(config, now)

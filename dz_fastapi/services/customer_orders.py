@@ -4179,7 +4179,7 @@ async def try_finalize_customer_order_response(
             )
         )
     ).scalar_one_or_none()
-    if not order:
+    if not order or order.external_source == "emex":
         return False
     if order.status != CUSTOMER_ORDER_STATUS.PROCESSED or order.reply_state:
         return False
@@ -4658,11 +4658,22 @@ async def process_manual_customer_order(
         order.processing_owner = "PARTS_SOFT_SITE"
         order.processing_state = "EXTERNAL_UNVERIFIED"
         return await _process_partssoft_customer_order(session, order)
-    config = await crud_customer_order_config.get_by_customer_id(
-        session=session, customer_id=order.customer_id
-    )
-    if not config:
-        raise ValueError("Customer order config not found")
+    if order.external_source == "emex":
+        price_config_id = (order.external_payload or {}).get("config_id")
+        configs = (await session.scalars(select(CustomerOrderConfig).where(
+            CustomerOrderConfig.customer_id == order.customer_id,
+            CustomerOrderConfig.pricelist_config_id == price_config_id,
+            CustomerOrderConfig.is_active.is_(True),
+        ).limit(2))).all()
+        if len(configs) != 1:
+            raise ValueError("Для Emex привяжите одну активную настройку заказов к прайсу Emex")
+        config = configs[0]
+    else:
+        config = await crud_customer_order_config.get_by_customer_id(
+            session=session, customer_id=order.customer_id
+        )
+        if not config:
+            raise ValueError("Customer order config not found")
     if not config.pricelist_config_id:
         raise ValueError("Order config must be linked to a pricelist config")
     order.processing_owner = "LOCAL"
@@ -5005,6 +5016,8 @@ async def retry_customer_order(
     order = await crud_customer_order.get_by_id(session=session, order_id=order_id)
     if not order:
         raise LookupError("Order not found")
+    if order.processing_state in {"EMEX_EMAIL_REVIEW", "EMEX_EMAIL_DUPLICATE"}:
+        raise ValueError("Сверьте письмо Emex с заказом API. Повторный импорт письма отключён")
     order_id = order.id
     if (
         (order.external_payload or {}).get("pricelist_routing", {}).get("basis")
@@ -6388,6 +6401,43 @@ async def process_customer_orders(
                     total_amount=requested_total,
                     rows_count=0,
                 )
+                continue
+
+            emex_config = (
+                await session.get(CustomerPriceListConfig, config.pricelist_config_id)
+                if config.pricelist_config_id else None
+            )
+            if emex_config and emex_config.emex_price_list_code and emex_config.emex_import_orders:
+                from dz_fastapi.services.customer_order_identity import emex_item_key
+                from dz_fastapi.services.emex_orders import matching_email_order
+
+                duplicate = await matching_email_order(
+                    session, emex_config, order.order_number, parsed_rows,
+                )
+                order.external_payload = {
+                    **(order.external_payload or {}),
+                    "emex_config_id": emex_config.id,
+                    "emex_rows": [emex_item_key(row) for row in parsed_rows],
+                }
+                if duplicate:
+                    order.processing_state = "EMEX_EMAIL_DUPLICATE"
+                    order.external_payload = {
+                        **order.external_payload, "duplicate_of": duplicate.id,
+                    }
+                    order.deleted_at = now_moscow()
+                    _apply_matched_email_state_for_configs(
+                        session, configs_for_uid_update or [config], msg, inbox_account,
+                    )
+                    await session.commit()
+                else:
+                    order.processing_state = "EMEX_EMAIL_REVIEW"
+                    order.processing_owner = "REVIEW_REQUIRED"
+                    await _store_import_error(
+                        session, config, order, msg, inbox_account, file_bytes,
+                        configs_for_uid_update,
+                        reason="Письмо Emex ожидает сверки с API по SubId или GlobalId",
+                        total_amount=requested_total, rows_count=len(parsed_rows),
+                    )
                 continue
 
             duplicate_match = await _find_partssoft_order_duplicate_match(

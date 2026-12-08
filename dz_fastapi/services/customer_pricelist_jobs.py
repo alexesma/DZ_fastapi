@@ -53,7 +53,7 @@ async def enqueue_job(session, *, customer_id, config_id, action, user_id, price
     )
     if existing:
         return existing
-    if action == "send":
+    if action == "send" and not config.emex_price_list_code:
         fallback = await session.scalar(
             select(Customer.email_outgoing_price).where(Customer.id == customer_id)
         )
@@ -210,7 +210,7 @@ async def _send_saved(session, job, token, progress):
         recipients = config.emails or (
             [customer.email_outgoing_price] if customer.email_outgoing_price else []
         )
-        if not recipients:
+        if not recipients and not config.emex_price_list_code:
             raise HTTPException(400, "Не указаны получатели прайса")
         await progress("Отправка готового файла", 95)
         try:
@@ -220,7 +220,10 @@ async def _send_saved(session, job, token, progress):
                 config=config,
                 to_emails=recipients,
                 df_excel=None,
-                attachment_bytes=await asyncio.to_thread(Path(pricelist.artifact_path).read_bytes),
+                attachment_bytes=(
+                    None if config.emex_price_list_code
+                    else await asyncio.to_thread(Path(pricelist.artifact_path).read_bytes)
+                ),
                 attachment_filename=pricelist.artifact_filename,
                 attachment_local_path=pricelist.artifact_path,
                 attachment_content_type=pricelist.artifact_content_type,
@@ -228,7 +231,7 @@ async def _send_saved(session, job, token, progress):
                 subject=f"Прайс лист {pricelist.date}",
                 body="Добрый день, высылаем Вам наш прайс-лист",
             )
-        except Exception:
+        except Exception as exc:
             await session.refresh(pricelist)
             pricelist.generation_status = (
                 "partially_sent"
@@ -236,6 +239,7 @@ async def _send_saved(session, job, token, progress):
                 else "send_failed"
             )
             pricelist.send_error = (
+                str(exc) if config.emex_price_list_code else
                 "Ошибка отправки; перед повтором проверьте очередь и почтовый сервис"
             )
             await session.commit()

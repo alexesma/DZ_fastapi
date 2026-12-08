@@ -1,6 +1,7 @@
 """Windows printer registration, employee access and durable print queue."""
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     Column,
     DateTime,
@@ -61,6 +62,8 @@ class PrintJob(Base):
     kind = Column(String(16), nullable=False)
     title = Column(String(160), nullable=False)
     html = Column(Text, nullable=False)
+    pdf_base64 = Column(Text, nullable=True)
+    emex_context = Column(JSON, nullable=True)
     status = Column(String(16), nullable=False, default="pending", index=True)
     attempts = Column(Integer, nullable=False, default=0)
     claimed_by = Column(String(128), nullable=True)

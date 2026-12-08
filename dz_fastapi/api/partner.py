@@ -2673,6 +2673,17 @@ async def delete_provider_pricelists(
         )
 
 
+async def _validate_emex_printer(session, printer_id, code, current_user):
+    from dz_fastapi.models.printing import PrintDevice
+
+    await require_admin(current_user)
+    if printer_id is None:
+        return
+    printer = await session.get(PrintDevice, printer_id)
+    if not code or not printer or not printer.active:
+        raise HTTPException(422, "Для автопечати Emex укажите код и активный принтер Windows")
+
+
 @router.post(
     "/customers/{customer_id}/pricelist-configs/",
     tags=["customers"],
@@ -2684,7 +2695,13 @@ async def create_customer_pricelist_config(
     customer_id: int,
     config_in: CustomerPriceListConfigCreate,
     session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ):
+    if config_in.emex_sticker_printer_id:
+        await _validate_emex_printer(
+            session, config_in.emex_sticker_printer_id,
+            config_in.emex_price_list_code, current_user,
+        )
     # Check if the customer exists
     customer = await crud_customer.get_by_id(customer_id=customer_id, session=session)
     if not customer:
@@ -2699,6 +2716,9 @@ async def create_customer_pricelist_config(
         new_config = await crud_customer_pricelist_config.create_config(
             customer_id=customer_id, config_in=config_in, session=session
         )
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Конфигурация или код прайса Emex уже используется") from exc
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2917,6 +2937,7 @@ async def update_customer_pricelist_config(
     config_id: int,
     config_in: CustomerPriceListConfigUpdate,
     session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
 ):
     # This endpoint only needs the selected config. Loading the full customer also
     # loads its complete pricelist history and makes a small PATCH unnecessarily slow.
@@ -2935,6 +2956,12 @@ async def update_customer_pricelist_config(
     if not config:
         raise HTTPException(status_code=404, detail="Configuration not found for this customer")
     update_data = config_in.model_dump(exclude_unset=True)
+    if ("emex_sticker_printer_id" in update_data
+            and update_data["emex_sticker_printer_id"] != config.emex_sticker_printer_id):
+        await _validate_emex_printer(
+            session, update_data["emex_sticker_printer_id"],
+            update_data.get("emex_price_list_code", config.emex_price_list_code), current_user,
+        )
     if "outgoing_email_account_ids" in config_in.model_fields_set:
         account_ids = list(config_in.outgoing_email_account_ids or [])
         await _validate_outgoing_price_mailboxes(session, account_ids)
@@ -2950,7 +2977,11 @@ async def update_customer_pricelist_config(
         setattr(config, field, value)
 
     session.add(config)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(409, "Конфигурация или код прайса Emex уже используется") from exc
     sources = await crud_customer_pricelist_source.get_by_config_id(
         config_id=config.id, session=session
     )
@@ -4292,6 +4323,15 @@ async def approve_customer_pricelist_draft(
         if failed_checks:
             detail = f"{detail}: {'; '.join(failed_checks)}"
         raise HTTPException(status_code=409, detail=detail)
+    if config.emex_price_list_code:
+        from dz_fastapi.services.customer_pricelist_jobs import enqueue_job
+
+        if pricelist.generation_status != "queued":
+            await enqueue_job(
+                session, customer_id=customer_id, config_id=config_id, action="send",
+                pricelist_id=pricelist_id, user_id=current_user.id,
+            )
+        return _customer_pricelist_draft_response(pricelist)
     if not customer_pricelist_sends_email(config):
         # Рассылка клиенту выключена: подтверждение только делает прайс
         # действующим (по нему считаются заказы), письмо не уходит.

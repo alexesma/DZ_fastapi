@@ -2989,9 +2989,14 @@ class CRUDCustomerPriceList(
         прайсов вместе с сотнями тысяч позиций исчерпывала память scheduler.
         """
         try:
+            from dz_fastapi.services.emex import pending_price_filter
+
             result = await session.execute(
                 select(self.model.id, self.model.artifact_path)
-                .where(self.model.customer_id == customer_id)
+                .where(
+                    self.model.customer_id == customer_id,
+                    ~func.coalesce(pending_price_filter(), False),
+                )
                 .order_by(
                     self.model.date.desc().nullslast(),
                     self.model.id.desc(),

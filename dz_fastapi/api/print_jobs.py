@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import defer, joinedload
 
 from dz_fastapi.api.deps import get_current_user, require_admin, require_email_relay
 from dz_fastapi.core.db import get_session
@@ -98,6 +98,7 @@ def _job_out(job: PrintJob) -> dict:
         "printer_name": job.device.display_name if job.device else None,
         "user_id": job.user_id, "attempts": job.attempts,
         "error": job.error, "created_at": job.created_at,
+        "emex_document_id": (job.emex_context or {}).get("document_id"),
         "claimed_at": job.claimed_at, "printed_at": job.printed_at,
     }
 
@@ -128,7 +129,7 @@ async def create_print_job(
     session: AsyncSession = Depends(get_session),
 ):
     existing = (await session.execute(
-        select(PrintJob).options(joinedload(PrintJob.device))
+        select(PrintJob).options(joinedload(PrintJob.device), defer(PrintJob.pdf_base64))
         .where(PrintJob.request_key == data.request_key)
     )).scalar_one_or_none()
     if existing:
@@ -166,14 +167,14 @@ async def create_print_job(
     except IntegrityError:
         await session.rollback()
         existing = (await session.execute(
-            select(PrintJob).options(joinedload(PrintJob.device))
+            select(PrintJob).options(joinedload(PrintJob.device), defer(PrintJob.pdf_base64))
             .where(PrintJob.request_key == data.request_key)
         )).scalar_one_or_none()
         if existing and existing.user_id == user.id:
             return _job_out(existing)
         raise HTTPException(status_code=409, detail="Ключ задания уже используется")
     saved = (await session.execute(
-        select(PrintJob).options(joinedload(PrintJob.device))
+        select(PrintJob).options(joinedload(PrintJob.device), defer(PrintJob.pdf_base64))
         .where(PrintJob.id == job.id)
     )).scalar_one()
     return _job_out(saved)
@@ -186,7 +187,7 @@ async def list_print_jobs(
     session: AsyncSession = Depends(get_session),
 ):
     rows = (await session.execute(
-        select(PrintJob).options(joinedload(PrintJob.device))
+        select(PrintJob).options(joinedload(PrintJob.device), defer(PrintJob.pdf_base64))
         .where(PrintJob.user_id == user.id)
         .order_by(PrintJob.id.desc()).limit(limit)
     )).scalars().all()
@@ -200,7 +201,7 @@ async def get_print_job(
     session: AsyncSession = Depends(get_session),
 ):
     job = (await session.execute(
-        select(PrintJob).options(joinedload(PrintJob.device))
+        select(PrintJob).options(joinedload(PrintJob.device), defer(PrintJob.pdf_base64))
         .where(PrintJob.id == job_id, PrintJob.user_id == user.id)
     )).scalar_one_or_none()
     if job is None:
@@ -311,7 +312,7 @@ async def admin_jobs(
     session: AsyncSession = Depends(get_session),
 ):
     rows = (await session.execute(
-        select(PrintJob).options(joinedload(PrintJob.device))
+        select(PrintJob).options(joinedload(PrintJob.device), defer(PrintJob.pdf_base64))
         .order_by(PrintJob.id.desc()).limit(limit)
     )).scalars().all()
     return [_job_out(row) for row in rows]
@@ -323,12 +324,12 @@ async def retry_job(
     _admin: User = Depends(require_admin),
     session: AsyncSession = Depends(get_session),
 ):
-    job = await session.get(PrintJob, job_id)
+    job = await session.get(PrintJob, job_id, with_for_update={"of": PrintJob})
     if job is None:
         raise HTTPException(status_code=404, detail="Задание не найдено")
     if job.status not in {"error", "claimed"}:
         raise HTTPException(status_code=409, detail="Повтор здесь не требуется")
-    job.status = "pending"
+    job.status = "emex_prepare" if job.emex_context and not job.pdf_base64 else "pending"
     job.claimed_by = None
     job.claimed_at = None
     job.error = None
@@ -367,10 +368,11 @@ async def register_printers(
 async def claim_print_jobs(
     machine_id: str = Query(..., min_length=1, max_length=128),
     limit: int = Query(default=10, ge=1, le=20),
+    supports_pdf: bool = Query(default=False),
     _token: None = Depends(require_email_relay),
     session: AsyncSession = Depends(get_session),
 ):
-    rows = (await session.execute(
+    stmt = (
         select(PrintJob).options(joinedload(PrintJob.device))
         .join(PrintDevice, PrintDevice.id == PrintJob.device_id)
         .where(
@@ -378,11 +380,17 @@ async def claim_print_jobs(
             PrintDevice.active.is_(True),
             PrintJob.status == "pending",
         )
-        .order_by(PrintJob.id).limit(limit)
-        .with_for_update(of=PrintJob, skip_locked=True)
-    )).scalars().all()
+    )
+    if not supports_pdf:
+        stmt = stmt.where(PrintJob.pdf_base64.is_(None))
+    stmt = stmt.order_by(PrintJob.id).limit(limit).with_for_update(of=PrintJob, skip_locked=True)
+    rows = (await session.scalars(stmt)).all()
     result = []
+    pdf_size = 0
     for job in rows:
+        pdf_size += len(job.pdf_base64 or "")
+        if pdf_size > 20_000_000:
+            break
         job.status = "claimed"
         job.claimed_by = machine_id
         job.claimed_at = now_moscow()
@@ -391,6 +399,7 @@ async def claim_print_jobs(
             "id": job.id, "kind": job.kind, "title": job.title,
             "html": job.html, "printer_name": job.device.system_name,
             "width_mm": job.width_mm, "height_mm": job.height_mm,
+            **({"pdf_base64": job.pdf_base64} if job.pdf_base64 else {}),
         })
     await session.commit()
     return result
@@ -417,6 +426,7 @@ async def mark_printed(
     job.status = "printed"
     job.printed_at = now_moscow()
     job.html = ""
+    job.pdf_base64 = None
     await session.commit()
     return {"id": job.id, "status": job.status}
 
@@ -435,5 +445,14 @@ async def mark_print_error(
     job = await _claimed_job(session, job_id, machine_id)
     job.status = "error"
     job.error = data.error
+    if job.emex_context and job.user_id:
+        from dz_fastapi.services.notifications import create_notification
+
+        await create_notification(
+            session, user_id=job.user_id, title=job.title,
+            message=f"Windows не смог передать стикеры на принтер. {data.error}",
+            level="warning", link=f"/warehouse/shipments/{job.emex_context['shipment_id']}",
+            commit=False,
+        )
     await session.commit()
     return {"id": job.id, "status": job.status}

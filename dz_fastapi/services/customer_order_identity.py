@@ -93,6 +93,15 @@ def _item_signature(item: Any) -> tuple[str, str, int, Decimal | None]:
     )
 
 
+def emex_item_key(item: Any) -> list:
+    oem, brand, quantity, _price = _item_signature(item)
+    return [oem, brand, quantity]
+
+
+def emex_number(value: Any) -> str:
+    return canonical_order_number(value).removeprefix("emex-").lstrip("0")
+
+
 def _fingerprint(items: Iterable[Any]) -> tuple[tuple[str, str, int, Decimal | None], ...]:
     rows = [_item_signature(item) for item in items]
     return tuple(

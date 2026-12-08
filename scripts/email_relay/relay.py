@@ -329,7 +329,7 @@ class ApiClient:
     def claim_print_jobs(self, machine_id: str) -> list[dict]:
         response = self._post_with_retry(
             "/print-jobs/relay/claim",
-            params={"machine_id": machine_id, "limit": 10},
+            params={"machine_id": machine_id, "limit": 10, "supports_pdf": "true"},
         )
         return response.json()
 

@@ -992,6 +992,7 @@ class ShipmentPostResult(BaseModel):
         description="IDs лотов, затронутых при списании",
     )
     credit_warning: Optional[dict] = None
+    emex_stickers: Optional[dict] = None
 
 
 class ShipmentProfitReportRow(BaseModel):

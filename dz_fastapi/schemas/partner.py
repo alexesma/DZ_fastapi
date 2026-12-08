@@ -1375,10 +1375,22 @@ class CustomerPriceListConfigBase(BaseModel):
         default=True,
         description="Exclude stale sources from delivery while keeping fresh sources active",
     )
+    emex_sticker_printer_id: Optional[int] = Field(default=None, ge=1)
+    emex_price_list_code: Optional[str] = None
+    emex_import_orders: bool = False
+    emex_auto_publish: bool = False
     emails: Optional[List[EmailStr]] = Field(default_factory=list)
     outgoing_email_account_id: Optional[int] = Field(default=None, ge=1)
     outgoing_email_account_ids: List[int] = Field(default_factory=list)
     is_active: Optional[bool] = True
+
+    @field_validator("emex_price_list_code", mode="before")
+    @classmethod
+    def normalize_emex_code(cls, value):
+        code = str(value or "").strip().upper()
+        if code and not re.fullmatch(r"[A-Z]{4}", code):
+            raise ValueError("Код Emex должен состоять из четырёх латинских букв")
+        return code or None
 
     @field_validator("outgoing_email_account_ids", mode="before")
     def normalize_outgoing_email_account_ids(cls, value):
@@ -1451,10 +1463,22 @@ class CustomerPriceListConfigUpdate(BaseModel):
     schedule_times: Optional[List[str]] = None
     max_source_age_business_days: Optional[int] = Field(default=None, ge=0, le=30)
     block_stale_sources: Optional[bool] = None
+    emex_sticker_printer_id: Optional[int] = Field(default=None, ge=1)
+    emex_price_list_code: Optional[str] = None
+    emex_import_orders: Optional[bool] = None
+    emex_auto_publish: Optional[bool] = None
     emails: Optional[List[EmailStr]] = None
     outgoing_email_account_id: Optional[int] = Field(default=None, ge=1)
     outgoing_email_account_ids: Optional[List[int]] = None
     is_active: Optional[bool] = None
+
+    @field_validator("emex_price_list_code", mode="before")
+    @classmethod
+    def normalize_emex_code(cls, value):
+        code = str(value or "").strip().upper()
+        if code and not re.fullmatch(r"[A-Z]{4}", code):
+            raise ValueError("Код Emex должен состоять из четырёх латинских букв")
+        return code or None
 
     @field_validator("outgoing_email_account_ids", mode="before")
     def normalize_outgoing_email_account_ids(cls, value):

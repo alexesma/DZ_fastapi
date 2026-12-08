@@ -1,5 +1,6 @@
 """Windows printer discovery and HTML-to-printer delivery for DZEmailRelay."""
 
+import base64
 import logging
 import os
 import re
@@ -190,7 +191,14 @@ def _cleanup_dir(directory: Path) -> None:
 def print_html_job(job: dict, edge_path: str | None = None) -> None:
     directory = Path(tempfile.mkdtemp(prefix="dz-print-"))
     try:
-        pdf_path = render_html_to_pdf(job["html"], directory, edge_path)
+        if job.get("pdf_base64"):
+            content = base64.b64decode(job["pdf_base64"], validate=True)
+            if not content.startswith(b"%PDF-"):
+                raise ValueError("Задание печати не содержит корректный PDF")
+            pdf_path = directory / "print.pdf"
+            pdf_path.write_bytes(content)
+        else:
+            pdf_path = render_html_to_pdf(job["html"], directory, edge_path)
         spool_pdf(pdf_path, job["printer_name"], job["title"])
     finally:
         _cleanup_dir(directory)

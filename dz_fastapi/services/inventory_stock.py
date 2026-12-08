@@ -2078,6 +2078,7 @@ async def dispatch_stock_order(
     session: AsyncSession,
     *,
     stock_order_id: int,
+    user_id: int | None = None,
 ) -> dict:
     """Create and post one shipment document for a completed stock order."""
     stmt = (
@@ -2241,7 +2242,7 @@ async def dispatch_stock_order(
     elif shipment.status != ShipmentDocumentStatus.DRAFT:
         raise ValueError("Связанную накладную нельзя провести")
 
-    post_result = await post_shipment_document(session, shipment.id)
+    post_result = await post_shipment_document(session, shipment.id, user_id=user_id)
     order.status = STOCK_ORDER_STATUS.DISPATCHED
     await session.flush()
 
@@ -2676,6 +2677,8 @@ async def _consume_shipment_item(
 async def post_shipment_document(
     session: AsyncSession,
     doc_id: int,
+    *,
+    user_id: int | None = None,
 ) -> dict:
     """Провести накладную на отгрузку.
 
@@ -2745,8 +2748,11 @@ async def post_shipment_document(
     from dz_fastapi.services.one_c_outbox import enqueue_shipment_event
 
     await enqueue_shipment_event(session, doc.id)
+    from dz_fastapi.services.emex_stickers import enqueue_stickers
 
+    emex_stickers = await enqueue_stickers(session, doc, user_id)
     return {
+        "emex_stickers": emex_stickers,
         "movements_created": movements_created,
         "reserves_released": reserves_released,
         "lot_ids": list(dict.fromkeys(lot_ids)),  # dedupe, preserve order
@@ -2863,6 +2869,9 @@ async def unpost_shipment_document(
         raise ValueError(f"Накладная в статусе «{doc.status}» — отменить нельзя")
 
     from dz_fastapi.models.ozon import OzonFulfillment
+    from dz_fastapi.services.emex_stickers import cancel_unstarted_stickers
+
+    await cancel_unstarted_stickers(session, doc_id)
 
     if await session.scalar(select(OzonFulfillment.id).where(
         OzonFulfillment.shipment_id == doc.id,

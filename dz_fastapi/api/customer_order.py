@@ -1936,7 +1936,9 @@ async def dispatch_stock_order_endpoint(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        result = await dispatch_stock_order(session, stock_order_id=order_id)
+        result = await dispatch_stock_order(
+            session, stock_order_id=order_id, user_id=current_user.id,
+        )
         await session.commit()
         return result
     except CreditLimitExceeded as exc:

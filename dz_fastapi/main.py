@@ -27,6 +27,7 @@ from dz_fastapi.api.diadoc_etrn import router as diadoc_etrn_router
 from dz_fastapi.api.email_account import router as email_account_router
 from dz_fastapi.api.email_log import router as email_log_router
 from dz_fastapi.api.email_outbox import router as email_outbox_router
+from dz_fastapi.api.emex import router as emex_router
 from dz_fastapi.api.finance import router as finance_router
 from dz_fastapi.api.inbox_email import router as inbox_router
 from dz_fastapi.api.inventory import router as inventory_router
@@ -251,3 +252,4 @@ app.include_router(inventory_router)
 app.include_router(shipment_corrections_router)
 app.include_router(finance_router, dependencies=AUTH_REQUIRED)
 app.include_router(ozon_router)
+app.include_router(emex_router)

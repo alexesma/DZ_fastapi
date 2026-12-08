@@ -1168,6 +1168,12 @@ class CustomerPriceListConfig(Base):
         server_default="true",
     )
     last_stale_blocked_at = Column(DateTime(timezone=True), nullable=True)
+    emex_price_list_code = Column(String(4), nullable=True, unique=True)
+    emex_sticker_printer_id = Column(
+        Integer, ForeignKey("printdevice.id", ondelete="SET NULL"), nullable=True,
+    )
+    emex_import_orders = Column(Boolean, nullable=False, default=False, server_default="false")
+    emex_auto_publish = Column(Boolean, nullable=False, default=False, server_default="false")
     emails = Column(JSON, default=[])
     export_file_name = Column(String(255), nullable=True)
     export_file_format = Column(String(16), nullable=False, default="xlsx", server_default="xlsx")
