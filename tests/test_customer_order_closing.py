@@ -328,9 +328,21 @@ async def test_evening_closing_answers_emex_with_reduced_quantity(
         ),
     )
     monkeypatch.setenv("CUSTOMER_ORDER_AUTO_REPLY_ENABLED", "1")
+    monkeypatch.setenv("CUSTOMER_ORDER_REPLY_OVERRIDE_EMAIL", "")
 
     await close_unfulfilled_wholesale_items(test_session, now=_msk(2026, 11, 17, 21))
     answered = await customer_order_closing.answer_emex_orders(test_session, [order.id])
 
     assert answered == [order.id]
     assert sent == [{"items": [{"orderDetailSubId": 1001, "quantity": 2}]}]
+
+
+@pytest.mark.asyncio
+async def test_emex_is_not_answered_in_test_reply_mode(
+    test_session, monkeypatch
+):
+    from dz_fastapi.services import customer_order_closing
+
+    monkeypatch.setenv("CUSTOMER_ORDER_AUTO_REPLY_ENABLED", "1")
+    monkeypatch.setenv("CUSTOMER_ORDER_REPLY_OVERRIDE_EMAIL", "info@dragonzap.ru")
+    assert await customer_order_closing.answer_emex_orders(test_session, [1]) == []

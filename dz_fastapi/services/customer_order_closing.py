@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
@@ -288,14 +289,20 @@ async def answer_emex_orders(session: AsyncSession, order_ids: list[int]) -> lis
     """Сообщить Emex новое количество по заказам, которые закрыл вечерний отказ.
 
     Заказы Emex отвечаются через API, а не файлом, поэтому без этого шага Emex
-    так и ждал бы прежнее количество. Отвечаем только при включённом автоответе
-    клиентам; иначе заказ остаётся для кнопки «Ответить» на вкладке Emex.
+    так и ждал бы прежнее количество. Отвечаем только в боевом режиме автоответа
+    (флаг включён, подмена адреса снята); иначе заказ остаётся для кнопки
+    «Ответить» на вкладке Emex.
     """
-    from dz_fastapi.services.customer_orders import _customer_order_auto_reply_enabled
+    from dz_fastapi.services.customer_orders import _customer_order_reply_override_email
     from dz_fastapi.services.emex import EmexError
     from dz_fastapi.services.emex_orders import SOURCE, respond_orders
 
-    if not order_ids or not _customer_order_auto_reply_enabled():
+    # Только боевой режим: флаг включён и тестовая подмена адреса ответов снята.
+    # Подмена по умолчанию info@dragonzap.ru: в тестовом режиме Emex не отвечаем.
+    live = os.getenv("CUSTOMER_ORDER_AUTO_REPLY_ENABLED", "0").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if not order_ids or not live or _customer_order_reply_override_email():
         return []
     orders = (
         await session.scalars(
