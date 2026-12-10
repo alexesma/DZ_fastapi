@@ -149,6 +149,13 @@ logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
+def _effective_vat_rate(vat_rate, is_vat_payer) -> float:
+    """Ставка НДС поставщика, %: явная ставка, иначе 22 для плательщика."""
+    if vat_rate is not None:
+        return float(vat_rate)
+    return 22.0 if is_vat_payer else 0.0
+
+
 def _warehouse_to_out(warehouse: Warehouse) -> WarehouseOut:
     locations = list(getattr(warehouse, "locations", None) or [])
     locations_count = sum(1 for loc in locations if loc.system_code is None)
@@ -334,6 +341,8 @@ async def get_autopart_offers(
             Provider.id.label("provider_id"),
             Provider.name.label("provider_name"),
             Provider.is_own_price.label("is_own_price"),
+            Provider.vat_rate.label("provider_vat_rate"),
+            Provider.is_vat_payer.label("provider_is_vat_payer"),
             ProviderPriceListConfig.id.label("provider_config_id"),
             ProviderPriceListConfig.name_price.label("provider_config_name"),
             PriceListAutoPartAssociation.price.label("price"),
@@ -408,6 +417,8 @@ async def get_autopart_offers(
             Provider.id.label("provider_id"),
             Provider.name.label("provider_name"),
             Provider.is_own_price.label("is_own_price"),
+            Provider.vat_rate.label("provider_vat_rate"),
+            Provider.is_vat_payer.label("provider_is_vat_payer"),
             ProviderPriceListConfig.id.label("provider_config_id"),
             ProviderPriceListConfig.name_price.label("provider_config_name"),
             PriceListAutoPartAssociation.price.label("price"),
@@ -493,6 +504,10 @@ async def get_autopart_offers(
                 pricelist_id=row["pricelist_id"],
                 pricelist_date=row.get("pricelist_date"),
                 is_own_price=bool(row.get("is_own_price")),
+                provider_vat_rate=_effective_vat_rate(
+                    row.get("provider_vat_rate"),
+                    row.get("provider_is_vat_payer"),
+                ),
             )
         )
 
@@ -522,6 +537,10 @@ async def get_autopart_offers(
                 pricelist_id=row["pricelist_id"],
                 pricelist_date=row.get("pricelist_date"),
                 is_own_price=bool(row.get("is_own_price")),
+                provider_vat_rate=_effective_vat_rate(
+                    row.get("provider_vat_rate"),
+                    row.get("provider_is_vat_payer"),
+                ),
             )
         )
 

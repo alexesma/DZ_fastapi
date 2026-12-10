@@ -108,6 +108,16 @@ def money(x) -> Decimal:
     return Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
+def _vat_rate_is_payer(vat_rate: object) -> bool | None:
+    """Плательщик НДС по ставке: >0 — да, 0 — нет, None — ставка не задана."""
+    if vat_rate is None or vat_rate == "":
+        return None
+    try:
+        return Decimal(str(vat_rate)) > 0
+    except Exception:
+        return None
+
+
 def _derive_provider_is_vat_payer(
     type_prices: object,
     current_value: bool = False,
@@ -593,6 +603,11 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
                 ),
             )
             obj_in = ProviderUpdate(**update_data)
+        # Явно выбранная ставка НДС важнее типа цены: ставка 0 — без НДС.
+        explicit_payer = _vat_rate_is_payer(update_data.get("vat_rate"))
+        if explicit_payer is not None:
+            update_data["is_vat_payer"] = explicit_payer
+            obj_in = ProviderUpdate(**update_data)
         updated_provider = await self.update(
             db_obj=provider, obj_in=obj_in, session=session, commit=True
         )
@@ -637,6 +652,9 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
             payload.get("type_prices"),
             payload.get("is_vat_payer", False),
         )
+        explicit_payer = _vat_rate_is_payer(payload.get("vat_rate"))
+        if explicit_payer is not None:
+            payload["is_vat_payer"] = explicit_payer
         provider = Provider(**payload)
         session.add(provider)
         await session.commit()

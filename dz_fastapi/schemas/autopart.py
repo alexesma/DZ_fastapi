@@ -233,6 +233,8 @@ class AutopartOfferRow(BaseModel):
     pricelist_id: int
     pricelist_date: Optional[date] = None
     is_own_price: bool = False
+    # Ставка НДС поставщика, %: 0 — без НДС.
+    provider_vat_rate: float = 0.0
 
 
 class AutopartOwnStockRow(BaseModel):
