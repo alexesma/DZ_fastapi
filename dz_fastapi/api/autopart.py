@@ -149,11 +149,18 @@ logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
+def _enum_text(value) -> Optional[str]:
+    if value is None:
+        return None
+    return str(getattr(value, "value", value))
+
+
 def _effective_vat_rate(vat_rate, is_vat_payer) -> float:
-    """Ставка НДС поставщика, %: явная ставка, иначе 22 для плательщика."""
-    if vat_rate is not None:
-        return float(vat_rate)
-    return 22.0 if is_vat_payer else 0.0
+    """Ставка НДС в цене поставщика, %: 0 — НДС в цене нет."""
+    if not is_vat_payer:
+        return 0.0
+    rate = float(vat_rate) if vat_rate is not None else 0.0
+    return rate if rate > 0 else 22.0
 
 
 def _warehouse_to_out(warehouse: Warehouse) -> WarehouseOut:
@@ -343,6 +350,8 @@ async def get_autopart_offers(
             Provider.is_own_price.label("is_own_price"),
             Provider.vat_rate.label("provider_vat_rate"),
             Provider.is_vat_payer.label("provider_is_vat_payer"),
+            Provider.type_prices.label("provider_type_prices"),
+            Provider.default_delivery_method.label("provider_delivery_method"),
             ProviderPriceListConfig.id.label("provider_config_id"),
             ProviderPriceListConfig.name_price.label("provider_config_name"),
             PriceListAutoPartAssociation.price.label("price"),
@@ -419,6 +428,8 @@ async def get_autopart_offers(
             Provider.is_own_price.label("is_own_price"),
             Provider.vat_rate.label("provider_vat_rate"),
             Provider.is_vat_payer.label("provider_is_vat_payer"),
+            Provider.type_prices.label("provider_type_prices"),
+            Provider.default_delivery_method.label("provider_delivery_method"),
             ProviderPriceListConfig.id.label("provider_config_id"),
             ProviderPriceListConfig.name_price.label("provider_config_name"),
             PriceListAutoPartAssociation.price.label("price"),
@@ -506,7 +517,12 @@ async def get_autopart_offers(
                 is_own_price=bool(row.get("is_own_price")),
                 provider_vat_rate=_effective_vat_rate(
                     row.get("provider_vat_rate"),
-                    row.get("provider_is_vat_payer"),
+                    row.get("provider_is_vat_payer")
+                    or _enum_text(row.get("provider_type_prices")) == "Wholesale",
+                ),
+                provider_type_prices=_enum_text(row.get("provider_type_prices")),
+                provider_delivery_method=_enum_text(
+                    row.get("provider_delivery_method")
                 ),
             )
         )
@@ -539,7 +555,12 @@ async def get_autopart_offers(
                 is_own_price=bool(row.get("is_own_price")),
                 provider_vat_rate=_effective_vat_rate(
                     row.get("provider_vat_rate"),
-                    row.get("provider_is_vat_payer"),
+                    row.get("provider_is_vat_payer")
+                    or _enum_text(row.get("provider_type_prices")) == "Wholesale",
+                ),
+                provider_type_prices=_enum_text(row.get("provider_type_prices")),
+                provider_delivery_method=_enum_text(
+                    row.get("provider_delivery_method")
                 ),
             )
         )

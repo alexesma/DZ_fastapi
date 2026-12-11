@@ -14,7 +14,7 @@ def test_vat_rate_defines_vat_payer(rate, expected):
 
 @pytest.mark.parametrize(
     "rate, payer, expected",
-    [(None, True, 22.0), (None, False, 0.0), (0, True, 0.0), ("7.000", False, 7.0)],
+    [(None, True, 22.0), (None, False, 0.0), (20, False, 0.0), ("7.000", True, 7.0)],
 )
-def test_effective_vat_rate_prefers_explicit_rate(rate, payer, expected):
+def test_effective_vat_rate_needs_vat_payer_flag(rate, payer, expected):
     assert _effective_vat_rate(rate, payer) == expected

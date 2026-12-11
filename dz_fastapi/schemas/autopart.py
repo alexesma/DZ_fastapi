@@ -235,6 +235,9 @@ class AutopartOfferRow(BaseModel):
     is_own_price: bool = False
     # Ставка НДС поставщика, %: 0 — без НДС.
     provider_vat_rate: float = 0.0
+    # Тип цены поставщика (Wholesale/Retail/Cash) и способ доставки по умолчанию.
+    provider_type_prices: Optional[str] = None
+    provider_delivery_method: Optional[str] = None
 
 
 class AutopartOwnStockRow(BaseModel):
