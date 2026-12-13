@@ -1,4 +1,15 @@
-from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Table,
+    Text,
+)
 
 from dz_fastapi.core.db import Base
 from dz_fastapi.core.time import now_moscow
@@ -6,6 +17,8 @@ from dz_fastapi.core.time import now_moscow
 
 class InboxEmail(Base):
     """Временное хранилище входящих писем для ручной разметки правилами."""
+
+    __table_args__ = (Index("ix_inboxemail_account_id_message_id", "email_account_id", "id"),)
 
     email_account_id = Column(
         Integer,
@@ -116,3 +129,18 @@ class InboxForceProcessAudit(Base):
         default=now_moscow,
         index=True,
     )
+
+
+# One row per account, shared by the API and the scheduler.
+inbox_sync_status = Table(
+    "inboxsyncstatus",
+    Base.metadata,
+    Column("account_id", Integer, ForeignKey("emailaccount.id", ondelete="CASCADE"),
+           primary_key=True),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True)),
+    Column("last_success_at", DateTime(timezone=True)),
+    Column("stored_count", Integer, nullable=False),
+    Column("outcome", String(16), nullable=False),
+    Column("error", Text),
+)

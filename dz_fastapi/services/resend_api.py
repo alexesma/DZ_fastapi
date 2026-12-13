@@ -172,6 +172,7 @@ async def fetch_received_email_by_id(
     api_key: str,
     email_id: str,
     timeout: int | None = None,
+    include_attachments: bool = True,
 ) -> dict[str, Any]:
     """Retrieve one received email, including attachment payloads.
 
@@ -199,6 +200,9 @@ async def fetch_received_email_by_id(
             else payload
         )
         item = dict(item_payload)
+
+    if not include_attachments:
+        return item
 
     attachments_meta = await list_received_email_attachments(
         api_key,

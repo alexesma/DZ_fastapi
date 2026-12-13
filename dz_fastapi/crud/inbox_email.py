@@ -2,7 +2,7 @@ import logging
 from datetime import date, datetime, time, timedelta
 from typing import List, Optional, Set, Tuple
 
-from sqlalchemy import and_, case, delete, func, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
@@ -26,22 +26,42 @@ async def get_inbox_email(
     return result.scalars().first()
 
 
-INBOX_STATUSES = ("no_rule", "pending", "error", "processed", "ignored")
+INBOX_STATUSES = (
+    "no_rule", "pending", "error", "processed", "ignored", "notification", "review", "queued",
+)
+ATTENTION_STATUSES = ("no_rule", "error", "review")
 
 
-def _status_expr():
-    """Состояние письма для быстрых фильтров и счётчиков."""
-    has_error = and_(
-        InboxEmail.processing_error.is_not(None),
-        InboxEmail.processing_error != "",
+def inbox_status_expr():
+    """States shared by the list, counters and the detail view."""
+    result = InboxEmail.processing_result["status"].as_string()
+    subject = func.lower(func.coalesce(InboxEmail.subject, ""))
+    sender = func.lower(InboxEmail.from_email)
+    notification = and_(
+        InboxEmail.rule_type.is_(None),
+        InboxEmail.has_attachments.is_not(True),
+        or_(
+            and_(sender == "supplier@emex.ru", subject.like("извещение о загрузке прайс-листа%")),
+            and_(sender == "marketplace@seller.ozon.ru", subject.like("есть новый заказ%")),
+        ),
     )
     return case(
+        (InboxEmail.rule_type.in_(("ignore", "spam")), "ignored"),
+        (or_(InboxEmail.processing_error != "", result == "failed"), "error"),
+        (result.in_(("missing_config", "pending_manual_review", "partially_triggered")), "review"),
+        (notification, "notification"),
         (InboxEmail.rule_type.is_(None), "no_rule"),
-        (InboxEmail.rule_type == "ignore", "ignored"),
-        (has_error, "error"),
+        (result == "queued", "queued"),
         (InboxEmail.processed.is_(True), "processed"),
         else_="pending",
     )
+
+
+async def inbox_latest_id(session: AsyncSession, email_account_id: int | None = None) -> int:
+    stmt = select(InboxEmail.id).order_by(InboxEmail.id.desc()).limit(1)
+    if email_account_id is not None:
+        stmt = stmt.where(InboxEmail.email_account_id == email_account_id)
+    return await session.scalar(stmt) or 0
 
 
 def _received_expr():
@@ -118,7 +138,7 @@ async def list_inbox_emails(
             func.lower(InboxEmail.from_email).in_(sorted(partner_emails))
         )
 
-    status_expr = _status_expr()
+    status_expr = inbox_status_expr()
     counts_result = await session.execute(
         select(status_expr, func.count())
         .select_from(InboxEmail)
@@ -130,20 +150,27 @@ async def list_inbox_emails(
         counts[name] = int(count)
 
     page_filters = list(filters)
-    if status in INBOX_STATUSES:
+    if status == "attention":
+        page_filters.append(status_expr.in_(ATTENTION_STATUSES))
+        total = sum(counts[name] for name in ATTENTION_STATUSES)
+    elif status in INBOX_STATUSES:
         page_filters.append(status_expr == status)
         total = counts[status]
     else:
         total = sum(counts.values())
 
     items_result = await session.execute(
-        select(InboxEmail)
+        select(InboxEmail, status_expr.label("inbox_status"))
         .where(and_(*page_filters))
         .order_by(received.desc(), InboxEmail.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
-    return items_result.scalars().all(), total, counts
+    items = []
+    for email, email_status in items_result:
+        email.inbox_status = email_status
+        items.append(email)
+    return items, total, counts
 
 
 def _normalize_email_set(value: object) -> Set[str]:

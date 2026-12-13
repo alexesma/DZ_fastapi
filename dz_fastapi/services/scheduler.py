@@ -4004,9 +4004,13 @@ async def fetch_inbox_emails_task(app: FastAPI):
                     {
                         "fetched": getattr(result, "fetched", None),
                         "stored": getattr(result, "stored", None),
-                        "auto_processed": getattr(result, "auto_processed", None),
+                        "auto_processed": result.auto_processed,
+                        "busy_accounts": result.busy_accounts,
+                        "failed_accounts": result.failed_accounts,
                     }
                 )
+                if result.failed_accounts:
+                    trace.details["__trace_status"] = "warning"
                 logger.info(
                     "fetch_inbox_emails_task done: " "fetched=%s stored=%s auto_processed=%s",
                     result.fetched,

@@ -103,6 +103,7 @@ class InboxEmailBrief(BaseModel):
     processed: bool = False
     processed_at: Optional[datetime] = None
     processing_error: Optional[str] = None
+    inbox_status: Optional[str] = None
 
 
 class InboxEmailDetail(InboxEmailBrief):
@@ -112,6 +113,8 @@ class InboxEmailDetail(InboxEmailBrief):
 
     body_full: Optional[str] = None
     processing_result: Optional[dict] = None
+    related_order_id: Optional[int] = None
+    related_order_number: Optional[str] = None
 
 
 class InboxEmailListResponse(BaseModel):
@@ -119,8 +122,7 @@ class InboxEmailListResponse(BaseModel):
     total: int
     page: int
     page_size: int
-    # no_rule / pending / error / processed / ignored: сколько писем в каждом
-    # состоянии при текущих фильтрах (без учёта выбранного статуса).
+    latest_id: int = 0
     status_counts: dict[str, int] = {}
 
 
@@ -333,3 +335,22 @@ class FetchInboxResponse(BaseModel):
     fetched: int  # сколько писем загружено с сервера
     stored: int  # сколько новых записей добавлено в БД
     auto_processed: int  # сколько автоматически обработано по паттернам
+    busy_accounts: int = 0
+    failed_accounts: int = 0
+
+
+class InboxSyncStatusOut(BaseModel):
+    account_id: int
+    name: str
+    automatic: bool
+    outcome: str
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    last_success_at: Optional[datetime] = None
+    stored_count: int = 0
+    error: Optional[str] = None
+
+
+class InboxEmailBody(BaseModel):
+    text: Optional[str] = None
+    status: Literal["available", "empty", "unavailable", "too_large"]
