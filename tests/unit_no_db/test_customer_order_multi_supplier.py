@@ -452,3 +452,32 @@ def test_auto_confirm_query_skips_orders_sent_to_stub():
 
     source = inspect.getsource(responses._auto_confirm_orders_without_response_timeout)
     assert "SupplierOrder.sent_to_stub.is_(False)" in source
+
+
+@pytest.mark.asyncio
+async def test_reserve_counts_own_stock_orders_created_after_pricelist_load():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    loaded = datetime(2026, 12, 10, 10, 0, tzinfo=msk)
+    results = [
+        [(9, loaded, None)],
+        [],
+        [
+            (4680, datetime(2026, 12, 10, 9, 0, tzinfo=msk), 4),
+            (4680, datetime(2026, 12, 10, 13, 0, tzinfo=msk), 2),
+        ],
+    ]
+    session = SimpleNamespace(execute=AsyncMock(side_effect=[
+        SimpleNamespace(all=lambda rows=rows: rows) for rows in results
+    ]))
+    offer = _offer(1, 10, 50, 60)
+    offer.is_own_price = True
+    offer.pricelist_id = 9
+
+    reserved = await service._load_reserved_supplier_stock(
+        session, {("X", "TOYOTA"): offer}, exclude_order_id=3,
+    )
+
+    assert reserved == {(1, 4680): 2}

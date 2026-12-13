@@ -1975,7 +1975,7 @@ async def _load_reserved_supplier_stock(
     *,
     exclude_order_id: Optional[int] = None,
 ) -> Dict[Tuple[int, int], int]:
-    """Количество, уже заказанное у поставщика после даты его прайса.
+    """Количество, уже заказанное у поставщика или со склада после загрузки прайса.
 
     Остаток в прайсе поставщика не знает про наши заказы, отправленные позже
     даты прайса. Без этой поправки два клиента подряд получали подтверждение
@@ -1988,7 +1988,12 @@ async def _load_reserved_supplier_stock(
         (int(offer.provider_id), int(offer.autopart_id)): offer.pricelist_id
         for primary in offers.values()
         for offer in (primary, *primary.alternatives)
-        if not offer.is_own_price
+    }
+    own_keys = {
+        (int(offer.provider_id), int(offer.autopart_id))
+        for primary in offers.values()
+        for offer in (primary, *primary.alternatives)
+        if offer.is_own_price
     }
     pricelist_ids = {pid for pid in candidates.values() if pid is not None}
     if not candidates or not pricelist_ids:
@@ -2049,6 +2054,36 @@ async def _load_reserved_supplier_stock(
         if since is None or created_at is None or _as_moscow(created_at) < since:
             continue
         reserved[key] = reserved.get(key, 0) + max(int(quantity or 0), 0)
+    if own_keys:
+        # Свой склад: прайс тоже не знает про складские заказы, созданные
+        # после его загрузки.
+        own_by_part = {part_id: provider_id for provider_id, part_id in own_keys}
+        stock_stmt = (
+            select(StockOrderItem.autopart_id, StockOrder.created_at, StockOrderItem.quantity)
+            .join(StockOrder, StockOrder.id == StockOrderItem.stock_order_id)
+            .outerjoin(
+                CustomerOrderItem,
+                CustomerOrderItem.id == StockOrderItem.customer_order_item_id,
+            )
+            .where(
+                StockOrder.status != STOCK_ORDER_STATUS.ERROR,
+                StockOrderItem.autopart_id.in_(set(own_by_part)),
+                StockOrder.created_at >= min(price_since.values()),
+            )
+        )
+        if exclude_order_id is not None:
+            stock_stmt = stock_stmt.where(
+                or_(
+                    StockOrderItem.customer_order_item_id.is_(None),
+                    CustomerOrderItem.order_id != exclude_order_id,
+                )
+            )
+        for autopart_id, created_at, quantity in (await session.execute(stock_stmt)).all():
+            key = (own_by_part[int(autopart_id)], int(autopart_id))
+            since = price_since.get(candidates.get(key))
+            if since is None or created_at is None or _as_moscow(created_at) < since:
+                continue
+            reserved[key] = reserved.get(key, 0) + max(int(quantity or 0), 0)
     return reserved
 
 

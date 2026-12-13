@@ -31,3 +31,29 @@ async def test_attention_report_runs_against_real_schema(test_session, created_p
     assert data["supplier_orders_no_response"]["count"] == 0
     assert data["customer_replies_failed"]["count"] == 0
     assert isinstance(data["providers_on_stub"]["items"], list)
+
+
+@pytest.mark.asyncio
+async def test_reserved_stock_queries_run_against_real_schema(test_session, created_providers):
+    from dz_fastapi.models.partner import PriceList
+    from dz_fastapi.services import customer_orders as service
+
+    provider = created_providers[0]
+    pricelist = PriceList(provider_id=provider.id, is_active=True, created_at=now_moscow())
+    test_session.add(pricelist)
+    await test_session.commit()
+    supplier_offer = service.OfferRow(
+        autopart_id=1, provider_id=provider.id, provider_config_id=None, quantity=5,
+        price=1, supplier_price=1, is_own_price=False, pricelist_id=pricelist.id,
+    )
+    own_offer = service.OfferRow(
+        autopart_id=2, provider_id=provider.id, provider_config_id=None, quantity=5,
+        price=1, supplier_price=1, is_own_price=True, pricelist_id=pricelist.id,
+    )
+
+    reserved = await service._load_reserved_supplier_stock(
+        test_session, {("A", "B"): supplier_offer, ("C", "D"): own_offer},
+        exclude_order_id=1,
+    )
+
+    assert reserved == {}
