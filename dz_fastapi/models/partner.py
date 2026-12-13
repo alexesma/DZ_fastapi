@@ -1444,6 +1444,8 @@ class SupplierOrder(Base):
     # администраторам, что попытки закончились (одно уведомление на заказ).
     send_attempts = Column(Integer, nullable=False, default=0, server_default="0")
     send_alerted_at = Column(DateTime(timezone=True), nullable=True)
+    # Письмо ушло на адрес-заглушку, поставщик заказ не видел.
+    sent_to_stub = Column(Boolean, nullable=False, default=False, server_default="false")
     response_status_raw = Column(String(255), nullable=True)
     response_status_normalized = Column(String(255), nullable=True, index=True)
     response_status_synced_at = Column(DateTime(timezone=True), nullable=True)

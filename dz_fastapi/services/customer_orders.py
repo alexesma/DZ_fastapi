@@ -7072,6 +7072,7 @@ async def send_supplier_orders(
                 )
             order.status = SUPPLIER_ORDER_STATUS.SENT
             order.sent_at = now_moscow()
+            order.sent_to_stub = bool(override_email)
             order.last_send_error = None
             order.send_alerted_at = None
             sent += 1

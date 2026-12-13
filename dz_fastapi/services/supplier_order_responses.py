@@ -2992,6 +2992,8 @@ async def _auto_confirm_orders_without_response_timeout(
             .where(
                 SupplierOrder.provider_id == provider_key,
                 SupplierOrder.status == SUPPLIER_ORDER_STATUS.SENT,
+                # Письмо ушло на заглушку: молчание поставщика ничего не значит.
+                SupplierOrder.sent_to_stub.is_(False),
                 SupplierOrder.sent_at.is_not(None),
                 SupplierOrder.sent_at <= cutoff_dt,
             )

@@ -443,3 +443,12 @@ async def test_reserve_counts_only_orders_placed_after_pricelist_load():
     )
 
     assert reserved == {(930, 4680): 3}
+
+
+def test_auto_confirm_query_skips_orders_sent_to_stub():
+    import inspect
+
+    from dz_fastapi.services import supplier_order_responses as responses
+
+    source = inspect.getsource(responses._auto_confirm_orders_without_response_timeout)
+    assert "SupplierOrder.sent_to_stub.is_(False)" in source
