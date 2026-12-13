@@ -240,6 +240,7 @@ async def get_attachment_preview(
                         InboxEmail.email_account_id == email.email_account_id,
                         InboxEmail.uid == email.uid,
                         inbox_folder_filter(email.folder),
+                        InboxEmail.imap_uidvalidity == email.imap_uidvalidity,
                         InboxEmail.id != email.id,
                     )
                     .order_by(
@@ -366,7 +367,9 @@ async def inbox_sync_status(
 async def _run_inbox_fetch(session_factory, account_id: int, days: int):
     async with session_factory() as session:
         try:
-            await fetch_and_store_emails(session, email_account_id=account_id, days=days)
+            await fetch_and_store_emails(
+                session, email_account_id=account_id, days=days, backfill=True,
+            )
         except Exception:
             logger.exception("Background inbox fetch failed: account_id=%s", account_id)
 
@@ -416,6 +419,7 @@ async def fetch_emails(
             session,
             email_account_id=payload.email_account_id,
             days=days,
+            backfill=True,
         )
     except Exception as e:
         logger.exception("Ошибка при загрузке писем: %s", e)

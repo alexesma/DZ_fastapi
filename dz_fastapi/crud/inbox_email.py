@@ -276,10 +276,12 @@ async def create_inbox_email(
     has_attachments: bool,
     attachment_info: list,
     received_at: Optional[datetime],
+    imap_uidvalidity: Optional[int] = None,
 ) -> InboxEmail:
     obj = InboxEmail(
         email_account_id=email_account_id,
         uid=uid,
+        imap_uidvalidity=imap_uidvalidity,
         folder=folder,
         from_email=from_email,
         from_name=from_name,

@@ -227,6 +227,7 @@ class _FetchedInboxMessage:
     date: Optional[datetime] = None
     folder_name: Optional[str] = None
     email_account_id: Optional[int] = None
+    imap_uidvalidity: Optional[int] = None
 
 
 def _message_sort_key(msg: _FetchedInboxMessage) -> tuple[int, float]:

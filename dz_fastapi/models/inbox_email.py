@@ -1,5 +1,6 @@
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Column,
     DateTime,
@@ -28,6 +29,7 @@ class InboxEmail(Base):
     )
     # Уникальный идентификатор письма на сервере (IMAP UID / Resend ID)
     uid = Column(String(255), nullable=True)
+    imap_uidvalidity = Column(BigInteger, nullable=True)
     folder = Column(String(255), nullable=True)  # INBOX, Sent, etc.
 
     from_email = Column(String(255), nullable=False, index=True)
@@ -143,4 +145,16 @@ inbox_sync_status = Table(
     Column("stored_count", Integer, nullable=False),
     Column("outcome", String(16), nullable=False),
     Column("error", Text),
+)
+
+
+inbox_folder_cursor = Table(
+    "inboxfoldercursor",
+    Base.metadata,
+    Column("account_id", Integer, ForeignKey("emailaccount.id", ondelete="CASCADE"),
+           primary_key=True),
+    Column("folder", String(255), primary_key=True),
+    Column("uidvalidity", BigInteger, nullable=False),
+    Column("last_uid", BigInteger),
+    Column("accept_legacy", Boolean, nullable=False),
 )

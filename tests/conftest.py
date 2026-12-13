@@ -51,6 +51,16 @@ def test_schema_name(request) -> str:
     return f"pytest_{worker_id}"
 
 
+@pytest.fixture(autouse=True)
+def isolate_inbox_sync_locks(monkeypatch, test_schema_name):
+    from dz_fastapi.services import inbox_sync
+
+    # PostgreSQL advisory locks are shared across schemas in the same database.
+    worker = test_schema_name.removeprefix("pytest_")
+    offset = int(worker.removeprefix("gw")) + 1 if worker.startswith("gw") else 0
+    monkeypatch.setattr(inbox_sync, "_LOCK_NAMESPACE", inbox_sync._LOCK_NAMESPACE + offset)
+
+
 async def _truncate_database(engine, schema_name: str) -> None:
     """Remove test data without rebuilding the complete database schema."""
     async with engine.begin() as conn:

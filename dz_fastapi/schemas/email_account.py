@@ -31,6 +31,7 @@ class EmailAccountBase(BaseModel):
     smtp_via_relay: bool = True
     purposes: List[str] = Field(default_factory=list)
     is_active: bool = True
+    inbox_priority: bool = False
 
     @field_validator("name", mode="before")
     def name_not_empty(cls, v):
@@ -87,6 +88,7 @@ class EmailAccountUpdate(BaseModel):
     smtp_via_relay: Optional[bool] = None
     purposes: Optional[List[str]] = None
     is_active: Optional[bool] = None
+    inbox_priority: bool = False
 
     @field_validator(
         "name",

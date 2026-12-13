@@ -42,6 +42,13 @@ SELECTEL_SMTP_HOST = "smtp.mail.selcloud.ru"
 SELECTEL_SMTP_PORT = 1127
 
 
+def _validate_inbox_priority(priority, transport, imap_host, purposes):
+    if priority and (transport == "resend_api" or not imap_host or "orders_in" not in purposes):
+        raise HTTPException(
+            status_code=422, detail="Приоритетный сбор доступен для IMAP-ящика приёма заказов",
+        )
+
+
 @router.get(
     "/",
     response_model=List[EmailAccountResponse],
@@ -65,6 +72,9 @@ async def create_email_account(
     session: AsyncSession = Depends(get_session),
     _: EmailAccount = Depends(require_admin),
 ):
+    _validate_inbox_priority(
+        payload.inbox_priority, payload.transport, payload.imap_host, payload.purposes,
+    )
     account = await crud_email_account.create(payload, session)
     return EmailAccountResponse.model_validate(account)
 
@@ -84,6 +94,12 @@ async def update_email_account(
     if not account:
         raise HTTPException(status_code=404, detail="Account not found")
     update_data = payload.model_dump(exclude_unset=True)
+    _validate_inbox_priority(
+        update_data.get("inbox_priority", account.inbox_priority),
+        update_data.get("transport", account.transport),
+        update_data.get("imap_host", account.imap_host),
+        update_data.get("purposes", account.purposes) or [],
+    )
     # The edit form never receives stored secrets. Empty secret fields mean
     # "leave unchanged"; a replacement is only written when explicitly set.
     if not update_data.get("password"):

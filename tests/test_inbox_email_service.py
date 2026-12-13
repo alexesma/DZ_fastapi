@@ -338,6 +338,10 @@ async def test_restore_inbox_email_attachments_from_source(monkeypatch):
         uid="196146",
         email_account_id=3,
         folder="INBOX",
+        imap_uidvalidity=None,
+        from_email="customer@example.com",
+        subject="Order",
+        received_at=datetime(2026, 4, 16, 10, 0),
         has_attachments=False,
         attachment_info=[],
         fetched_at=None,
@@ -356,7 +360,10 @@ async def test_restore_inbox_email_attachments_from_source(monkeypatch):
         return account
 
     def fake_fetch_by_uid(**_kwargs):
-        return SimpleNamespace(attachments=[SimpleNamespace(filename="order.xlsx", payload=b"1")])
+        return SimpleNamespace(
+            from_=inbox_email.from_email, subject=inbox_email.subject, date=inbox_email.received_at,
+            attachments=[SimpleNamespace(filename="order.xlsx", payload=b"1")],
+        )
 
     async def fake_build_attachment_info(_msg, *, account_id):
         assert account_id == 3
@@ -896,7 +903,7 @@ async def test_inbox_sync_keeps_same_uid_in_other_folder_and_preserves_last_succ
     ))
     await test_session.commit()
 
-    async def collected(account, *, days, known_by_folder, issues):
+    async def collected(account, *, days, known_by_folder, issues, **kwargs):
         assert known_by_folder == {"INBOX": {"42"}}
         return [inbox_email_service._FetchedInboxMessage(
             uid="42", folder_name="Orders", from_="customer@example.com",
@@ -919,7 +926,7 @@ async def test_inbox_sync_keeps_same_uid_in_other_folder_and_preserves_last_succ
     assert first["outcome"] == "success"
     assert first["stored_count"] == 1
 
-    async def failed(account, *, days, known_by_folder, issues):
+    async def failed(account, *, days, known_by_folder, issues, **kwargs):
         assert known_by_folder == {"INBOX": {"42"}, "Orders": {"42"}}
         issues.append("Не удалось войти в почтовый ящик")
         return []
@@ -1027,3 +1034,108 @@ def test_body_preview_skips_large_imap_messages(monkeypatch):
     mail.fetch.assert_not_called()
     html = "<script>evil()</script><p>A &amp; B</p>"
     assert inbox_email_service._plain_email_body(None, html) == "A & B"
+
+
+def test_incremental_imap_cursor_stops_before_unhandled_uids(monkeypatch):
+    from dz_fastapi.services.inbox_cursor import FolderBatch, FolderCursor
+
+    class Mailbox:
+        folder = SimpleNamespace(set=lambda folder: None)
+        client = SimpleNamespace(
+            response=lambda key: (key, [b"77" if key == "UIDVALIDITY" else b"14"]),
+        )
+        searched = None
+
+        def login(self, *args):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def uids(self, criteria, **kwargs):
+            self.searched = criteria
+            return ["10", "11", "12", "13"]
+
+        def fetch(self, criteria, **kwargs):
+            if kwargs.get("headers_only"):
+                return iter([
+                    SimpleNamespace(uid="11", from_="supplier@example.com"),
+                    SimpleNamespace(uid="12", from_="informer@tochka.com"),
+                    SimpleNamespace(uid="13", from_="supplier@example.com"),
+                ])
+            uid = criteria.split()[-1]
+            return iter([SimpleNamespace(
+                uid=uid, from_="supplier@example.com", subject="Order", attachments=[], date=None,
+            )])
+
+    mailbox = Mailbox()
+    monkeypatch.setattr(inbox_email_service, "_create_mailbox", lambda *args: mailbox)
+    cursor = FolderCursor(77, 10, True)
+    batch = FolderBatch(cursor)
+    messages = inbox_email_service._fetch_inbox_imap_sync(
+        "imap", "account", "secret", "Orders", full_fetch_limit=1, batch=batch,
+    )
+    assert mailbox.searched == "UID 11:*"
+    assert [m.uid for m in messages] == ["12", "11"]
+    batch.acknowledged.add(12)
+    assert batch.checkpoint() == cursor  # 11 not saved yet, even if the bank mail was saved first
+    batch.acknowledged.add(11)
+    assert batch.checkpoint() == FolderCursor(77, 12, True)
+
+
+@pytest.mark.asyncio
+async def test_priority_sync_persists_folder_epoch_and_skips_other_accounts(
+    monkeypatch, test_session,
+):
+    from dz_fastapi.services.inbox_cursor import FolderCursor, load_inbox_cursors
+
+    priority = EmailAccount(
+        name="Priority", email="order@example.com", password="secret", imap_host="imap.local",
+        inbox_priority=True,
+    )
+    slow = EmailAccount(
+        name="Ordinary", email="other@example.com", password="secret", imap_host="imap.local",
+    )
+    test_session.add_all([priority, slow])
+    await test_session.commit()
+    uidvalidity = 47
+    calls = []
+
+    async def collected(account, *, cursors, batches, primary_only, **kwargs):
+        from dz_fastapi.services.inbox_cursor import FolderBatch
+
+        assert primary_only
+        calls.append(account.id)
+        batch = FolderBatch(cursors.get("INBOX"))
+        batch.start(uidvalidity)
+        batch.scan([15])
+        batches["INBOX"] = batch
+        return [inbox_email_service._FetchedInboxMessage(
+            uid="15", folder_name="INBOX", imap_uidvalidity=uidvalidity,
+            from_="client@example.com", subject=f"Order {uidvalidity}", attachments=[],
+        )]
+
+    async def no_processing(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(inbox_email_service, "fetch_inbox_for_account", collected)
+    monkeypatch.setattr(inbox_email_service, "auto_detect_and_process", no_processing)
+    result = await inbox_email_service.fetch_and_store_emails(test_session, priority_only=True)
+    assert result.stored == 1
+    assert await load_inbox_cursors(test_session, priority.id) == {
+        "INBOX": FolderCursor(47, 15, True),
+    }
+
+    uidvalidity = 48
+    result = await inbox_email_service.fetch_and_store_emails(test_session, priority_only=True)
+    assert result.stored == 1
+    assert calls == [priority.id, priority.id]
+    assert await load_inbox_cursors(test_session, priority.id) == {
+        "INBOX": FolderCursor(48, 15, False),
+    }
+    assert (await test_session.execute(
+        select(InboxEmail.imap_uidvalidity).order_by(InboxEmail.id),
+    )).scalars().all() == [47, 48]

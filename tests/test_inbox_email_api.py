@@ -293,4 +293,4 @@ async def test_body_is_loaded_once_and_background_fetch_targets_one_mailbox(
         "/inbox/emails/fetch-background", json={"email_account_id": account.id, "days": 2},
     )
     assert response.status_code == 202
-    assert fetch_calls == [{"email_account_id": account.id, "days": 2}]
+    assert fetch_calls == [{"email_account_id": account.id, "days": 2, "backfill": True}]

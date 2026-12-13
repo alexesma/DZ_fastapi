@@ -343,6 +343,7 @@ class InboxSyncStatusOut(BaseModel):
     account_id: int
     name: str
     automatic: bool
+    priority: bool = False
     outcome: str
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None

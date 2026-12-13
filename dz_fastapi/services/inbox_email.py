@@ -71,7 +71,20 @@ from dz_fastapi.services.email import (
     _FetchedAttachment,
     _FetchedInboxMessage,
 )
-from dz_fastapi.services.inbox_sync import finish_sync, mailbox_sync_lock, start_sync
+from dz_fastapi.services.inbox_cursor import (
+    FolderBatch,
+    FolderCursor,
+    load_inbox_cursors,
+    mailbox_response_uid,
+    parse_imap_uid,
+    save_inbox_cursors,
+)
+from dz_fastapi.services.inbox_sync import (
+    finish_sync,
+    mailbox_sync_lock,
+    priority_inbox_accounts,
+    start_sync,
+)
 from dz_fastapi.services.resend_api import fetch_received_email_by_id
 from dz_fastapi.services.runtime_memory import trim_process_memory
 
@@ -310,6 +323,7 @@ def _build_attachment_relative_path(
     msg_date: object,
     filename: str,
     folder: str | None = None,
+    uidvalidity: int | None = None,
 ) -> str:
     if isinstance(msg_date, datetime):
         date_str = msg_date.strftime("%Y%m%d")
@@ -321,7 +335,8 @@ def _build_attachment_relative_path(
     if not safe_filename:
         safe_filename = "attachment.bin"
     uid_str = re.sub(r"[^A-Za-z0-9._-]", "_", msg_uid or "nouid")
-    folder_hash = hashlib.sha256((_folder_key(folder) or "").encode()).hexdigest()[:16]
+    folder_identity = f"{_folder_key(folder) or ''}:{uidvalidity or ''}"
+    folder_hash = hashlib.sha256(folder_identity.encode()).hexdigest()[:16]
     return os.path.join(
         "uploads",
         "inbox_attachments",
@@ -358,6 +373,7 @@ async def _build_attachment_info_for_message(
                     msg_date=msg.date,
                     filename=filename,
                     folder=msg.folder_name,
+                    uidvalidity=msg.imap_uidvalidity,
                 )
                 abs_path = resolve_inbox_attachment_fs_path(rel_path)
                 os.makedirs(os.path.dirname(abs_path), exist_ok=True)
@@ -382,6 +398,7 @@ def _fetch_inbox_message_by_uid_imap_sync(
     folder: str,
     uid: str,
     port: int,
+    uidvalidity: int | None = None,
 ) -> Optional[_FetchedInboxMessage]:
     """
     Загружает одно письмо из IMAP по UID в указанной папке.
@@ -392,6 +409,9 @@ def _fetch_inbox_message_by_uid_imap_sync(
             email, password
         ) as mailbox:
             mailbox.folder.set(folder)
+            if (uidvalidity is not None
+                    and mailbox_response_uid(mailbox, "UIDVALIDITY") != uidvalidity):
+                return None
             raw_messages = list(
                 mailbox.fetch(
                     f"UID {uid}:{uid}",
@@ -415,6 +435,7 @@ def _fetch_inbox_message_by_uid_imap_sync(
                 attachments=attachments,
                 date=getattr(msg, "date", None),
                 folder_name=folder,
+                imap_uidvalidity=uidvalidity,
             )
     except Exception as exc:
         logger.warning(
@@ -442,9 +463,12 @@ def _plain_email_body(plain, html):
     return unescape(re.sub(r"<[^>]+>", "", content)).strip()[:MAX_BODY_CHARS] or None
 
 
-def _read_imap_body(host, port, user, password, folder, uid, sender, subject, received):
+def _read_imap_body(host, port, user, password, folder, uid, sender, subject, received,
+                    uidvalidity=None):
     with _create_mailbox(host, port, True, timeout=6).login(user, password) as mailbox:
         mailbox.folder.set(folder, readonly=True)
+        if uidvalidity is not None and mailbox_response_uid(mailbox, "UIDVALIDITY") != uidvalidity:
+            return "unavailable", None
         typ, data = mailbox.client.uid("FETCH", uid, "(RFC822.SIZE)")
         size = re.search(rb"RFC822\.SIZE (\d+)", data[0] or b"") if typ == "OK" and data else None
         if not size:
@@ -486,7 +510,7 @@ async def read_inbox_email_body(session: AsyncSession, email: InboxEmail):
             status, body = await asyncio.to_thread(
                 _read_imap_body, account.imap_host, account.imap_port or IMAP_SERVER,
                 account.email, account.password, email.folder, email.uid, email.from_email,
-                email.subject, email.received_at,
+                email.subject, email.received_at, email.imap_uidvalidity,
             )
         else:
             return {"status": "unavailable"}
@@ -530,6 +554,7 @@ async def restore_inbox_email_attachments_from_source(
 
     # A UID from an identified folder must never be tried in another folder.
     folders = [inbox_email.folder or getattr(account, "imap_folder", None) or DEFAULT_IMAP_FOLDER]
+    uidvalidity = inbox_email.imap_uidvalidity
 
     for folder in folders:
         fetched_msg = await asyncio.to_thread(
@@ -540,10 +565,11 @@ async def restore_inbox_email_attachments_from_source(
             folder=folder,
             uid=str(inbox_email.uid),
             port=int(getattr(account, "imap_port", None) or IMAP_SERVER),
+            uidvalidity=uidvalidity,
         )
         if fetched_msg is None:
             continue
-        if not inbox_email.folder and (
+        if (not inbox_email.folder or uidvalidity is None) and (
             _extract_email(fetched_msg.from_) != inbox_email.from_email
             or fetched_msg.subject != inbox_email.subject
             or fetched_msg.date != inbox_email.received_at
@@ -593,6 +619,9 @@ def _fetch_inbox_imap_sync(
     full_fetch_limit: int = INBOX_IMAP_FULL_FETCH_LIMIT,
     issues: list[str] | None = None,
     stop: Event | None = None,
+    batch: FolderBatch | None = None,
+    known_generations: dict[int, set[str]] | None = None,
+    backfill: bool = False,
 ) -> List[_FetchedInboxMessage]:
     """
     Синхронная загрузка писем из IMAP-папки за последние N дней.
@@ -608,8 +637,23 @@ def _fetch_inbox_imap_sync(
         mb = _create_mailbox(host, port, True).login(email, password)
         with mb as mailbox:
             mailbox.folder.set(folder)
-            for criteria, label in ((AND(date_gte=since_date, all=True), "date_gte"),
-                                    ("ALL", "all")):
+            validity = mailbox_response_uid(mailbox, "UIDVALIDITY")
+            uidnext = mailbox_response_uid(mailbox, "UIDNEXT")
+            if batch:
+                if validity is None and batch.previous is not None:
+                    issues.append(f"{folder}: сервер не вернул UIDVALIDITY")
+                    return result
+                batch.start(validity)
+                if not batch.accept_legacy:
+                    known_uids.clear()
+            known_uids.update((known_generations or {}).get(validity, ()))
+            last_uid = batch.lower_bound if batch and not backfill else None
+            if last_uid is not None:
+                # The IMAP range N:* can include the last message even when N exceeds it.
+                attempts = ((f"UID {min(last_uid + 1, 4_294_967_295)}:*", "uid"),)
+            else:
+                attempts = ((AND(date_gte=since_date, all=True), "date_gte"), ("ALL", "all"))
+            for criteria, label in attempts:
                 if stop and stop.is_set():
                     return result
                 try:
@@ -624,17 +668,24 @@ def _fetch_inbox_imap_sync(
                 issues.append(f"{folder}: не удалось получить список писем")
                 return result
 
-            unknown_uids = sorted(
-                (uid for uid in uids if uid.isdecimal() and uid not in known_uids),
-                key=int, reverse=True,
-            )[:header_limit]
+            candidates = [
+                uid for raw_uid in uids if (uid := parse_imap_uid(raw_uid)) is not None
+                and (last_uid is None or uid > last_uid)
+            ]
+            if batch and not backfill:
+                batch.scan(candidates, uidnext)
+                batch.acknowledged.update(uid for uid in candidates if str(uid) in known_uids)
+            unknown_uids = [
+                str(uid) for uid in sorted(set(candidates), reverse=last_uid is None)
+                if str(uid) not in known_uids
+            ][:header_limit]
             if not unknown_uids or (stop and stop.is_set()):
                 return result
             try:
                 headers = []
                 for header in mailbox.fetch(
                     "UID " + ",".join(unknown_uids), headers_only=True, mark_seen=False,
-                    reverse=True, bulk=32,
+                    reverse=last_uid is None, bulk=32,
                 ):
                     if stop and stop.is_set():
                         return result
@@ -651,9 +702,10 @@ def _fetch_inbox_imap_sync(
             # от свежих к старым (свежий прайс важнее).
             bank_uids: list[str] = []
             other_uids: list[str] = []
+            unknown_set = set(unknown_uids)
             for header in headers:
                 uid = str(header.uid) if getattr(header, "uid", None) else ""
-                if not uid or uid in known_uids:
+                if uid not in unknown_set:
                     continue
                 if bank_for_sender(getattr(header, "from_", None)):
                     bank_uids.append(uid)
@@ -699,7 +751,7 @@ def _fetch_inbox_imap_sync(
                     if note not in issues:
                         issues.append(note)
                     continue
-                if msg is None:
+                if msg is None or str(msg.uid) != uid:
                     continue
                 attachments = []
                 for att in msg.attachments:
@@ -717,6 +769,7 @@ def _fetch_inbox_imap_sync(
                         attachments=attachments,
                         date=msg.date,
                         folder_name=_folder_key(folder),
+                        imap_uidvalidity=validity,
                     )
                 )
     except MailboxLoginError as e:
@@ -753,6 +806,11 @@ async def fetch_inbox_for_account(
     *,
     known_by_folder: dict[str, set[str]] | None = None,
     issues: list[str] | None = None,
+    cursors: dict[str, FolderCursor] | None = None,
+    batches: dict[str, FolderBatch] | None = None,
+    known_generations: dict[str, dict[int, set[str]]] | None = None,
+    backfill: bool = False,
+    primary_only: bool = False,
 ) -> List[_FetchedInboxMessage]:
     """
     Загружает ТОЛЬКО ВХОДЯЩИЕ письма для одного EmailAccount (IMAP или Resend).
@@ -794,6 +852,7 @@ async def fetch_inbox_for_account(
                 else:
                     messages.append(msg)
         except Exception as e:
+            issues.append("Не удалось получить письма из Resend")
             logger.error(
                 "Resend fetch error for account id=%s: %s", account.id, e
             )
@@ -817,7 +876,7 @@ async def fetch_inbox_for_account(
     folders_to_fetch: list[str] = []
     seen_folders: set[str] = set()
 
-    for folder in [primary_folder] + additional_folders:
+    for folder in [primary_folder] + ([] if primary_only else additional_folders):
         folder_norm = _folder_key(folder.strip())
         if not folder_norm:
             continue
@@ -850,6 +909,10 @@ async def fetch_inbox_for_account(
             issues.append("Не все папки проверены за отведённое время")
             break
         stop = Event()
+        key = _folder_key(folder)
+        batch = FolderBatch((cursors or {}).get(key))
+        if batches is not None:
+            batches[key] = batch
         worker = asyncio.create_task(asyncio.to_thread(
             _fetch_inbox_imap_sync,
             host,
@@ -861,16 +924,16 @@ async def fetch_inbox_for_account(
             known_by_folder.get(_folder_key(folder), set()),
             issues=issues,
             stop=stop,
+            batch=batch,
+            known_generations=(known_generations or {}).get(key),
+            backfill=backfill,
         ))
         try:
             raw_messages = await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
         except asyncio.TimeoutError:
             stop.set()
-            messages.extend(
-                msg for msg in await worker if _extract_email(msg.from_).lower() != account_email
-            )
+            raw_messages = await worker
             issues.append(f"{folder}: истекло время проверки")
-            break
         except asyncio.CancelledError:
             # The thread still owns the IMAP connection after cancellation.
             # Stop before the next request and keep the mailbox lock until it exits.
@@ -883,6 +946,9 @@ async def fetch_inbox_for_account(
         for msg in raw_messages:
             msg_from = _extract_email(msg.from_ or "").lower()
             if msg_from == account_email:
+                uid = parse_imap_uid(msg.uid)
+                if uid is not None:
+                    batch.acknowledged.add(uid)
                 logger.debug(
                     "Пропускаем исходящее письмо (from=%s == account=%s)",
                     msg_from,
@@ -905,6 +971,8 @@ async def _get_existing_inbox_email_by_uid(
     email_account_id: int,
     uid: str,
     folder: Optional[str] = None,
+    uidvalidity: int | None = None,
+    accept_legacy: bool = True,
 ) -> Optional[InboxEmail]:
     base_filters = [
         InboxEmail.email_account_id == email_account_id,
@@ -915,9 +983,12 @@ async def _get_existing_inbox_email_by_uid(
     if folder == "RESEND":
         # Old Resend webhook rows could lack the folder; their UUID is global.
         folder_match = folder_match | InboxEmail.folder.is_(None)
+    generation = InboxEmail.imap_uidvalidity == uidvalidity
+    if uidvalidity is not None and accept_legacy:
+        generation = generation | InboxEmail.imap_uidvalidity.is_(None)
     return await session.scalar(
         select(InboxEmail)
-        .where(*base_filters, folder_match)
+        .where(*base_filters, folder_match, generation)
         .order_by(InboxEmail.id.desc())
         .limit(1)
     )
@@ -956,10 +1027,16 @@ async def fetch_and_store_emails(
     *,
     email_account_id: Optional[int] = None,
     days: int = 3,
+    backfill: bool = False,
+    priority_only: bool = False,
 ) -> FetchInboxResponse:
     """Collect each mailbox once across the scheduler and API workers."""
     days = max(1, min(days, 7))
-    if email_account_id is not None:
+    if priority_only:
+        account_ids = (await session.scalars(
+            priority_inbox_accounts().order_by(EmailAccount.id),
+        )).all()
+    elif email_account_id is not None:
         account = await crud_email_account.get(session, email_account_id)
         account_ids = [int(account.id)] if account and account.is_active else []
     else:
@@ -981,7 +1058,7 @@ async def fetch_and_store_emails(
             stored = 0
             try:
                 fetched, stored, processed = await _collect_inbox_account(
-                    session, account_id, days, issues,
+                    session, account_id, days, issues, backfill, priority_only,
                 )
                 result.fetched += fetched
                 result.stored += stored
@@ -1005,22 +1082,34 @@ async def fetch_and_store_emails(
     return result
 
 
-async def _collect_inbox_account(session, account_id, days, issues):
+async def _collect_inbox_account(session, account_id, days, issues, backfill, primary_only):
     account = await crud_email_account.get(session, account_id)
     if not account or not account.is_active:
         issues.append("Ящик недоступен или отключён")
         return 0, 0, 0
+    if primary_only and not account.inbox_priority:
+        return 0, 0, 0
     known_by_folder: dict[str, set[str]] = {}
-    known = await session.execute(select(InboxEmail.folder, InboxEmail.uid).where(
+    known_generations: dict[str, dict[int, set[str]]] = {}
+    cursors = await load_inbox_cursors(session, account_id)
+    batches: dict[str, FolderBatch] = {}
+    known = await session.execute(select(
+        InboxEmail.folder, InboxEmail.uid, InboxEmail.imap_uidvalidity,
+    ).where(
         InboxEmail.email_account_id == account_id,
         InboxEmail.uid.is_not(None),
     ))
-    for folder, uid in known:
+    for folder, uid, validity in known:
         folder = folder or ("RESEND" if account.transport == "resend_api" else None)
-        if folder:
-            known_by_folder.setdefault(_folder_key(folder), set()).add(uid)
+        key = _folder_key(folder)
+        if key and validity is not None:
+            known_generations.setdefault(key, {}).setdefault(validity, set()).add(uid)
+        elif key:
+            known_by_folder.setdefault(key, set()).add(uid)
     messages = await fetch_inbox_for_account(
         account, days=days, known_by_folder=known_by_folder, issues=issues,
+        cursors=cursors, batches=batches, known_generations=known_generations,
+        backfill=backfill, primary_only=primary_only,
     )
 
     fetched = len(messages)
@@ -1028,6 +1117,8 @@ async def _collect_inbox_account(session, account_id, days, issues):
     for msg in messages:
         uid = msg.uid
         folder = _folder_key(msg.folder_name)
+        batch = batches.get(folder)
+        numeric_uid = parse_imap_uid(uid)
 
         if uid:
             existing_email = await _get_existing_inbox_email_by_uid(
@@ -1035,6 +1126,8 @@ async def _collect_inbox_account(session, account_id, days, issues):
                 email_account_id=account_id,
                 uid=uid,
                 folder=folder,
+                uidvalidity=msg.imap_uidvalidity,
+                accept_legacy=batch.accept_legacy if batch else True,
             )
             if existing_email is not None:
                 restored = (
@@ -1056,6 +1149,8 @@ async def _collect_inbox_account(session, account_id, days, issues):
                         uid,
                     )
                     await session.commit()
+                if batch and numeric_uid is not None:
+                    batch.acknowledged.add(numeric_uid)
                 for attachment in msg.attachments or []:
                     attachment.payload = b""
                 msg.attachments.clear()
@@ -1088,6 +1183,7 @@ async def _collect_inbox_account(session, account_id, days, issues):
                 has_attachments=bool(att_info),
                 attachment_info=att_info,
                 received_at=msg.date,
+                imap_uidvalidity=msg.imap_uidvalidity,
             )
             processed = await auto_detect_and_process(
                 session,
@@ -1096,6 +1192,8 @@ async def _collect_inbox_account(session, account_id, days, issues):
                 account=account,
             )
             await session.commit()
+            if batch and numeric_uid is not None:
+                batch.acknowledged.add(numeric_uid)
             stored += 1
             auto_processed += int(bool(processed))
         except Exception as msg_err:
@@ -1117,9 +1215,12 @@ async def _collect_inbox_account(session, account_id, days, issues):
         msg.attachments.clear()
 
     messages.clear()
+    if not backfill:
+        await save_inbox_cursors(session, account_id, batches)
     if save_failed:
         issues.append(f"Не удалось сохранить писем: {save_failed}")
-    trim_process_memory(logger, context=f"fetch_and_store_emails account_id={account_id}")
+    if not primary_only or fetched:
+        trim_process_memory(logger, context=f"fetch_and_store_emails account_id={account_id}")
     return fetched, stored, auto_processed
 
 

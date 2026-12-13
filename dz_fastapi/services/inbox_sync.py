@@ -74,11 +74,19 @@ async def finish_sync(session, account_id, *, stored_count, error=None):
     await session.commit()
 
 
+def priority_inbox_accounts():
+    return select(EmailAccount.id).where(
+        EmailAccount.is_active.is_(True), EmailAccount.inbox_priority.is_(True),
+        EmailAccount.imap_host.is_not(None), EmailAccount.transport != "resend_api",
+    )
+
+
 async def list_sync_status(session, automatic_account):
     stmt = (
         select(
             EmailAccount.id.label("id"), EmailAccount.name, EmailAccount.purposes,
             EmailAccount.transport, EmailAccount.imap_host.is_not(None).label("has_imap"),
+            EmailAccount.inbox_priority,
             inbox_sync_status,
         )
         .outerjoin(inbox_sync_status, inbox_sync_status.c.account_id == EmailAccount.id)
@@ -103,6 +111,7 @@ async def list_sync_status(session, automatic_account):
             )},
             "account_id": row["id"], "outcome": outcome, "error": error,
             "automatic": automatic_account(row["purposes"]),
+            "priority": row["inbox_priority"],
             "stored_count": row["stored_count"] or 0,
         })
     return result
