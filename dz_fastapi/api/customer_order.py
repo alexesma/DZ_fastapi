@@ -1974,6 +1974,17 @@ async def _supplier_response_timings_for_orders(
     return supplier_auto_confirm_timings(configs)
 
 
+@router.get("/supplier/attention", status_code=status.HTTP_200_OK)
+async def get_order_attention(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    """Заказы, которые требуют внимания: ошибки, зависшие, заглушки."""
+    from dz_fastapi.services.order_attention import collect_order_attention
+
+    return await collect_order_attention(session)
+
+
 @router.get(
     "/supplier/list",
     response_model=List[SupplierOrderSummaryResponse],
