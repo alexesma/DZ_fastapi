@@ -354,3 +354,92 @@ def test_partssoft_duplicate_matching_sees_original_customer_quantity():
     }]}
 
     assert local_order_fingerprint(local) == remote_order_fingerprint(remote)
+
+
+def _multiple_offer(provider_id, quantity, multiplicity):
+    offer = _offer(provider_id, quantity, 50, 60)
+    offer.multiplicity = multiplicity
+    return offer
+
+
+def test_quantity_below_supplier_multiplicity_is_rejected():
+    config = SimpleNamespace(price_warning_pct=5)
+    row = service.ParsedOrderRow(1, "1420407761G050", "HAMMERSCHMIDT", None, 1, 62)
+
+    plan = service._plan_customer_order_allocations(
+        config, row, _multiple_offer(930, 47, 4), None, {},
+    )
+
+    assert plan.allocations == ()
+    assert plan.reject_reason == "MULTIPLICITY"
+    assert plan.reject_qty == 1
+    assert plan.multiplicity == 4
+
+
+def test_quantity_is_rounded_down_to_supplier_multiplicity():
+    config = SimpleNamespace(price_warning_pct=5)
+    row = service.ParsedOrderRow(1, "1420407761G050", "HAMMERSCHMIDT", None, 6, 62)
+
+    plan = service._plan_customer_order_allocations(
+        config, row, _multiple_offer(930, 47, 4), None, {},
+    )
+
+    assert [part.quantity for part in plan.allocations] == [4]
+    assert plan.reject_qty == 2
+    assert plan.reject_reason == "PARTIAL_STOCK"
+    assert plan.multiplicity_blocked
+
+
+def test_remainder_below_multiplicity_goes_to_next_supplier():
+    config = SimpleNamespace(price_warning_pct=5)
+    first = _multiple_offer(930, 47, 4)
+    first.alternatives = (_multiple_offer(938, 10, 1),)
+    row = service.ParsedOrderRow(1, "X", "TOYOTA", None, 6, 62)
+
+    plan = service._plan_customer_order_allocations(config, row, first, None, {})
+
+    assert [(p.offer.provider_id, p.quantity) for p in plan.allocations] == [
+        (930, 4), (938, 2),
+    ]
+    assert plan.reject_qty == 0
+
+
+def test_stock_already_reserved_by_open_supplier_orders_is_not_resold():
+    config = SimpleNamespace(price_warning_pct=5)
+    offer = _multiple_offer(930, 5, 1)
+    row = service.ParsedOrderRow(1, "X", "TOYOTA", None, 5, 62)
+
+    plan = service._plan_customer_order_allocations(
+        config, row, offer, None, {(930, 4680): 3},
+    )
+
+    assert [part.quantity for part in plan.allocations] == [2]
+    assert plan.reject_qty == 3
+
+
+@pytest.mark.asyncio
+async def test_reserve_counts_only_orders_placed_after_pricelist_load():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    msk = ZoneInfo("Europe/Moscow")
+    loaded = datetime(2026, 12, 10, 10, 0, tzinfo=msk)
+    results = [
+        [(7, loaded, None)],
+        [
+            (930, 4680, datetime(2026, 12, 10, 9, 0, tzinfo=msk), 3),
+            (930, 4680, datetime(2026, 12, 10, 11, 0, tzinfo=msk), 2),
+            (930, 4680, datetime(2026, 12, 10, 12, 0, tzinfo=msk), 1),
+        ],
+    ]
+    session = SimpleNamespace(execute=AsyncMock(side_effect=[
+        SimpleNamespace(all=lambda rows=rows: rows) for rows in results
+    ]))
+    offer = _offer(930, 10, 50, 60)
+    offer.pricelist_id = 7
+
+    reserved = await service._load_reserved_supplier_stock(
+        session, {("X", "TOYOTA"): offer}, exclude_order_id=5,
+    )
+
+    assert reserved == {(930, 4680): 3}

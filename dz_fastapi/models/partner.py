@@ -544,6 +544,8 @@ class PriceList(Base):
     """
 
     date = Column(Date)
+    # Момент загрузки прайса; у старых записей пусто — тогда берётся дата.
+    created_at = Column(DateTime(timezone=True), default=now_moscow, nullable=True)
     provider_id = Column(Integer, ForeignKey("provider.id"))
     provider = relationship("Provider", back_populates="price_lists")
     provider_config_id = Column(Integer, ForeignKey("providerpricelistconfig.id"), nullable=True)

@@ -263,6 +263,7 @@ class OfferRow:
     vat_rate: Optional[float] = None
     alternatives: Tuple["OfferRow", ...] = ()
     pricelist_id: Optional[int] = None
+    multiplicity: int = 1
 
 
 @dataclass(frozen=True)
@@ -287,6 +288,8 @@ class MultiOfferPlan:
     allocations: Tuple[OfferAllocation, ...]
     reject_reason: Optional[str]
     reject_qty: int
+    multiplicity_blocked: bool = False
+    multiplicity: int = 1
 
     @property
     def ship_qty(self) -> int:
@@ -1818,6 +1821,13 @@ async def _get_order_offer_sources(
     return sources
 
 
+def _offer_multiplicity(value) -> int:
+    try:
+        return max(int(value), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 async def _build_current_offers(
     session: AsyncSession,
     config: CustomerPriceListConfig,
@@ -1927,6 +1937,7 @@ async def _build_current_offers(
             actual_name=str(row.get("name") or "").strip() or None,
             vat_rate=vat_rate,
             pricelist_id=_optional_int(row.get("pricelist_id")),
+            multiplicity=_offer_multiplicity(row.get("multiplicity")),
         ))
 
     offers = {}
@@ -1945,6 +1956,100 @@ async def _build_current_offers(
         primary.alternatives = tuple(unique_providers[1:])
         offers[key] = primary
     return offers
+
+
+SUPPLIER_STOCK_RESERVE_ENABLED = os.getenv(
+    "CUSTOMER_ORDER_RESERVE_SUPPLIER_STOCK", "1"
+).strip().lower() in {"1", "true", "yes", "on"}
+_RESERVING_SUPPLIER_ORDER_STATUSES = (
+    SUPPLIER_ORDER_STATUS.NEW,
+    SUPPLIER_ORDER_STATUS.SCHEDULED,
+    SUPPLIER_ORDER_STATUS.SENT,
+    SUPPLIER_ORDER_STATUS.ERROR,
+)
+
+
+async def _load_reserved_supplier_stock(
+    session: AsyncSession,
+    offers: Dict[Tuple[str, str], OfferRow],
+    *,
+    exclude_order_id: Optional[int] = None,
+) -> Dict[Tuple[int, int], int]:
+    """Количество, уже заказанное у поставщика после даты его прайса.
+
+    Остаток в прайсе поставщика не знает про наши заказы, отправленные позже
+    даты прайса. Без этой поправки два клиента подряд получали подтверждение
+    на одну и ту же последнюю штуку. Результат — начальное значение
+    ``allocated`` для раскладки (ключ: поставщик, запчасть).
+    """
+    if not SUPPLIER_STOCK_RESERVE_ENABLED or session is None:
+        return {}
+    candidates = {
+        (int(offer.provider_id), int(offer.autopart_id)): offer.pricelist_id
+        for primary in offers.values()
+        for offer in (primary, *primary.alternatives)
+        if not offer.is_own_price
+    }
+    pricelist_ids = {pid for pid in candidates.values() if pid is not None}
+    if not candidates or not pricelist_ids:
+        return {}
+    price_rows = (
+        await session.execute(
+            select(PriceList.id, PriceList.created_at, PriceList.date).where(
+                PriceList.id.in_(pricelist_ids)
+            )
+        )
+    ).all()
+    # Прайс учитывает заказы, отправленные до его загрузки; без времени
+    # загрузки (старые записи) берём начало дня даты прайса.
+    price_since: Dict[int, datetime] = {}
+    for pricelist_id, loaded_at, price_date in price_rows:
+        if loaded_at is not None:
+            price_since[int(pricelist_id)] = _as_moscow(loaded_at)
+        elif price_date is not None:
+            price_since[int(pricelist_id)] = datetime.combine(
+                price_date, datetime.min.time(), tzinfo=ZoneInfo("Europe/Moscow"),
+            )
+    if not price_since:
+        return {}
+    ordered_qty = func.coalesce(
+        SupplierOrderItem.confirmed_quantity, SupplierOrderItem.quantity
+    )
+    stmt = (
+        select(
+            SupplierOrder.provider_id,
+            SupplierOrderItem.autopart_id,
+            SupplierOrder.created_at,
+            ordered_qty,
+        )
+        .select_from(SupplierOrderItem)
+        .join(SupplierOrder, SupplierOrder.id == SupplierOrderItem.supplier_order_id)
+        .outerjoin(
+            CustomerOrderItem,
+            CustomerOrderItem.id == SupplierOrderItem.customer_order_item_id,
+        )
+        .where(
+            SupplierOrder.status.in_(_RESERVING_SUPPLIER_ORDER_STATUSES),
+            SupplierOrder.provider_id.in_({key[0] for key in candidates}),
+            SupplierOrderItem.autopart_id.in_({key[1] for key in candidates}),
+            SupplierOrder.created_at >= min(price_since.values()),
+        )
+    )
+    if exclude_order_id is not None:
+        stmt = stmt.where(
+            or_(
+                SupplierOrderItem.customer_order_item_id.is_(None),
+                CustomerOrderItem.order_id != exclude_order_id,
+            )
+        )
+    reserved: Dict[Tuple[int, int], int] = {}
+    for provider_id, autopart_id, created_at, quantity in (await session.execute(stmt)).all():
+        key = (int(provider_id), int(autopart_id))
+        since = price_since.get(candidates.get(key))
+        if since is None or created_at is None or _as_moscow(created_at) < since:
+            continue
+        reserved[key] = reserved.get(key, 0) + max(int(quantity or 0), 0)
+    return reserved
 
 
 def _offer_profit_rank(offer: OfferRow) -> tuple:
@@ -2025,6 +2130,7 @@ def _plan_customer_order_allocations(
     remaining = row.requested_qty
     allocations = []
     has_acceptable_price = False
+    multiplicity_blocked = False
     for offer in (primary, *primary.alternatives):
         diff = _compute_price_diff_pct(customer_price, offer.price)
         if not offer.is_own_price and diff > (config.price_warning_pct or 5.0):
@@ -2033,6 +2139,14 @@ def _plan_customer_order_allocations(
         stock_key = (int(offer.provider_id), int(offer.autopart_id))
         available = max(int(offer.quantity or 0) - allocated.get(stock_key, 0), 0)
         quantity = min(remaining, available)
+        step = 1 if offer.is_own_price else max(int(offer.multiplicity or 1), 1)
+        if step > 1 and quantity > 0:
+            # Поставщик продаёт только кратными партиями: докупить 1 шт при
+            # кратности 4 нельзя, лишнее клиенту не подтверждаем.
+            aligned = quantity - quantity % step
+            if aligned < quantity:
+                multiplicity_blocked = True
+            quantity = aligned
         if quantity <= 0:
             continue
         allocations.append(OfferAllocation(offer, quantity, diff))
@@ -2043,9 +2157,20 @@ def _plan_customer_order_allocations(
 
     if allocations:
         reason = "PARTIAL_STOCK" if remaining else None
+    elif not has_acceptable_price:
+        reason = "PRICE_TOO_HIGH"
+    elif multiplicity_blocked:
+        reason = "MULTIPLICITY"
     else:
-        reason = "ZERO_STOCK" if has_acceptable_price else "PRICE_TOO_HIGH"
-    return MultiOfferPlan(customer_price, tuple(allocations), reason, remaining)
+        reason = "ZERO_STOCK"
+    return MultiOfferPlan(
+        customer_price,
+        tuple(allocations),
+        reason,
+        remaining,
+        multiplicity_blocked=multiplicity_blocked,
+        multiplicity=max(int(primary.multiplicity or 1), 1),
+    )
 
 
 def _offer_decision_snapshot(
@@ -2080,6 +2205,7 @@ def _offer_decision_snapshot(
             "supplier_price": float(offer.supplier_price or 0),
             "offer_price": float(offer.price or 0),
             "available_qty": available_qty,
+            "multiplicity": int(offer.multiplicity or 1),
             "price_diff_pct": price_diff_pct,
             "decision": decision,
         })
@@ -3572,7 +3698,7 @@ async def _estimate_customer_order_rejections(session, config, rows, snapshot_id
     by_amount = all(row.requested_price is not None and row.requested_price > 0 for row in rows)
     total, rejected = Decimal(0), Decimal(0)
     requested_qty = rejected_qty = 0
-    allocated = {}
+    allocated = await _load_reserved_supplier_stock(session, offers)
     for row in rows:
         key = _normalize_key(row.oem, row.brand, aliases)
         plan = _plan_customer_order_allocations(
@@ -3620,7 +3746,9 @@ async def _process_manual_rows(
     supplier_items: Dict[Tuple[int, Optional[int]], List[CustomerOrderItem]] = {}
     stock_items: List[CustomerOrderItem] = []
     rejected_items: List[CustomerOrderItem] = []
-    allocated_qty_by_source_part: Dict[Tuple[int, int], int] = {}
+    allocated_qty_by_source_part: Dict[Tuple[int, int], int] = (
+        await _load_reserved_supplier_stock(session, offers, exclude_order_id=order.id)
+    )
     supplier_provider_ids = {
         int(candidate.provider_id)
         for offer in offers.values()
@@ -3749,12 +3877,20 @@ async def _process_manual_rows(
                     session, order, item, plan.customer_price, cheapest.price,
                     diff, critical=True,
                 )
+            elif plan.reject_reason == "MULTIPLICITY":
+                reason_code = "MULTIPLICITY"
+                reason_text = (
+                    f"Количество {row.requested_qty} не кратно партии поставщика "
+                    f"({plan.multiplicity} шт): меньшую партию поставщик не продаёт."
+                )
             elif plan.allocations:
                 reason_code = "PARTIAL_STOCK"
                 reason_text = (
                     f"Доступно у разрешённых поставщиков {plan.ship_qty} "
                     f"из {row.requested_qty}."
                 )
+                if plan.multiplicity_blocked:
+                    reason_text += f" Заказ у поставщика кратен {plan.multiplicity} шт."
             else:
                 reason_code = "ZERO_STOCK"
                 reason_text = "Предложения найдены, но доступный остаток равен 0."
@@ -7325,6 +7461,7 @@ async def recheck_rejected_customer_order_item(
         "NO_OFFER", "NO_TARGET_PRICE", "OFFER_MATCH_DIAGNOSTIC", "ZERO_STOCK",
         "NONPOSITIVE_OFFER", "FILTERED_BY_SOURCE_RULE",
         "FILTERED_BY_PRICE_CONFIG", "PRICE_TOO_HIGH", "PARTIAL_STOCK",
+        "MULTIPLICITY",
     }
     if (
         item.status != CUSTOMER_ORDER_ITEM_STATUS.REJECTED
@@ -7391,7 +7528,8 @@ async def recheck_rejected_customer_order_item(
     key = _normalize_key(row.oem, row.brand, aliases)
     offer = offers.get(key)
     plan = _plan_customer_order_allocations(
-        config, row, offer, expected.get(key), {},
+        config, row, offer, expected.get(key),
+        await _load_reserved_supplier_stock(session, offers, exclude_order_id=order.id),
     )
     if plan.reject_reason == "PRICE_TOO_HIGH":
         raise ValueError("Текущая цена выше допустимой; проверьте её вручную")
