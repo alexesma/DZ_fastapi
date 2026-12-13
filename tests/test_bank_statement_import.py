@@ -238,9 +238,13 @@ def test_fetch_prioritises_bank_mail_over_newer_messages(monkeypatch):
 
         folder = SimpleNamespace(set=lambda name: None)
 
+        def uids(self, criteria, **kwargs):
+            return [header.uid for header in reversed(headers)]
+
         def fetch(self, criteria, **kwargs):
             if kwargs.get("headers_only"):
-                return iter(headers)
+                selected = set(str(criteria).split()[-1].split(","))
+                return iter(header for header in headers if header.uid in selected)
             fetched_uids.append(str(criteria).split()[-1])
             return iter([])
 
