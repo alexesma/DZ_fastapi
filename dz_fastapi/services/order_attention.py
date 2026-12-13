@@ -18,6 +18,7 @@ from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.partner import (
     SUPPLIER_ORDER_STATUS,
     CustomerOrder,
+    CustomerOrderItem,
     Provider,
     SupplierOrder,
     SupplierOrderItem,
@@ -27,6 +28,7 @@ UNSENT_AFTER_HOURS = 24
 NO_RESPONSE_AFTER_HOURS = 24
 LOOKBACK_DAYS = 14
 LIST_LIMIT = 20
+PRICE_CHANGE_PCT = 2.0
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -123,6 +125,50 @@ async def collect_order_attention(
         )
     ).all()
 
+    price_rows = (
+        await session.execute(
+            select(
+                SupplierOrderItem,
+                SupplierOrder.id,
+                Provider.name,
+                CustomerOrderItem.requested_price,
+            )
+            .join(SupplierOrder, SupplierOrder.id == SupplierOrderItem.supplier_order_id)
+            .join(Provider, Provider.id == SupplierOrder.provider_id)
+            .outerjoin(
+                CustomerOrderItem,
+                CustomerOrderItem.id == SupplierOrderItem.customer_order_item_id,
+            )
+            .where(
+                SupplierOrder.created_at >= since,
+                SupplierOrderItem.response_price.is_not(None),
+                SupplierOrderItem.price > 0,
+                func.abs(SupplierOrderItem.response_price - SupplierOrderItem.price)
+                * 100
+                > SupplierOrderItem.price * PRICE_CHANGE_PCT,
+            )
+            .order_by(SupplierOrder.created_at.desc())
+        )
+    ).all()
+    price_entries = []
+    for item, order_id, provider_name, customer_price in price_rows:
+        ordered = float(item.price)
+        answered = float(item.response_price)
+        price_entries.append({
+            "supplier_order_id": order_id,
+            "provider_name": provider_name,
+            "oem": item.oem_number,
+            "brand": item.brand_name,
+            "ordered_price": ordered,
+            "response_price": answered,
+            "change_pct": round((answered - ordered) / ordered * 100, 1),
+            "above_customer_price": bool(
+                customer_price is not None and answered > float(customer_price)
+            ),
+        })
+    # Сначала позиции, где закупка дороже цены клиента, затем по размеру изменения.
+    price_entries.sort(key=lambda e: (not e["above_customer_price"], -abs(e["change_pct"])))
+
     def supplier_entry(order: SupplierOrder, name: str, moment: datetime | None) -> dict:
         return {
             "id": order.id,
@@ -160,6 +206,11 @@ async def collect_order_attention(
                 supplier_entry(order, name, order.sent_at)
                 for order, name in no_response_rows[:LIST_LIMIT]
             ],
+        },
+        "supplier_price_changed": {
+            "count": len(price_entries),
+            "above_customer_price": sum(e["above_customer_price"] for e in price_entries),
+            "items": price_entries[:LIST_LIMIT],
         },
         "providers_on_stub": {
             "count": len(stub_rows),

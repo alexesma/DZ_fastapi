@@ -30,6 +30,7 @@ async def test_attention_report_runs_against_real_schema(test_session, created_p
     assert data["supplier_orders_unsent"]["count"] == 1
     assert data["supplier_orders_no_response"]["count"] == 0
     assert data["customer_replies_failed"]["count"] == 0
+    assert data["supplier_price_changed"]["count"] == 0
     assert isinstance(data["providers_on_stub"]["items"], list)
 
 
