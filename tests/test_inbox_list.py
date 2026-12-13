@@ -57,6 +57,9 @@ async def test_inbox_list_counts_and_status_filter(test_session):
         "error": 1,
         "processed": 1,
         "ignored": 1,
+        "notification": 0,
+        "review": 0,
+        "queued": 0,
     }
 
     items, total, counts = await list_inbox_emails(

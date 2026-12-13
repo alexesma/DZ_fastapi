@@ -3,7 +3,7 @@ import time
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,11 +14,15 @@ from dz_fastapi.crud.inbox_email import (
     delete_rule_pattern,
     get_inbox_email,
     get_rule_pattern,
+    inbox_latest_id,
+    inbox_status_expr,
     list_inbox_emails,
     list_rule_patterns,
     update_rule_pattern,
 )
+from dz_fastapi.models.email_account import EmailAccount
 from dz_fastapi.models.inbox_email import InboxEmail
+from dz_fastapi.models.partner import CustomerOrder
 from dz_fastapi.models.user import User
 from dz_fastapi.schemas.inbox_email import (
     AssignRuleRequest,
@@ -31,12 +35,14 @@ from dz_fastapi.schemas.inbox_email import (
     FetchInboxResponse,
     ForceProcessRequest,
     ForceProcessResponse,
+    InboxEmailBody,
     InboxEmailBrief,
     InboxEmailDetail,
     InboxEmailListResponse,
     InboxSetupOptions,
     InboxSetupRequest,
     InboxSetupResponse,
+    InboxSyncStatusOut,
     SetupOption,
 )
 from dz_fastapi.services.inbox_email import (
@@ -44,11 +50,15 @@ from dz_fastapi.services.inbox_email import (
     fetch_and_store_emails,
     force_process_email,
     inbox_attachment_exists,
+    inbox_folder_filter,
+    is_general_inbox_account,
     read_attachment_preview,
+    read_inbox_email_body,
     resolve_inbox_attachment_fs_path,
     restore_inbox_email_attachments_from_source,
     setup_email_rule,
 )
+from dz_fastapi.services.inbox_sync import list_sync_status
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -106,6 +116,7 @@ async def list_emails(
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
+    latest_id = await inbox_latest_id(session, email_account_id)
     items, total, status_counts = await list_inbox_emails(
         session,
         email_account_id=email_account_id,
@@ -127,7 +138,17 @@ async def list_emails(
         page=page,
         page_size=page_size,
         status_counts=status_counts,
+        latest_id=latest_id,
     )
+
+
+@router.get("/emails/latest-id")
+async def latest_email_id(
+    email_account_id: Optional[int] = Query(default=None, ge=1),
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    return {"latest_id": await inbox_latest_id(session, email_account_id)}
 
 
 @router.get(
@@ -140,10 +161,41 @@ async def get_email_detail(
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
+    row = (await session.execute(
+        select(InboxEmail, inbox_status_expr()).where(InboxEmail.id == email_id)
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Письмо не найдено")
+    email, email_status = row
+    detail = InboxEmailDetail.model_validate(email)
+    detail.inbox_status = email_status
+    uid = email.uid or ""
+    if (
+        email.rule_type == "customer_order" and uid.isascii() and uid.isdigit()
+        and len(uid) <= 10 and int(uid) <= 2_147_483_647 and email.received_at is not None
+    ):
+        orders = (await session.execute(select(CustomerOrder.id, CustomerOrder.order_number).where(
+            CustomerOrder.source_uid == int(uid),
+            CustomerOrder.source_email == email.from_email,
+            CustomerOrder.source_subject == email.subject,
+            CustomerOrder.received_at == email.received_at,
+            CustomerOrder.deleted_at.is_(None),
+        ).limit(2))).all()
+        if len(orders) == 1:
+            detail.related_order_id, detail.related_order_number = orders[0]
+    return detail
+
+
+@router.get("/emails/{email_id}/body", response_model=InboxEmailBody)
+async def get_email_body(
+    email_id: int,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
     email = await get_inbox_email(session, email_id)
     if email is None:
         raise HTTPException(status_code=404, detail="Письмо не найдено")
-    return InboxEmailDetail.model_validate(email)
+    return await read_inbox_email_body(session, email)
 
 
 @router.get(
@@ -177,7 +229,7 @@ async def get_attachment_preview(
     att = att_info[attachment_index]
     file_path = att.get("path")
 
-    if file_path and not inbox_attachment_exists(file_path) and email.uid:
+    if email.folder and file_path and not inbox_attachment_exists(file_path) and email.uid:
         # Файл у текущей записи может отсутствовать после переносов/пересборок.
         # Пытаемся найти запись того же UID с живым файлом и восстановить путь.
         siblings = (
@@ -187,6 +239,8 @@ async def get_attachment_preview(
                     .where(
                         InboxEmail.email_account_id == email.email_account_id,
                         InboxEmail.uid == email.uid,
+                        inbox_folder_filter(email.folder),
+                        InboxEmail.imap_uidvalidity == email.imap_uidvalidity,
                         InboxEmail.id != email.id,
                     )
                     .order_by(
@@ -302,6 +356,46 @@ async def get_attachment_preview(
     }
 
 
+@router.get("/sync-status", response_model=list[InboxSyncStatusOut])
+async def inbox_sync_status(
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    return await list_sync_status(session, is_general_inbox_account)
+
+
+async def _run_inbox_fetch(session_factory, account_id: int, days: int):
+    async with session_factory() as session:
+        try:
+            await fetch_and_store_emails(
+                session, email_account_id=account_id, days=days, backfill=True,
+            )
+        except Exception:
+            logger.exception("Background inbox fetch failed: account_id=%s", account_id)
+
+
+@router.post("/emails/fetch-background", status_code=status.HTTP_202_ACCEPTED)
+async def request_inbox_fetch(
+    payload: FetchInboxRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    if payload.email_account_id is None:
+        raise HTTPException(status_code=422, detail="Выберите один почтовый ящик")
+    account = await session.get(EmailAccount, payload.email_account_id)
+    if not account or not account.is_active or not (
+        account.imap_host or account.transport == "resend_api"
+    ):
+        raise HTTPException(status_code=404, detail="Входящий ящик не найден")
+    background_tasks.add_task(
+        _run_inbox_fetch, request.app.state.session_factory, account.id,
+        max(1, min(payload.days, 7)),
+    )
+    return {"account_id": account.id, "status": "accepted"}
+
+
 @router.post(
     "/emails/fetch",
     response_model=FetchInboxResponse,
@@ -325,6 +419,7 @@ async def fetch_emails(
             session,
             email_account_id=payload.email_account_id,
             days=days,
+            backfill=True,
         )
     except Exception as e:
         logger.exception("Ошибка при загрузке писем: %s", e)

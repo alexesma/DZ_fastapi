@@ -45,6 +45,7 @@ class EmailAccount(Base):
 
     purposes = Column(JSON, default=[])
     is_active = Column(Boolean, default=True)
+    inbox_priority = Column(Boolean, default=False, server_default="false", nullable=False)
 
     oauth_provider = Column(String(32), nullable=True)
     oauth_refresh_token = Column(String(2048), nullable=True)

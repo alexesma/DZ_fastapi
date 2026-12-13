@@ -212,3 +212,85 @@ async def test_inbox_emails_support_search_filters(async_client, test_session):
     assert response.status_code == 200
     combined_ids = {item["uid"] for item in response.json()["items"]}
     assert combined_ids == {"1", "2", "3", "4"}
+
+
+@pytest.mark.asyncio
+async def test_attention_notifications_and_queued_statuses(async_client, test_session):
+    account = EmailAccount(name="Inbox", email="mail@example.com", password="secret",
+                           imap_host="imap.example.com")
+    test_session.add(account)
+    await test_session.flush()
+    messages = [
+        InboxEmail(email_account_id=account.id, from_email=sender, subject=subject, **extras)
+        for sender, subject, extras in [
+            ("supplier@emex.ru", "Извещение о загрузке прайс-листа GXQO", {}),
+            ("supplier@emex.ru", "Извещение о загрузке прайс-листа", {"has_attachments": True}),
+            ("buyer@example.com", "Order", {
+                "rule_type": "customer_order", "processing_result": {"status": "missing_config"},
+                "processed": True,
+            }),
+            ("vendor@example.com", "Price", {
+                "rule_type": "price_list", "processing_result": {"status": "queued"},
+                "processed": True,
+            }),
+        ]
+    ]
+    test_session.add_all(messages)
+    await test_session.commit()
+
+    result = await async_client.get("/inbox/emails", params={"status": "attention"})
+    assert result.status_code == 200
+    data = result.json()
+    assert {row["id"]: row["inbox_status"] for row in data["items"]} == {
+        messages[1].id: "no_rule", messages[2].id: "review",
+    }
+    assert data["status_counts"]["notification"] == 1
+    assert data["status_counts"]["queued"] == 1
+    signal = await async_client.get(
+        "/inbox/emails/latest-id", params={"email_account_id": account.id},
+    )
+    assert signal.json() == {"latest_id": data["latest_id"]}
+    detail = await async_client.get(f"/inbox/emails/{messages[-1].id}")
+    assert detail.json()["inbox_status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_body_is_loaded_once_and_background_fetch_targets_one_mailbox(
+    async_client, test_session, monkeypatch,
+):
+    from dz_fastapi.api import inbox_email as inbox_api
+    from dz_fastapi.services import inbox_email as inbox_service
+
+    account = EmailAccount(name="Inbox", email="mail@example.com", password="secret",
+                           imap_host="imap.example.com")
+    test_session.add(account)
+    await test_session.flush()
+    email = InboxEmail(email_account_id=account.id, from_email="customer@example.com",
+                       subject="Order", uid="17", folder="Orders")
+    test_session.add(email)
+    await test_session.commit()
+    body_calls = []
+    fetch_calls = []
+
+    def imap_body(*args):
+        body_calls.append(args)
+        return "available", "Текст заказа"
+
+    async def collected(session, **kwargs):
+        fetch_calls.append(kwargs)
+
+    monkeypatch.setattr(inbox_service, "_read_imap_body", imap_body)
+    monkeypatch.setattr(inbox_api, "fetch_and_store_emails", collected)
+    for _ in range(2):
+        response = await async_client.get(f"/inbox/emails/{email.id}/body")
+        assert response.json() == {"status": "available", "text": "Текст заказа"}
+    assert len(body_calls) == 1
+    assert body_calls[0][4:6] == ("Orders", "17")
+
+    response = await async_client.post("/inbox/emails/fetch-background", json={"days": 1})
+    assert response.status_code == 422
+    response = await async_client.post(
+        "/inbox/emails/fetch-background", json={"email_account_id": account.id, "days": 2},
+    )
+    assert response.status_code == 202
+    assert fetch_calls == [{"email_account_id": account.id, "days": 2, "backfill": True}]

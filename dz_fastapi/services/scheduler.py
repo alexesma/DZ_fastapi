@@ -89,6 +89,7 @@ from dz_fastapi.services.diadoc_status import (
 from dz_fastapi.services.email import get_emails
 from dz_fastapi.services.email_retry import cleanup_email_log, retry_due_emails
 from dz_fastapi.services.inbox_email import cleanup_inbox_emails, fetch_and_store_emails
+from dz_fastapi.services.inbox_sync import priority_inbox_accounts
 from dz_fastapi.services.monitoring import (
     build_snapshot_payload,
     get_monitor_summary,
@@ -1321,6 +1322,22 @@ def start_scheduler(app: FastAPI):
         minute=_cron_minute_for_interval(FETCH_INBOX_EMAILS_MINUTES),
         second=0,
         jitter=60,
+        replace_existing=True,
+    )
+
+    scheduler.add_job(
+        func=fetch_inbox_emails_task,
+        trigger="cron",
+        args=[app],
+        kwargs={"priority_only": True},
+        id="fetch_priority_inbox_emails",
+        name="Fetch priority inbox emails (primary folders)",
+        hour="8-18",
+        minute="5-55/5",
+        second=15,
+        jitter=15,
+        max_instances=1,
+        coalesce=True,
         replace_existing=True,
     )
 
@@ -3984,29 +4001,39 @@ async def notify_watchlist_task(app: FastAPI):
             )
 
 
-async def fetch_inbox_emails_task(app: FastAPI):
-    """Автоматически забирает письма со всех активных IMAP-ящиков."""
+async def fetch_inbox_emails_task(app: FastAPI, *, priority_only: bool = False):
+    """Fetch all configured inbox folders or only priority primary folders."""
+    async_session_factory = app.state.session_factory
+    if priority_only:
+        async with async_session_factory() as session:
+            if await session.scalar(priority_inbox_accounts().limit(1)) is None:
+                return
+    job_key = "fetch_priority_inbox_emails" if priority_only else "fetch_inbox_emails"
     async with tracked_execution(
         app,
         trace_type="scheduler_job",
-        job_key="fetch_inbox_emails",
+        job_key=job_key,
         job_name="Fetch inbox emails task",
     ) as trace:
-        async_session_factory = app.state.session_factory
         async with async_session_factory() as session:
+            result = None
             try:
                 logger.info("Starting fetch_inbox_emails_task")
                 result = await asyncio.wait_for(
-                    fetch_and_store_emails(session, days=3),
+                    fetch_and_store_emails(session, days=3, priority_only=priority_only),
                     timeout=FETCH_INBOX_TASK_TIMEOUT_SEC,
                 )
                 trace.details.update(
                     {
                         "fetched": getattr(result, "fetched", None),
                         "stored": getattr(result, "stored", None),
-                        "auto_processed": getattr(result, "auto_processed", None),
+                        "auto_processed": result.auto_processed,
+                        "busy_accounts": result.busy_accounts,
+                        "failed_accounts": result.failed_accounts,
                     }
                 )
+                if result.failed_accounts:
+                    trace.details["__trace_status"] = "warning"
                 logger.info(
                     "fetch_inbox_emails_task done: " "fetched=%s stored=%s auto_processed=%s",
                     result.fetched,
@@ -4018,7 +4045,9 @@ async def fetch_inbox_emails_task(app: FastAPI):
                 trace.details["error"] = str(e)[:2000]
                 trace.details["__trace_status"] = "error"
             finally:
-                trim_process_memory(logger, context="fetch_inbox_emails_task")
+                # Trim after substantial mail processing, not on every priority health check.
+                if not priority_only or (result and result.fetched):
+                    trim_process_memory(logger, context=job_key)
 
 
 async def cleanup_inbox_emails_task(app: FastAPI):
