@@ -1,4 +1,4 @@
-"""Вечернее закрытие заказов оптовых клиентов.
+"""Вечернее закрытие заказов клиентов (оптовых и розничных).
 
 В 21:00 рабочего дня позиции, по которым поставщик так и не дал приход,
 уходят клиенту в отказ:
@@ -30,8 +30,6 @@ from dz_fastapi.models.inventory import (
 )
 from dz_fastapi.models.partner import (
     CUSTOMER_ORDER_ITEM_STATUS,
-    TYPE_PRICES,
-    Customer,
     CustomerOrder,
     CustomerOrderItem,
     SupplierOrderItem,
@@ -184,7 +182,7 @@ async def _reject_remainder(
 async def close_unfulfilled_wholesale_items(
     session: AsyncSession, *, now: datetime | None = None
 ) -> dict[str, Any]:
-    """Отказать непоступившим позициям оптовых заказов (вызывается в 21:00)."""
+    """Отказать непоступившим позициям заказов всех клиентов (вызывается в 21:00)."""
     now = now or now_moscow()
     stats: dict[str, Any] = {
         "orders_checked": 0,
@@ -201,11 +199,9 @@ async def close_unfulfilled_wholesale_items(
     orders = (
         await session.scalars(
             select(CustomerOrder)
-            .join(Customer, Customer.id == CustomerOrder.customer_id)
             .options(selectinload(CustomerOrder.items))
             .where(
                 CustomerOrder.deleted_at.is_(None),
-                Customer.type_prices == TYPE_PRICES.WHOLESALE,
                 CustomerOrder.items.any(
                     CustomerOrderItem.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER
                 ),

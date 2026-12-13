@@ -207,7 +207,7 @@ async def test_unlinked_shipment_today_postpones_closing(
 
 
 @pytest.mark.asyncio
-async def test_retail_customer_and_weekend_are_skipped(
+async def test_retail_customer_is_closed_and_weekend_is_skipped(
     test_session, created_customers, created_providers
 ):
     order, item = await _order(
@@ -221,8 +221,8 @@ async def test_retail_customer_and_weekend_are_skipped(
 
     stats = await close_unfulfilled_wholesale_items(test_session, now=_msk(2026, 11, 17, 21))
     await test_session.refresh(item)
-    assert item.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER
-    assert stats["changed_order_ids"] == [wholesale_order.id]
+    assert item.status == CUSTOMER_ORDER_ITEM_STATUS.REJECTED
+    assert set(stats["changed_order_ids"]) == {order.id, wholesale_order.id}
 
     weekend = await close_unfulfilled_wholesale_items(test_session, now=_msk(2026, 11, 21, 21))
     assert weekend["skipped"] == "non_working_day"
