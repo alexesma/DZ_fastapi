@@ -168,8 +168,6 @@ async def publish_pricelist(session, config, pricelist_id) -> str:
         CustomerPriceList.customer_config_id == config.id, pending_price_filter(),
     ).limit(1)):
         raise EmexError("Предыдущая загрузка Emex ещё обрабатывается")
-    if any(row.get("excluded_from_delivery") for row in snapshot.get("source_freshness", [])):
-        raise EmexError("Полная замена в Emex остановлена: есть исключённые устаревшие источники")
     code = config.emex_price_list_code
     path = _code_path(code)
     async with emex_client(config.id) as client:

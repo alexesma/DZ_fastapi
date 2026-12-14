@@ -58,7 +58,9 @@ async def test_emex_replace_uses_saved_snapshot_and_waits_for_status(
     from dz_fastapi.services.process import send_pricelist
 
     config = await configured(test_session, created_customers[0])
-    price = await prepare_price(test_session, config)
+    price = await prepare_price(
+        test_session, config, source_freshness=[{"excluded_from_delivery": True}],
+    )
     calls = []
 
     def mock(req):
@@ -103,17 +105,26 @@ async def test_emex_replace_uses_saved_snapshot_and_waits_for_status(
 
 
 @pytest.mark.asyncio
-async def test_emex_stale_snapshot_is_not_sent(test_session, created_customers, monkeypatch):
+async def test_emex_empty_snapshot_does_not_replace_remote_price(
+    test_session, created_customers, monkeypatch,
+):
     config = await configured(test_session, created_customers[0])
-    price = await prepare_price(
-        test_session, config, source_freshness=[{"excluded_from_delivery": True}],
+    price = CustomerPriceList(
+        customer_id=config.customer_id, customer_config_id=config.id,
+        generation_summary={"source_freshness": [{"excluded_from_delivery": True}]},
     )
+    test_session.add(price)
+    await test_session.commit()
 
-    def unexpected_http(_):
-        pytest.fail("The incomplete snapshot must not contact Emex")
+    def mock(req):
+        assert req.method == "GET"
+        assert req.url.path.endswith("/ABCD")
+        return httpx.Response(200, json={
+            "isEnabled": True, "currencyCode": "RUR", "isProductsInStock": True,
+        })
 
-    monkeypatch.setattr(emex, "emex_client", unexpected_http)
-    with pytest.raises(emex.EmexError, match="устаревшие"):
+    monkeypatch.setattr(emex, "emex_client", client(mock))
+    with pytest.raises(emex.EmexError, match="Пустой прайс"):
         await emex.publish_pricelist(test_session, config, price.id)
 
 
