@@ -110,7 +110,9 @@ from dz_fastapi.services.process import (
     _apply_provider_mailing_brand_whitelist,
     _apply_source_filters,
     _apply_source_markups,
+    _attach_catalog_filter_dimensions,
     _load_brand_filter_aliases,
+    _uses_catalog_filter_rules,
     apply_provider_filters_to_dataframe,
     load_provider_filter_brand_aliases,
 )
@@ -1844,6 +1846,11 @@ async def _build_current_offers(
         else {}
     )
     combined_data = []
+    # Правила «Честный знак» и применимости считаются по справочнику; без этих
+    # колонок apply_coefficient молча их пропускает, и позиция из исключённой
+    # категории проходила в заказ, хотя в прайс клиента не попадала.
+    catalog_filter_rules_enabled = _uses_catalog_filter_rules(config)
+    catalog_filter_cache: dict = {}
     for source in sources:
         if not source.enabled:
             continue
@@ -1887,6 +1894,10 @@ async def _build_current_offers(
         df = df.copy()
         df["price"] = pd.to_numeric(df["price"], errors="coerce")
         df["supplier_price"] = df["price"]
+        if catalog_filter_rules_enabled:
+            df = await _attach_catalog_filter_dimensions(
+                df, session, catalog_filter_cache
+            )
         df = crud_customer_pricelist.apply_coefficient(
             df,
             config,
@@ -2614,6 +2625,10 @@ async def _diagnose_missing_offer_reason(
         provider_id = int(provider_id_value) if pd.notna(provider_id_value) else None
         own_flag = bool(own_flag_value) if pd.notna(own_flag_value) else False
 
+        if _uses_catalog_filter_rules(pricelist_config):
+            filtered_df = await _attach_catalog_filter_dimensions(
+                filtered_df, session, {}
+            )
         config_filtered_df = crud_customer_pricelist.apply_coefficient(
             filtered_df,
             pricelist_config,

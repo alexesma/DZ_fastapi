@@ -481,3 +481,56 @@ async def test_reserve_counts_own_stock_orders_created_after_pricelist_load():
     )
 
     assert reserved == {(1, 4680): 2}
+
+
+@pytest.mark.asyncio
+async def test_honest_sign_exclusion_rule_applies_to_order_offers(monkeypatch):
+    provider_config = SimpleNamespace(
+        provider=SimpleNamespace(vat_rate=22, is_vat_payer=True),
+        mailing_included_brands=[],
+    )
+    source = SimpleNamespace(
+        enabled=True, provider_config_id=33, provider_config=provider_config,
+        markup=1, brand_markups={}, brand_filters={}, position_filters={},
+        min_price=None, max_price=None, min_quantity=None, max_quantity=None,
+        additional_filters={}, provider_id=930,
+    )
+    config = SimpleNamespace(
+        id=11, individual_markups={}, brand_filters=[], category_filter=[],
+        price_intervals=[], position_filters=[], supplier_quantity_filters=[],
+        additional_filters={}, own_filters={}, other_filters={}, supplier_filters={},
+        general_markup=1, own_price_list_markup=1, third_party_markup=1,
+        default_filters={"rules": [
+            {"field": "honest_sign", "mode": "exclude", "values": [5]},
+        ]},
+    )
+    monkeypatch.setattr(service, "_get_order_offer_sources", AsyncMock(return_value=[source]))
+    monkeypatch.setattr(
+        service.crud_pricelist, "get_latest_pricelist_by_config",
+        AsyncMock(return_value=SimpleNamespace(id=33)),
+    )
+
+    async def fetch(_pricelist_id, _session, *, oem_numbers):
+        return pd.DataFrame([
+            {"autopart_id": 1, "provider_id": 930, "provider_config_id": 33,
+             "oem_number": "121510100101999", "brand": "RAVENOL", "quantity": 5,
+             "price": 100, "is_own_price": False},
+            {"autopart_id": 2, "provider_id": 930, "provider_config_id": 33,
+             "oem_number": "9030122013", "brand": "TOYOTA", "quantity": 5,
+             "price": 50, "is_own_price": False},
+        ])
+
+    async def attach(df, _session, _cache):
+        df = df.copy()
+        df["__honest_sign_category_ids"] = df["autopart_id"].map(
+            lambda value: (5,) if value == 1 else ()
+        )
+        return df
+
+    monkeypatch.setattr(service.crud_pricelist, "fetch_pricelist_dataframe", fetch)
+    monkeypatch.setattr(service, "_attach_catalog_filter_dimensions", attach)
+
+    offers = await service._build_current_offers(None, config)
+
+    assert ("121510100101999", "RAVENOL") not in offers
+    assert ("9030122013", "TOYOTA") in offers
