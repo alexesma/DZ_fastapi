@@ -864,11 +864,34 @@ async def test_auto_stock_uses_local_physical_stock_and_skips_duplicate_quantity
     await test_session.commit()
     await run_ozon_stock_task(app)
     assert sent[-1]["stock"] == 22
+    from dz_fastapi.models.autopart import AutoPart
+    from dz_fastapi.models.ozon import AutoPartKitComponent
+
+    kit = AutoPart(
+        brand_id=created_autopart.brand_id, oem_number="AUTOSTOCKKIT", name="Комплект Ozon",
+    )
+    test_session.add(kit)
+    await test_session.flush()
+    test_session.add_all([
+        AutoPartKitComponent(
+            kit_autopart_id=kit.id, component_autopart_id=created_autopart.id, quantity=2,
+        ),
+        OzonOfferLink(account_id="123", offer_id="PKIT", autopart_id=kit.id, vat_rate=22),
+    ])
+    stock.quantity = 9
+    await test_session.commit()
+    response = await async_client.put("/ozon/stock/config", json={
+        **source, "offer_ids": ["P", "PKIT"],
+    })
+    assert response.status_code == 200, response.text
+    await run_ozon_stock_task(app)
+    assert {"offer_id": "PKIT", "warehouse_id": 111, "stock": 3} in sent
     price.date -= timedelta(days=7)
     refreshed_price.date = price.date
+    stock.quantity = 7
     await test_session.commit()
     await run_ozon_stock_task(app)
-    assert sent[-1]["stock"] == 0
+    assert {row["offer_id"]: row["stock"] for row in sent[-2:]} == {"P": 0, "PKIT": 2}
     count = len(sent)
     await run_ozon_stock_task(app)
     assert len(sent) == count
@@ -1656,6 +1679,42 @@ async def test_bulk_prices_preview_and_recheck(
     assert [(row["offer_id"], row["price"]) for row in writes] == [
         ("P1", "1200.00"), ("P2", "1200.00"),
     ]
+
+
+async def test_import_saves_ozon_only_prices(async_client, ozon_mock, test_session):
+    test_session.add_all([
+        OzonRecord(
+            account_id="123", dataset="products", external_id=offer, status="",
+            payload={}, synced_at=datetime.now(timezone.utc), local_price=price,
+        )
+        for offer, price in (("P1", None), ("P2", Decimal("1700.00")))
+    ])
+    await test_session.commit()
+
+    def handler(path, data):
+        assert path == "/v5/product/info/prices"
+        assert data["filter"]["offer_id"] == ["P1"]
+        return httpx.Response(200, json={"items": [
+            {"offer_id": "P1", "price": {"price": "1200.00", "currency_code": "RUB"}},
+        ]})
+
+    ozon_mock(handler)
+    response = await async_client.post("/ozon/prices/import-current")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"imported": 1, "unavailable": 0}
+    loaded = (await async_client.get("/ozon/records/products")).json()["items"]
+    assert {r["id"]: Decimal(str(r["local_price"])) for r in loaded} == {
+        "P1": Decimal("1200.00"), "P2": Decimal("1700.00"),
+    }
+    response = await async_client.put("/ozon/prices/local", json={
+        "offer_id": "P1", "price": "1350.00",
+    })
+    assert response.status_code == 200, response.text
+    preview = await async_client.post("/ozon/prices/preview", json={"offer_ids": ["P1"]})
+    assert preview.status_code == 200, preview.text
+    [item] = preview.json()
+    assert item["status"] == "ready"
+    assert Decimal(str(item["new_price"])) == Decimal("1350.00")
 
 
 async def test_prices_cancel_and_finance_reports(

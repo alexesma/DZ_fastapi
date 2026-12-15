@@ -28,6 +28,8 @@ class OzonRecord(Base):
     synced_at = Column(DateTime(timezone=True), nullable=False)
     workflow_checked_at = Column(DateTime(timezone=True), nullable=True)
     workflow_error = Column(String(500), nullable=True)
+    local_price = Column(Numeric(11, 2), nullable=True)
+    local_price_updated_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class OzonOfferLink(Base):

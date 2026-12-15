@@ -91,7 +91,6 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         apply_provider_filters_to_dataframe,
     )
 
-    parts = await kit_components(session, autopart_id) or [(autopart_id, 1)]
     association = PriceListAutoPartAssociation
     rows = (await session.execute(select(
         association.autopart_id, association.quantity, association.price,
@@ -100,7 +99,7 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         .join(Brand, Brand.id == AutoPart.brand_id)
         .where(
             association.pricelist_id == pricelist_id,
-            association.autopart_id.in_([part_id for part_id, _ in parts]),
+            association.autopart_id == autopart_id,
         ))).mappings().all()
     if not rows:
         return 0
@@ -108,25 +107,26 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         pd.DataFrame([dict(row) for row in rows]), config, brand_aliases=brand_aliases,
     )
     allowed = _apply_provider_mailing_brand_whitelist(allowed, config)
-    quantities = dict(zip(allowed["autopart_id"], allowed["quantity"], strict=True))
-    available = []
-    for part_id, per_kit in parts:
-        pending = await pending_stock_order_quantity(session, part_id)
-        free = max(0, int(quantities.get(part_id, 0)) - pending - settings.ozon_stock_buffer)
-        available.append(free // per_kit)
-    return min(2**31 - 1, *available)
+    if allowed.empty:
+        return 0
+    quantity = int(allowed.iloc[0]["quantity"])
+    pending = await pending_stock_order_quantity(session, autopart_id)
+    return min(2**31 - 1, max(0, quantity - pending - settings.ozon_stock_buffer))
 
 
 async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> int | None:
     kit = await kit_components(session, autopart_id)
     if kit:
-        counts = []
-        for part_id, per_kit in kit:
-            free = await part_available(session, part_id, warehouse_id)
-            # Нет учёта по детали — набор собрать нельзя, остаток 0 (снимаем с продажи).
-            counts.append((free or 0) // per_kit)
-        return min(counts)
+        return await warehouse_kit_stock(session, kit, warehouse_id)
     return await part_available(session, autopart_id, warehouse_id)
+
+
+async def warehouse_kit_stock(session, kit, warehouse_id):
+    counts = []
+    for part_id, per_kit in kit:
+        free = await part_available(session, part_id, warehouse_id)
+        counts.append((free or 0) // per_kit)
+    return min(counts)
 
 
 async def part_available(session, autopart_id: int, warehouse_id: int) -> int | None:
@@ -280,7 +280,10 @@ async def publish_ozon_stock(app, account: str) -> None:
             row.stock_error = None
             try:
                 source_error = None
-                if source.mode == "pricelist":
+                kit = await kit_components(session, row.autopart_id)
+                if kit:
+                    stock = await warehouse_kit_stock(session, kit, warehouse_id)
+                elif source.mode == "pricelist":
                     config, latest, source_error = await incoming_price(
                         session, source.provider_config_id,
                     )
@@ -288,7 +291,7 @@ async def publish_ozon_stock(app, account: str) -> None:
                         session, config, latest.id, row.autopart_id, brand_aliases,
                     )
                 else:
-                    stock = await available_for_ozon(session, row.autopart_id, warehouse_id)
+                    stock = await part_available(session, row.autopart_id, warehouse_id)
                 if stock is None:
                     raise ValueError("По товару нет учётного остатка на складе DragonZap")
                 if (row.published_warehouse_id, row.published_stock) != (remote_id, stock):

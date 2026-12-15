@@ -72,7 +72,7 @@ from dz_fastapi.services.ozon_operations import (
     workflow_data,
 )
 from dz_fastapi.services.ozon_payout import bank_exchange, payout_plan
-from dz_fastapi.services.ozon_prices import price_preview
+from dz_fastapi.services.ozon_prices import import_current_prices, price_preview
 from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, objects
 from dz_fastapi.services.ozon_split import package_postings
 from dz_fastapi.services.ozon_sync import (
@@ -361,6 +361,9 @@ async def records(
                 "workflow": links.get(row.id),
                 "workflow_checked_at": row.workflow_checked_at,
                 "workflow_error": row.workflow_error,
+                **({"local_price": row.local_price,
+                    "local_price_updated_at": row.local_price_updated_at}
+                   if dataset == Dataset.PRODUCTS else {}),
             }
             for row in rows
         ],
@@ -907,7 +910,7 @@ class PriceChange(BaseModel):
 
 
 class PricePreviewRequest(BaseModel):
-    pricelist_id: int = Field(gt=0)
+    pricelist_id: int | None = Field(default=None, gt=0)
     offer_ids: list[str] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")
@@ -926,7 +929,7 @@ class ReviewedOzonPrice(BaseModel):
 
 
 class PricePublishRequest(BaseModel):
-    pricelist_id: int = Field(gt=0)
+    pricelist_id: int | None = Field(default=None, gt=0)
     items: list[ReviewedOzonPrice] = Field(min_length=1, max_length=100)
 
 
@@ -960,8 +963,38 @@ async def list_price_sources(session: AsyncSession = Depends(get_session)):
 
 
 async def ensure_price_source(session, pricelist_id):
+    if pricelist_id is None:
+        return
     if not await session.scalar(price_sources().where(CustomerPriceList.id == pricelist_id)):
         raise HTTPException(404, "Опубликованная версия прайса не найдена")
+
+
+class LocalOzonPrice(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    price: Decimal = Field(gt=0, lt=10**9, decimal_places=2)
+
+
+@router.put("/prices/local")
+async def set_local_price(data: LocalOzonPrice, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    with translate_ozon_errors():
+        await lock(session, account, Dataset.PRODUCTS)
+        record = await get_record(session, account, Dataset.PRODUCTS, data.offer_id)
+        record.local_price = data.price
+        record.local_price_updated_at = datetime.now(timezone.utc)
+        await session.commit()
+    return {"price": record.local_price, "updated_at": record.local_price_updated_at}
+
+
+@router.post("/prices/import-current")
+async def load_current_prices(session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    with translate_ozon_errors():
+        await lock(session, account, Dataset.PRODUCTS)
+        async with open_seller(account) as client:
+            result = await import_current_prices(session, client, account)
+        await session.commit()
+    return result
 
 
 @router.post("/prices/preview")
