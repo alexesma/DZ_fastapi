@@ -1,10 +1,16 @@
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 
+import pandas as pd
 from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy.orm import raiseload
 
 from dz_fastapi.core.config import settings
-from dz_fastapi.models.autopart import StorageLocation
+from dz_fastapi.core.time import now_moscow
+from dz_fastapi.crud.partner import crud_pricelist
+from dz_fastapi.models.autopart import AutoPart, StorageLocation
+from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.inventory import (
     ReserveStatus,
     StockByLocation,
@@ -12,11 +18,14 @@ from dz_fastapi.models.inventory import (
     StockReserve,
     Warehouse,
 )
-from dz_fastapi.models.ozon import OzonFulfillment, OzonOfferLink, OzonRecord
+from dz_fastapi.models.ozon import OzonFulfillment, OzonOfferLink, OzonRecord, OzonStockConfig
 from dz_fastapi.models.partner import (
     STOCK_ORDER_STATUS,
     CustomerOrder,
     CustomerOrderItem,
+    PriceListAutoPartAssociation,
+    ProviderPriceListConfig,
+    ProviderPricelistReview,
     StockOrder,
     StockOrderItem,
     SupplierReceiptItem,
@@ -30,6 +39,82 @@ def auto_stock_offers() -> set[str]:
     return {
         offer for value in settings.ozon_auto_stock_offers.split(",") if (offer := value.strip())
     }
+
+
+@dataclass(frozen=True)
+class StockSource:
+    mode: str
+    provider_config_id: int | None
+    offers: frozenset[str]
+
+
+async def stock_source(session, account: str) -> StockSource:
+    config = await session.get(OzonStockConfig, account)
+    if config is None:
+        return StockSource("warehouse", None, frozenset(auto_stock_offers()))
+    return StockSource(config.mode, config.provider_config_id, frozenset(config.offer_ids))
+
+
+async def incoming_price(session, config_id):
+    from dz_fastapi.services.process import source_pricelist_business_age
+
+    if config_id is None:
+        return None, None, "Входящий прайс не выбран или удалён"
+    config = await session.scalar(
+        select(ProviderPriceListConfig).options(raiseload("*")).where(
+            ProviderPriceListConfig.id == config_id, ProviderPriceListConfig.is_active.is_(True),
+        )
+    )
+    if config is None:
+        return None, None, "Источник остатков отключён"
+    latest = await crud_pricelist.get_latest_pricelist_by_config(
+        session, config_id, load_relations=False, active_only=True,
+    )
+    if latest is None or latest.date is None:
+        return config, latest, "У источника нет загруженного прайса с датой"
+    now = now_moscow()
+    if (source_pricelist_business_age(latest.date, now.date()) > 1
+            and not (config.stale_override_until and config.stale_override_until > now)):
+        return config, latest, "Прайс устарел: больше одного рабочего дня"
+    review = await session.scalar(select(ProviderPricelistReview.id).where(
+        ProviderPricelistReview.provider_config_id == config_id,
+        ProviderPricelistReview.status.in_(("pending", "queued", "processing")),
+        or_(ProviderPricelistReview.previous_pricelist_id == latest.id,
+            ProviderPricelistReview.previous_pricelist_id.is_(None)),
+    ).limit(1))
+    return config, latest, "Новый прайс ожидает проверки" if review is not None else None
+
+
+async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand_aliases):
+    from dz_fastapi.services.process import (
+        _apply_provider_mailing_brand_whitelist,
+        apply_provider_filters_to_dataframe,
+    )
+
+    parts = await kit_components(session, autopart_id) or [(autopart_id, 1)]
+    association = PriceListAutoPartAssociation
+    rows = (await session.execute(select(
+        association.autopart_id, association.quantity, association.price,
+        AutoPart.oem_number, Brand.name.label("brand"),
+    ).join(AutoPart, AutoPart.id == association.autopart_id)
+        .join(Brand, Brand.id == AutoPart.brand_id)
+        .where(
+            association.pricelist_id == pricelist_id,
+            association.autopart_id.in_([part_id for part_id, _ in parts]),
+        ))).mappings().all()
+    if not rows:
+        return 0
+    allowed = apply_provider_filters_to_dataframe(
+        pd.DataFrame([dict(row) for row in rows]), config, brand_aliases=brand_aliases,
+    )
+    allowed = _apply_provider_mailing_brand_whitelist(allowed, config)
+    quantities = dict(zip(allowed["autopart_id"], allowed["quantity"], strict=True))
+    available = []
+    for part_id, per_kit in parts:
+        pending = await pending_stock_order_quantity(session, part_id)
+        free = max(0, int(quantities.get(part_id, 0)) - pending - settings.ozon_stock_buffer)
+        available.append(free // per_kit)
+    return min(2**31 - 1, *available)
 
 
 async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> int | None:
@@ -85,9 +170,15 @@ async def part_available(session, autopart_id: int, warehouse_id: int) -> int | 
             SupplierReceiptItem.customer_order_item_id.is_not(None),
         )
     )
-    # Pending customer demand can overlap a pick reserve. Count it conservatively
-    # until dispatch, so a partially picked order cannot put units back on sale.
-    pending = await session.scalar(
+    pending = await pending_stock_order_quantity(session, autopart_id)
+    return min(
+        2**31 - 1, max(0, physical - reserved - cross_dock - pending - settings.ozon_stock_buffer)
+    )
+
+
+async def pending_stock_order_quantity(session, autopart_id):
+    # Keep open warehouse demand out of stock offered to the marketplace.
+    return await session.scalar(
         select(func.coalesce(func.sum(StockOrderItem.quantity), 0))
         .join(StockOrder, StockOrder.id == StockOrderItem.stock_order_id)
         .outerjoin(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
@@ -99,19 +190,18 @@ async def part_available(session, autopart_id: int, warehouse_id: int) -> int | 
             CustomerOrder.deleted_at.is_(None),
         )
     )
-    return min(
-        2**31 - 1, max(0, physical - reserved - cross_dock - pending - settings.ozon_stock_buffer)
-    )
 
 
 async def publish_ozon_stock(app, account: str) -> None:
-    offers = auto_stock_offers()
-    if not offers or not settings.ozon_allow_stock_writes:
+    if not settings.ozon_allow_stock_writes:
         return
     remote_id = settings.ozon_remote_warehouse_id
     warehouse_id = settings.ozon_fbs_warehouse_id
     factory = app.state.session_factory
     async with factory() as session:
+        source = await stock_source(session, account)
+        if not source.offers:
+            return
         now = datetime.now(timezone.utc)
         synced_at = await session.scalar(
             select(OzonRecord.synced_at).where(
@@ -152,12 +242,20 @@ async def publish_ozon_stock(app, account: str) -> None:
                 select(OzonOfferLink.id)
                 .where(
                     OzonOfferLink.account_id == account,
-                    OzonOfferLink.offer_id.in_(offers),
+                    OzonOfferLink.offer_id.in_(source.offers),
                 )
                 .order_by(OzonOfferLink.stock_checked_at.asc().nulls_first(), OzonOfferLink.id)
                 .limit(25)
             )
         ).all()
+    if not ids:
+        return
+    brand_aliases = {}
+    if source.mode == "pricelist":
+        from dz_fastapi.services.process import load_provider_filter_brand_aliases
+
+        async with factory() as session:
+            brand_aliases = await load_provider_filter_brand_aliases(session)
     deadline = monotonic() + 40
     for row_id in ids:
         if monotonic() >= deadline:
@@ -166,6 +264,8 @@ async def publish_ozon_stock(app, account: str) -> None:
             try:
                 await lock(session, account, Dataset.STOCK)
             except OzonBusy:
+                return
+            if source != await stock_source(session, account):
                 return
             row = await session.scalar(
                 select(OzonOfferLink)
@@ -179,7 +279,16 @@ async def publish_ozon_stock(app, account: str) -> None:
             row.stock_checked_at = datetime.now(timezone.utc)
             row.stock_error = None
             try:
-                stock = await available_for_ozon(session, row.autopart_id, warehouse_id)
+                source_error = None
+                if source.mode == "pricelist":
+                    config, latest, source_error = await incoming_price(
+                        session, source.provider_config_id,
+                    )
+                    stock = 0 if source_error else await incoming_price_stock(
+                        session, config, latest.id, row.autopart_id, brand_aliases,
+                    )
+                else:
+                    stock = await available_for_ozon(session, row.autopart_id, warehouse_id)
                 if stock is None:
                     raise ValueError("По товару нет учётного остатка на складе DragonZap")
                 if (row.published_warehouse_id, row.published_stock) != (remote_id, stock):
@@ -187,6 +296,7 @@ async def publish_ozon_stock(app, account: str) -> None:
                         await client.set_stock(row.offer_id, remote_id, stock)
                     row.published_stock = stock
                     row.published_warehouse_id = remote_id
+                row.stock_error = source_error
             except (ValueError, OzonError, TimeoutError) as exc:
                 row.stock_error = str(exc)[:500] or "Ozon не ответил вовремя"
             await session.commit()

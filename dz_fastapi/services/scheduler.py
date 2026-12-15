@@ -1552,7 +1552,7 @@ def start_scheduler(app: FastAPI):
             minutes=1, replace_existing=True, max_instances=1,
         )
 
-    if settings.ozon_auto_fbs and settings.ozon_auto_stock_offers:
+    if settings.ozon_auto_fbs and settings.ozon_allow_stock_writes:
         scheduler.add_job(
             run_ozon_stock_task, "interval", args=[app], id="ozon_publish_stock",
             minutes=5, replace_existing=True, max_instances=1,

@@ -44,6 +44,18 @@ class OzonOfferLink(Base):
     stock_error = Column(String(500), nullable=True)
 
 
+class OzonStockConfig(Base):
+    __tablename__ = "ozon_stock_configs"
+    id = None
+
+    account_id = Column(String(64), primary_key=True)
+    mode = Column(String(12), nullable=False)
+    provider_config_id = Column(
+        Integer, ForeignKey("providerpricelistconfig.id", ondelete="SET NULL"), nullable=True,
+    )
+    offer_ids = Column(JSON, nullable=False)
+
+
 class OzonFulfillment(Base):
     __tablename__ = "ozon_fulfillments"
 

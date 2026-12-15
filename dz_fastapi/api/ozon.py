@@ -8,7 +8,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import JSON, BigInteger, DateTime, case, cast, column, func, literal, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,11 +29,23 @@ from dz_fastapi.models.ozon import (
     OzonPayoutLink,
     OzonRecord,
     OzonReturnLink,
+    OzonStockConfig,
 )
-from dz_fastapi.models.partner import Customer
+from dz_fastapi.models.partner import (
+    Client,
+    Customer,
+    CustomerPriceList,
+    CustomerPriceListConfig,
+    ProviderPriceListConfig,
+)
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
-from dz_fastapi.services.ozon_auto_stock import invalidate_stock_publication, part_available
+from dz_fastapi.services.ozon_auto_stock import (
+    incoming_price,
+    invalidate_stock_publication,
+    part_available,
+    stock_source,
+)
 from dz_fastapi.services.ozon_automation import auto_fbs_ready
 from dz_fastapi.services.ozon_catalog import build_item, draft, find_types
 from dz_fastapi.services.ozon_fulfillment import (
@@ -60,6 +72,7 @@ from dz_fastapi.services.ozon_operations import (
     workflow_data,
 )
 from dz_fastapi.services.ozon_payout import bank_exchange, payout_plan
+from dz_fastapi.services.ozon_prices import price_preview
 from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, objects
 from dz_fastapi.services.ozon_split import package_postings
 from dz_fastapi.services.ozon_sync import (
@@ -524,6 +537,76 @@ async def sync(
     return result
 
 
+class StockSourceChange(BaseModel):
+    mode: Literal["warehouse", "pricelist"]
+    provider_config_id: int | None = Field(default=None, gt=0)
+    offer_ids: list[str] = Field(max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_source(self):
+        if self.mode == "pricelist" and self.provider_config_id is None:
+            raise ValueError("Выберите входящий прайс")
+        if len(set(self.offer_ids)) != len(self.offer_ids) or any(
+            not offer.strip() or offer != offer.strip() or len(offer) > 255
+            for offer in self.offer_ids
+        ):
+            raise ValueError("Артикулы должны быть уникальными и непустыми")
+        return self
+
+
+@router.get("/stock/config")
+async def get_stock_config(session: AsyncSession = Depends(get_session)):
+    source = await stock_source(session, account_id())
+    return {
+        "mode": source.mode, "provider_config_id": source.provider_config_id,
+        "offer_ids": sorted(source.offers), "stock_buffer": settings.ozon_stock_buffer,
+        "automatic": auto_fbs_ready() and settings.ozon_allow_stock_writes,
+    }
+
+
+@router.get("/stock/sources")
+async def get_stock_sources(session: AsyncSession = Depends(get_session)):
+    account_id()
+    rows = (await session.execute(select(
+        ProviderPriceListConfig.id, ProviderPriceListConfig.name_price, Client.name,
+    ).join(Client, Client.id == ProviderPriceListConfig.provider_id)
+        .where(ProviderPriceListConfig.is_active.is_(True))
+        .order_by(Client.name, ProviderPriceListConfig.name_price))).all()
+    return [{"id": key, "name": label, "provider": name} for key, label, name in rows]
+
+
+@router.put("/stock/config")
+async def set_stock_config(data: StockSourceChange, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    with translate_ozon_errors():
+        await lock(session, account, Dataset.STOCK)
+    provider_config_id = data.provider_config_id if data.mode == "pricelist" else None
+    if data.mode == "pricelist":
+        config, latest, error = await incoming_price(session, provider_config_id)
+        if config is None or latest is None or error:
+            raise HTTPException(422, error or "В выбранном источнике нет загруженного прайса")
+    if data.offer_ids:
+        mapped = set((await session.scalars(select(OzonOfferLink.offer_id).where(
+            OzonOfferLink.account_id == account, OzonOfferLink.offer_id.in_(data.offer_ids),
+        ))).all())
+        missing = [offer for offer in data.offer_ids if offer not in mapped]
+        if missing:
+            raise HTTPException(422, f"Сначала сопоставьте артикулы Ozon: {', '.join(missing[:5])}")
+    stmt = insert(OzonStockConfig).values(
+        account_id=account, mode=data.mode,
+        provider_config_id=provider_config_id, offer_ids=data.offer_ids,
+    )
+    await session.execute(stmt.on_conflict_do_update(
+        index_elements=[OzonStockConfig.account_id],
+        set_={
+            "mode": stmt.excluded.mode, "provider_config_id": stmt.excluded.provider_config_id,
+            "offer_ids": stmt.excluded.offer_ids,
+        },
+    ))
+    await session.commit()
+    return await get_stock_config(session)
+
+
 @router.post("/stock")
 async def update_stock(
     change: StockChange,
@@ -823,6 +906,107 @@ class PriceChange(BaseModel):
     min_price: Decimal | None = Field(default=None, gt=0, lt=10**9)
 
 
+class PricePreviewRequest(BaseModel):
+    pricelist_id: int = Field(gt=0)
+    offer_ids: list[str] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def validate_offers(self):
+        if len(set(self.offer_ids)) != len(self.offer_ids) or any(
+            not offer.strip() or len(offer) > 255 for offer in self.offer_ids
+        ):
+            raise ValueError("Артикулы должны быть уникальными и непустыми")
+        return self
+
+
+class ReviewedOzonPrice(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    current_price: Decimal = Field(gt=0, lt=10**9, decimal_places=2)
+    new_price: Decimal = Field(gt=0, lt=10**9, decimal_places=2)
+
+
+class PricePublishRequest(BaseModel):
+    pricelist_id: int = Field(gt=0)
+    items: list[ReviewedOzonPrice] = Field(min_length=1, max_length=100)
+
+
+def price_sources():
+    return (
+        select(
+            CustomerPriceList.id, CustomerPriceListConfig.name,
+            CustomerPriceList.published_at, CustomerPriceList.positions_count,
+        )
+        .join(
+            CustomerPriceListConfig,
+            CustomerPriceListConfig.id == CustomerPriceList.customer_config_id,
+        )
+        .where(
+            CustomerPriceList.published_at.is_not(None),
+            CustomerPriceList.positions_count > 0,
+            CustomerPriceListConfig.is_active.is_(True),
+        )
+    )
+
+
+@router.get("/prices/sources")
+async def list_price_sources(session: AsyncSession = Depends(get_session)):
+    account_id()
+    latest = price_sources().distinct(CustomerPriceListConfig.id).order_by(
+        CustomerPriceListConfig.id, CustomerPriceList.published_at.desc(),
+        CustomerPriceList.id.desc(),
+    ).subquery()
+    rows = (await session.execute(select(latest).order_by(latest.c.published_at.desc()))).mappings()
+    return [dict(row) for row in rows]
+
+
+async def ensure_price_source(session, pricelist_id):
+    if not await session.scalar(price_sources().where(CustomerPriceList.id == pricelist_id)):
+        raise HTTPException(404, "Опубликованная версия прайса не найдена")
+
+
+@router.post("/prices/preview")
+async def preview_prices(data: PricePreviewRequest, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    await ensure_price_source(session, data.pricelist_id)
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            return await price_preview(session, client, account, data.pricelist_id, data.offer_ids)
+
+
+@router.post("/prices/publish")
+async def publish_prices(data: PricePublishRequest, session: AsyncSession = Depends(get_session)):
+    if not settings.ozon_allow_product_writes:
+        raise HTTPException(403, "Изменение цен Ozon отключено на сервере.")
+    account = account_id()
+    reviewed = {row.offer_id: row for row in data.items}
+    if len(reviewed) != len(data.items):
+        raise HTTPException(422, "Артикулы должны быть уникальными")
+    await ensure_price_source(session, data.pricelist_id)
+    with translate_ozon_errors():
+        await lock(session, account, Dataset.PRODUCTS)
+        async with open_seller(account) as client:
+            fresh = await price_preview(session, client, account, data.pricelist_id, list(reviewed))
+            for row in fresh:
+                offer = reviewed[row["offer_id"]]
+                if (row["status"] != "ready" or row["current_price"] != offer.current_price
+                        or row["new_price"] != offer.new_price):
+                    raise HTTPException(
+                        409, "Цены или сопоставления изменились. Обновите предпросмотр.",
+                    )
+            updates = await client.set_prices([{
+                "offer_id": item.offer_id, "currency_code": "RUB",
+                "price": str(item.new_price.quantize(Decimal("0.01"))),
+                "auto_action_enabled": "UNKNOWN", "price_strategy_enabled": "UNKNOWN",
+            } for item in data.items])
+    results = {row.get("offer_id"): row for row in updates}
+    return [
+        {"offer_id": offer, "updated": results.get(offer, {}).get("updated") is True,
+         "errors": results[offer].get("errors") or [] if offer in results
+         else [{"message": "Ozon не вернул результат для артикула"}]}
+        for offer in reviewed
+    ]
+
+
 @router.get("/prices")
 async def current_prices(offer_ids: list[str] = Query(min_length=1, max_length=100)):
     """Текущие цены в Ozon и наши розничные цены для сравнения."""
@@ -863,6 +1047,7 @@ async def change_price(change: PriceChange, session: AsyncSession = Depends(get_
     if change.min_price is not None:
         item["min_price"] = str(change.min_price.quantize(cents))
     with translate_ozon_errors():
+        await lock(session, account, Dataset.PRODUCTS)
         async with open_seller(account) as client:
             rows = await client.set_prices([item])
     if not rows or not rows[0].get("updated"):

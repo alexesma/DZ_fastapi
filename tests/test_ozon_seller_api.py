@@ -1,5 +1,5 @@
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import httpx
@@ -21,8 +21,17 @@ from dz_fastapi.models.inventory import (
     StockReserve,
     Warehouse,
 )
-from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
-from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
+from dz_fastapi.models.ozon import OzonFulfillment, OzonOfferLink, OzonRecord
+from dz_fastapi.models.partner import (
+    CustomerOrder,
+    CustomerOrderItem,
+    CustomerPriceList,
+    CustomerPriceListConfig,
+    CustomerPriceListExportRow,
+    PriceList,
+    PriceListAutoPartAssociation,
+    StockOrderItem,
+)
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
 from dz_fastapi.services.bank_statement_parser import parse_1c_exchange
@@ -747,6 +756,7 @@ async def test_auto_stock_uses_local_physical_stock_and_skips_duplicate_quantity
     created_customers,
     created_autopart,
     created_storage,
+    created_pricelist_config,
 ):
     warehouse = Warehouse(name="FBS stock")
     test_session.add(warehouse)
@@ -815,6 +825,60 @@ async def test_auto_stock_uses_local_physical_stock_and_skips_duplicate_quantity
         {"offer_id": "P", "warehouse_id": 111, "stock": 5},
         {"offer_id": "P", "warehouse_id": 111, "stock": 0},
     ]
+    assert (await async_client.get("/ozon/stock/config")).json()["mode"] == "warehouse"
+    assert (await async_client.get("/ozon/stock/sources")).json()[0]["id"] == (
+        created_pricelist_config.id
+    )
+    price = PriceList(
+        provider_id=created_pricelist_config.provider_id,
+        provider_config_id=created_pricelist_config.id, date=datetime.now(MOSCOW).date(),
+        is_active=True,
+    )
+    test_session.add(price)
+    await test_session.flush()
+    price_row = PriceListAutoPartAssociation(
+        pricelist_id=price.id, autopart_id=created_autopart.id,
+        quantity=20, price=Decimal("100.00"),
+    )
+    test_session.add(price_row)
+    await test_session.commit()
+    source = {"mode": "pricelist", "provider_config_id": created_pricelist_config.id}
+    assert (await async_client.put("/ozon/stock/config", json={
+        **source, "offer_ids": ["UNMAPPED"],
+    })).status_code == 422
+    response = await async_client.put("/ozon/stock/config", json={**source, "offer_ids": ["P"]})
+    assert response.status_code == 200, response.text
+    monkeypatch.setattr(settings, "ozon_auto_stock_offers", "")
+    await run_ozon_stock_task(app)
+    assert sent[-1]["stock"] == 18
+    refreshed_price = PriceList(
+        provider_id=price.provider_id, provider_config_id=price.provider_config_id,
+        date=price.date, is_active=True,
+    )
+    test_session.add(refreshed_price)
+    await test_session.flush()
+    test_session.add(PriceListAutoPartAssociation(
+        pricelist_id=refreshed_price.id, autopart_id=created_autopart.id,
+        quantity=24, price=Decimal("100.00"),
+    ))
+    await test_session.commit()
+    await run_ozon_stock_task(app)
+    assert sent[-1]["stock"] == 22
+    price.date -= timedelta(days=7)
+    refreshed_price.date = price.date
+    await test_session.commit()
+    await run_ozon_stock_task(app)
+    assert sent[-1]["stock"] == 0
+    count = len(sent)
+    await run_ozon_stock_task(app)
+    assert len(sent) == count
+    assert (await async_client.put("/ozon/stock/config", json={
+        "mode": "warehouse", "offer_ids": ["P"],
+    })).status_code == 200
+    stock.quantity = 9
+    await test_session.commit()
+    await run_ozon_stock_task(app)
+    assert sent[-1]["stock"] == 7
 
 
 @pytest.mark.parametrize("confirmed_membership", [False, True])
@@ -1520,6 +1584,78 @@ async def test_ozon_legal_entity_is_a_second_company_profile(async_client, ozon_
     assert len(rows) == 2
     bad = await async_client.put("/ozon/legal-entity", json={**body, "inn": "123"})
     assert bad.status_code == 422
+
+
+async def test_bulk_prices_preview_and_recheck(
+    async_client, ozon_mock, test_session, monkeypatch, created_customers, created_autopart,
+):
+    config = CustomerPriceListConfig(name="Ozon prices", customer_id=created_customers[0].id)
+    test_session.add(config)
+    await test_session.flush()
+    pricelist = CustomerPriceList(
+        customer_id=config.customer_id, customer_config_id=config.id, positions_count=1,
+        published_at=datetime.now(timezone.utc), generation_status="sent",
+    )
+    test_session.add(pricelist)
+    await test_session.flush()
+    test_session.add_all([
+        CustomerPriceListExportRow(
+            customer_pricelist_id=pricelist.id, source_autopart_id=created_autopart.id,
+            advertised_brand="BOSCH", normalized_brand="BOSCH",
+            advertised_oem="A1", normalized_oem="A1", price=Decimal("1200.00"), quantity=1,
+        ),
+        OzonOfferLink(
+            account_id="123", offer_id="P1", autopart_id=created_autopart.id, vat_rate=20,
+        ),
+        OzonOfferLink(
+            account_id="123", offer_id="P2", autopart_id=created_autopart.id, vat_rate=20,
+        ),
+    ])
+    price_id = pricelist.id
+    await test_session.commit()
+    current_price = "1000.00"
+    writes = []
+
+    def handler(path, data):
+        if path == "/v5/product/info/prices":
+            assert set(data["filter"]["offer_id"]) == {"P1", "P2"}
+            return httpx.Response(200, json={"items": [
+                {"offer_id": "P1", "price": {"price": current_price, "currency_code": "RUB"}},
+                {"offer_id": "P2", "price": {"price": "1100.00", "currency_code": "RUB"}},
+            ]})
+        assert path == "/v1/product/import/prices"
+        writes.extend(data["prices"])
+        return httpx.Response(200, json={"result": [
+            {"offer_id": "P1", "updated": True},
+            {"offer_id": "P2", "updated": False, "errors": [{"code": "PRICE_REJECTED"}]},
+        ]})
+
+    ozon_mock(handler)
+    assert (await async_client.get("/ozon/prices/sources")).json()[0]["id"] == price_id
+    preview = await async_client.post("/ozon/prices/preview", json={
+        "pricelist_id": price_id, "offer_ids": ["P1", "P2", "UNMAPPED"],
+    })
+    assert preview.status_code == 200, preview.text
+    first, second, unmapped = preview.json()
+    assert first["status"] == second["status"] == "ready"
+    assert unmapped["status"] == "unmapped"
+    payload = {"pricelist_id": price_id, "items": [first, second]}
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", False)
+    assert (await async_client.post("/ozon/prices/publish", json=payload)).status_code == 403
+    monkeypatch.setattr(settings, "ozon_allow_product_writes", True)
+    current_price = "1050.00"
+    assert (await async_client.post("/ozon/prices/publish", json=payload)).status_code == 409
+    assert writes == []
+    current_price = "1000.00"
+    response = await async_client.post("/ozon/prices/publish", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {"offer_id": "P1", "updated": True, "errors": []},
+        {"offer_id": "P2", "updated": False, "errors": [{"code": "PRICE_REJECTED"}]},
+    ]
+    assert [(row["offer_id"], row["price"]) for row in writes] == [
+        ("P1", "1200.00"), ("P2", "1200.00"),
+    ]
 
 
 async def test_prices_cancel_and_finance_reports(
