@@ -85,12 +85,13 @@ async def incoming_price(session, config_id):
     return config, latest, "Новый прайс ожидает проверки" if review is not None else None
 
 
-async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand_aliases):
+async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand_aliases, kit=()):
     from dz_fastapi.services.process import (
         _apply_provider_mailing_brand_whitelist,
         apply_provider_filters_to_dataframe,
     )
 
+    parts = kit or [(autopart_id, 1)]
     association = PriceListAutoPartAssociation
     rows = (await session.execute(select(
         association.autopart_id, association.quantity, association.price,
@@ -99,7 +100,7 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         .join(Brand, Brand.id == AutoPart.brand_id)
         .where(
             association.pricelist_id == pricelist_id,
-            association.autopart_id == autopart_id,
+            association.autopart_id.in_([part_id for part_id, _ in parts]),
         ))).mappings().all()
     if not rows:
         return 0
@@ -109,9 +110,13 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
     allowed = _apply_provider_mailing_brand_whitelist(allowed, config)
     if allowed.empty:
         return 0
-    quantity = int(allowed.iloc[0]["quantity"])
-    pending = await pending_stock_order_quantity(session, autopart_id)
-    return min(2**31 - 1, max(0, quantity - pending - settings.ozon_stock_buffer))
+    quantities = dict(zip(allowed["autopart_id"], allowed["quantity"], strict=True))
+    available = []
+    for part_id, per_kit in parts:
+        quantity = int(quantities.get(part_id, 0))
+        pending = await pending_stock_order_quantity(session, part_id)
+        available.append(max(0, quantity - pending - settings.ozon_stock_buffer) // per_kit)
+    return min(2**31 - 1, *available)
 
 
 async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> int | None:
@@ -281,15 +286,15 @@ async def publish_ozon_stock(app, account: str) -> None:
             try:
                 source_error = None
                 kit = await kit_components(session, row.autopart_id)
-                if kit:
-                    stock = await warehouse_kit_stock(session, kit, warehouse_id)
-                elif source.mode == "pricelist":
+                if source.mode == "pricelist":
                     config, latest, source_error = await incoming_price(
                         session, source.provider_config_id,
                     )
                     stock = 0 if source_error else await incoming_price_stock(
-                        session, config, latest.id, row.autopart_id, brand_aliases,
+                        session, config, latest.id, row.autopart_id, brand_aliases, kit,
                     )
+                elif kit:
+                    stock = await warehouse_kit_stock(session, kit, warehouse_id)
                 else:
                     stock = await part_available(session, row.autopart_id, warehouse_id)
                 if stock is None:

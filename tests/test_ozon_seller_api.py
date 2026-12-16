@@ -885,23 +885,23 @@ async def test_auto_stock_uses_local_physical_stock_and_skips_duplicate_quantity
     })
     assert response.status_code == 200, response.text
     await run_ozon_stock_task(app)
-    assert {"offer_id": "PKIT", "warehouse_id": 111, "stock": 3} in sent
+    assert {"offer_id": "PKIT", "warehouse_id": 111, "stock": 11} in sent
     price.date -= timedelta(days=7)
     refreshed_price.date = price.date
     stock.quantity = 7
     await test_session.commit()
     await run_ozon_stock_task(app)
-    assert {row["offer_id"]: row["stock"] for row in sent[-2:]} == {"P": 0, "PKIT": 2}
+    assert {row["offer_id"]: row["stock"] for row in sent[-2:]} == {"P": 0, "PKIT": 0}
     count = len(sent)
     await run_ozon_stock_task(app)
     assert len(sent) == count
     assert (await async_client.put("/ozon/stock/config", json={
-        "mode": "warehouse", "offer_ids": ["P"],
+        "mode": "warehouse", "offer_ids": ["P", "PKIT"],
     })).status_code == 200
     stock.quantity = 9
     await test_session.commit()
     await run_ozon_stock_task(app)
-    assert sent[-1]["stock"] == 7
+    assert {row["offer_id"]: row["stock"] for row in sent[-2:]} == {"P": 7, "PKIT": 3}
 
 
 @pytest.mark.parametrize("confirmed_membership", [False, True])
