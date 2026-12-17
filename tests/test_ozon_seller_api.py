@@ -1,9 +1,11 @@
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from io import BytesIO
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
@@ -1715,6 +1717,58 @@ async def test_import_saves_ozon_only_prices(async_client, ozon_mock, test_sessi
     [item] = preview.json()
     assert item["status"] == "ready"
     assert Decimal(str(item["new_price"])) == Decimal("1350.00")
+
+
+async def test_ozon_prices_excel_roundtrip(
+    async_client, ozon_mock, test_session, created_autopart,
+):
+    created_autopart.wholesale_price = Decimal("810.00")
+    test_session.add_all([
+        OzonOfferLink(
+            account_id="123", offer_id="00123", autopart_id=created_autopart.id, vat_rate=22,
+        ),
+        OzonRecord(
+            account_id="123", dataset="products", external_id="00123", status="",
+            payload={"stocks": [{"type": "fbs", "present": 7, "reserved": 2}]},
+            synced_at=datetime.now(timezone.utc), local_price=Decimal("950.00"),
+        ),
+    ])
+    await test_session.commit()
+    response = await async_client.get("/ozon/prices/excel")
+    assert response.status_code == 200, response.text
+    workbook = load_workbook(BytesIO(response.content))
+    sheet = workbook.active
+    assert [cell.value for cell in sheet[1]] == [
+        "Бренд", "Артикул", "Наименование", "Кол-во", "Цена Оптовая", "Цена Озон",
+    ]
+    assert [cell.value for cell in sheet[2]][1:] == [
+        "00123", created_autopart.name, 5, 810, 950,
+    ]
+    sheet["D2"] = 100
+    sheet["E2"] = 100
+    sheet["F2"] = 1100
+    sheet.append(("", "UNKNOWN", "", None, None, 25))
+
+    async def upload():
+        buffer = BytesIO()
+        workbook.save(buffer)
+        return await async_client.post("/ozon/prices/excel", files={
+            "file": ("ozon-products.xlsx", buffer.getvalue()),
+        })
+
+    assert (await upload()).status_code == 422
+    original_price = await test_session.scalar(select(OzonRecord.local_price))
+    assert original_price == Decimal("950.00")
+    sheet.delete_rows(3)
+    response = await upload()
+    assert response.status_code == 200, response.text
+    assert response.json() == {"updated": 1, "unchanged": 0}
+    assert (await upload()).json() == {"updated": 0, "unchanged": 1}
+    await test_session.refresh(created_autopart)
+    assert created_autopart.wholesale_price == Decimal("810.00")
+    record = (await async_client.get("/ozon/records/products")).json()["items"][0]
+    assert Decimal(str(record["local_price"])) == Decimal("1100.00")
+    assert record["data"]["stock_by_scheme"]["fbs"]["available"] == 5
 
 
 async def test_prices_cancel_and_finance_reports(

@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import JSON, BigInteger, DateTime, case, cast, column, func, literal, select, true
 from sqlalchemy.dialects.postgresql import insert
@@ -72,6 +72,11 @@ from dz_fastapi.services.ozon_operations import (
     workflow_data,
 )
 from dz_fastapi.services.ozon_payout import bank_exchange, payout_plan
+from dz_fastapi.services.ozon_price_workbook import (
+    MAX_FILE_BYTES,
+    build_price_workbook,
+    read_price_workbook,
+)
 from dz_fastapi.services.ozon_prices import import_current_prices, price_preview
 from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, objects
 from dz_fastapi.services.ozon_split import package_postings
@@ -995,6 +1000,71 @@ async def load_current_prices(session: AsyncSession = Depends(get_session)):
             result = await import_current_prices(session, client, account)
         await session.commit()
     return result
+
+
+@router.get("/prices/excel")
+async def export_ozon_prices_excel(session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    stock = product_stock_totals()
+    rows = (await session.execute(
+        select(
+            Brand.name, OzonRecord.external_id,
+            func.coalesce(AutoPart.name, OzonRecord.payload["name"].as_string()),
+            case((stock.c.fbs_present.is_not(None),
+                  func.greatest(stock.c.fbs_present - stock.c.fbs_reserved, 0))),
+            AutoPart.wholesale_price, OzonRecord.local_price,
+        )
+        .select_from(OzonRecord)
+        .outerjoin(OzonOfferLink, (OzonOfferLink.account_id == OzonRecord.account_id)
+                   & (OzonOfferLink.offer_id == OzonRecord.external_id))
+        .outerjoin(AutoPart, AutoPart.id == OzonOfferLink.autopart_id)
+        .outerjoin(Brand, Brand.id == AutoPart.brand_id)
+        .join(stock, true())
+        .where(*scope(account, Dataset.PRODUCTS))
+        .order_by(Brand.name.nulls_last(), OzonRecord.external_id)
+    )).all()
+    content = await asyncio.to_thread(build_price_workbook, rows)
+    return Response(
+        content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="ozon-products.xlsx"'},
+    )
+
+
+@router.post("/prices/excel")
+async def import_ozon_prices_excel(
+    file: UploadFile = File(...), session: AsyncSession = Depends(get_session),
+):
+    account = account_id()
+    content = await file.read(MAX_FILE_BYTES + 1)
+    if len(content) > MAX_FILE_BYTES:
+        raise HTTPException(413, "Файл Excel превышает 5 МБ")
+    try:
+        prices = await asyncio.to_thread(read_price_workbook, content)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if not prices:
+        return {"updated": 0, "unchanged": 0}
+    with translate_ozon_errors():
+        await lock(session, account, Dataset.PRODUCTS)
+        records = {row.external_id: row for row in (await session.scalars(
+            select(OzonRecord).where(
+                *scope(account, Dataset.PRODUCTS), OzonRecord.external_id.in_(list(prices)),
+            )
+        )).all()}
+        unknown = prices.keys() - records.keys()
+        if unknown:
+            examples = ", ".join(sorted(unknown)[:5])
+            raise HTTPException(422, f"Артикулы отсутствуют в каталоге Ozon: {examples}")
+        now = datetime.now(timezone.utc)
+        updated = 0
+        for offer, price in prices.items():
+            record = records[offer]
+            if record.local_price != price:
+                record.local_price = price
+                record.local_price_updated_at = now
+                updated += 1
+        await session.commit()
+    return {"updated": updated, "unchanged": len(prices) - updated}
 
 
 @router.post("/prices/preview")
