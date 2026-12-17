@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import UUID
@@ -11,11 +11,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from dz_fastapi.models.partner import (
     CustomerOrder,
+    CustomerOrderConfig,
+    CustomerOrderItem,
     CustomerPriceList,
     CustomerPriceListConfig,
     CustomerPriceListExportRow,
+    StockOrderItem,
 )
-from dz_fastapi.services import emex, emex_orders
+from dz_fastapi.services import customer_orders, emex, emex_orders
 
 UPLOAD = "c46046a0-4b56-4d12-8d81-fa08d2d79c18"
 
@@ -176,6 +179,72 @@ async def test_emex_import_deduplicates_and_does_not_repeat_unknown_response(
 
 
 @pytest.mark.asyncio
+async def test_emex_auto_selects_gxqo_source_only_for_current_new_orders(
+    test_session, created_customers, created_autopart, monkeypatch,
+):
+    config = await configured(test_session, created_customers[0])
+    config.emex_price_list_code = "GXQO"
+    config.emex_import_orders = True
+    order_config = CustomerOrderConfig(
+        customer_id=config.customer_id, pricelist_config_id=config.id,
+        oem_col=0, brand_col=1, qty_col=2,
+    )
+    test_session.add(order_config)
+    emex_meta = {"code": "GXQO", "status": "completed"}
+    published = await prepare_price(test_session, config, emex=emex_meta)
+    published.generation_status = "sent"
+    published.published_at = datetime(2026, 12, 8, 9, tzinfo=timezone.utc)
+    later = await prepare_price(test_session, config, emex=emex_meta)
+    later.generation_status = "sent"
+    later.published_at = datetime(2026, 12, 8, 11, tzinfo=timezone.utc)
+    await test_session.commit()
+    config_id, price_id, order_config_id = config.id, published.id, order_config.id
+    autopart_id = created_autopart.id
+
+    async def current_offers(session, selected_config, aliases, *, required_oems):
+        assert selected_config.id == config_id
+        assert required_oems in ({"A123"}, {"MISSING"})
+        return {("A123", "BOSCH"): customer_orders.OfferRow(
+            autopart_id=autopart_id, provider_id=0, provider_config_id=None,
+            quantity=6, price=1250.50, supplier_price=1000, is_own_price=True,
+        )}
+
+    monkeypatch.setattr(customer_orders, "_build_current_offers", current_offers)
+    rows = [
+        {
+            "priceListCode": "GXQO", "orderDetailSubId": sub_id,
+            "makeName": "BOSCH", "detailNumber": oem, "orderDate": "2026-12-08T10:00:00Z",
+            "status": "new", "orderedQuantity": 2, "unitPriceRur": 1250.50,
+        }
+        for sub_id, oem in [(1, "MISSING"), (2, "A123"), (3, "A123")]
+    ]
+
+    def mock(req):
+        assert req.method == "GET"
+        return httpx.Response(200, json={"items": rows})
+
+    monkeypatch.setattr(emex_orders, "emex_client", client(mock))
+    args = (test_session, config_id, date(2026, 12, 8), date(2026, 12, 9))
+    assert (await emex_orders.import_orders(*args))["created"] == 3
+    rows[2]["status"] = "delivered"
+    for _ in range(2):
+        await emex_orders.import_orders(*args, auto_codes={"GXQO"})
+    orders = (await test_session.scalars(
+        select(CustomerOrder).order_by(CustomerOrder.external_order_id),
+    )).all()
+    assert [row.status for row in orders] == ["NEW", "PROCESSED", "NEW"]
+    assert orders[0].processing_state is None
+    assert orders[1].external_payload["pricelist_routing"]["pricelist_id"] == price_id
+    assert orders[1].order_config_id == order_config_id
+    assert orders[2].external_payload["remote"]["status"] == "delivered"
+    stock_items = (await test_session.scalars(select(StockOrderItem))).all()
+    assert len(stock_items) == 1
+    assert stock_items[0].quantity == 2
+    item = await test_session.get(CustomerOrderItem, stock_items[0].customer_order_item_id)
+    assert item.order_id == orders[1].id
+
+
+@pytest.mark.asyncio
 async def test_emex_workspace_pdf_and_operation_scope(
     async_client, test_session, created_customers, monkeypatch,
 ):
@@ -261,9 +330,6 @@ def test_emex_schedule_requires_explicit_activation():
 async def test_emex_manual_processing_selects_its_pricelist(
     test_session, created_customers, monkeypatch,
 ):
-    from dz_fastapi.models.partner import CustomerOrderConfig, CustomerOrderItem
-    from dz_fastapi.services import customer_orders
-
     config = await configured(test_session, created_customers[0])
     other = CustomerPriceListConfig(customer_id=config.customer_id, name="Другой прайс")
     test_session.add(other)

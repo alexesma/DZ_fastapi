@@ -951,7 +951,9 @@ def _summarize_customer_orders(
         return Decimal(str(value))
 
     for order in orders:
-        total_sum = Decimal("0")
+        requested_sum = Decimal("0")
+        total_requested_qty = 0
+        all_requested_prices_known = True
         stock_sum = Decimal("0")
         supplier_sum = Decimal("0")
         rejected_sum = Decimal("0")
@@ -960,6 +962,10 @@ def _summarize_customer_orders(
             price_value = _money(price)
             requested_qty = int(item.requested_qty or 0)
             reject_qty = int(item.reject_qty or 0)
+            if requested_qty > 0:
+                total_requested_qty += requested_qty
+                requested_sum += requested_qty * _money(item.requested_price)
+                all_requested_prices_known &= item.requested_price is not None
 
             # Для частичных отказов reject_qty может быть заполнен при
             # статусах OWN_STOCK/SUPPLIER, и его нужно включать в итог.
@@ -986,6 +992,11 @@ def _summarize_customer_orders(
                 supplier_sum += Decimal(ship_qty) * price_value
         total_sum = stock_sum + supplier_sum + rejected_sum
         rejected_pct = float((rejected_sum / total_sum) * 100) if total_sum > 0 else 0.0
+        emex_status = None
+        if order.external_source == "emex" and isinstance(order.external_payload, dict):
+            remote = order.external_payload.get("remote")
+            if isinstance(remote, dict) and isinstance(remote.get("status"), str):
+                emex_status = remote["status"]
         matching_items = [
             {
                 "oem": item.oem,
@@ -1013,6 +1024,12 @@ def _summarize_customer_orders(
                 identity_match_basis=order.identity_match_basis,
                 recovered_at=order.recovered_at,
                 fulfillment_state=order.fulfillment_state,
+                emex_status=emex_status,
+                requested_qty=total_requested_qty,
+                requested_sum=(
+                    float(requested_sum)
+                    if total_requested_qty and all_requested_prices_known else None
+                ),
                 total_sum=float(total_sum),
                 stock_sum=float(stock_sum),
                 supplier_sum=float(supplier_sum),

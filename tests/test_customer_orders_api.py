@@ -389,6 +389,44 @@ async def test_customer_order_summary_includes_partial_reject_qty(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("price", [Decimal("6092.00"), None])
+async def test_new_emex_order_summary_shows_requested_quantity_and_amount(
+    async_client, test_session, created_customers, price
+):
+    await _create_user(test_session, "emex-summary@example.com", UserRole.MANAGER)
+    await _login(async_client, "emex-summary@example.com")
+    customer = created_customers[0]
+    order = CustomerOrder(
+        customer_id=customer.id,
+        status="NEW",
+        received_at=now_moscow(),
+        external_source="emex",
+        external_payload={"remote": {"status": "delivered"}},
+        items=[CustomerOrderItem(
+            oem="A2048307096",
+            brand="DAIMLER AG",
+            requested_qty=1,
+            requested_price=price,
+        )],
+    )
+    test_session.add(order)
+    await test_session.commit()
+
+    response = await async_client.get(
+        "/customer-orders/summary-page", params={"customer_id": customer.id},
+    )
+    assert response.status_code == 200, response.text
+    row = next(item for item in response.json()["items"] if item["id"] == order.id)
+    assert row["customer_name"] == customer.name
+    assert row["status"] == "NEW"
+    assert row["emex_status"] == "delivered"
+    assert row["requested_qty"] == 1
+    assert row["requested_sum"] == (float(price) if price is not None else None)
+    assert row["total_sum"] == 0
+    assert row["fulfillment"].get("ordered", 0) == 0
+
+
+@pytest.mark.asyncio
 async def test_customer_order_search_filters_and_oem_suggestions(
     async_client, test_session, created_customers, created_providers
 ):

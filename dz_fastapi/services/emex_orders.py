@@ -1,6 +1,7 @@
 """Supplier order positions imported into the existing customer order workflow."""
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
@@ -166,7 +167,7 @@ async def processed_email_orders(session, config, date_from, date_to):
     return result
 
 
-async def import_orders(session, config_id, date_from, date_to, status=None):
+async def import_orders(session, config_id, date_from, date_to, status=None, *, auto_codes=()):
     config = await session.get(CustomerPriceListConfig, config_id)
     if not config or not config.emex_price_list_code:
         raise EmexError("Укажите код Emex в конфигурации прайса")
@@ -192,6 +193,7 @@ async def import_orders(session, config_id, date_from, date_to, status=None):
             by_id[(key, value)] = order
     email_orders = await processed_email_orders(session, config, date_from, date_to)
     created = updated = skipped = 0
+    observed_orders = set()
     for remote in rows:
         if remote.get("priceListCode") != code:
             continue
@@ -232,11 +234,31 @@ async def import_orders(session, config_id, date_from, date_to, status=None):
                 continue
             order.external_payload = {**(order.external_payload or {}), "config_id": config_id}
         _remote_snapshot(order, remote)
+        observed_orders.add(order)
         for key in ids.items():
             by_id[key] = order
     await session.flush()
     await close_held_emails(session, config_id, set(by_id.values()))
+    auto_order_ids = [
+        order.id for order in sorted(observed_orders, key=lambda row: (row.received_at, row.id))
+        if order.status == CUSTOMER_ORDER_STATUS.NEW
+        and order.import_origin == "emex_api"
+        and order.external_payload["remote"].get("status") == "new"
+        and order.external_payload["remote"].get("confirmedQuantity") is None
+    ] if code in auto_codes else []
     await session.commit()
+    if auto_order_ids:
+        from dz_fastapi.services.customer_orders import process_manual_customer_order
+
+        for order_id in auto_order_ids:
+            try:
+                await process_manual_customer_order(session, order_id, automatic_emex_code=code)
+            except ValueError as exc:
+                await session.rollback()
+                logger.warning("Emex: заказ %s ожидает подбора источника: %s", order_id, exc)
+            except Exception:
+                await session.rollback()
+                logger.exception("Emex: не удалось подобрать источник для заказа %s", order_id)
     return {"created": created, "updated": updated, "skipped": skipped}
 
 
@@ -336,6 +358,10 @@ async def respond_orders(session, config_id, quantities):
 
 
 async def scheduled_import(session_factory):
+    auto_codes = {
+        code.strip().upper() for code in os.getenv("EMEX_AUTO_PROCESS_CODES", "").split(",")
+        if code.strip()
+    }
     async with session_factory() as session:
         config_ids = (await session.scalars(select(CustomerPriceListConfig.id).where(
             CustomerPriceListConfig.is_active.is_(True),
@@ -346,7 +372,9 @@ async def scheduled_import(session_factory):
     for config_id in config_ids:
         async with session_factory() as session:
             try:
-                await import_orders(session, config_id, today - timedelta(days=7), today)
+                await import_orders(
+                    session, config_id, today - timedelta(days=7), today, auto_codes=auto_codes,
+                )
             except Exception:
                 logger.warning("Не удалось импортировать заказы Emex config=%s", config_id,
                                exc_info=True)

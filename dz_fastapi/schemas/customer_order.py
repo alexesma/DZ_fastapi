@@ -472,6 +472,9 @@ class CustomerOrderSummaryResponse(BaseModel):
     identity_match_basis: Optional[str] = None
     recovered_at: Optional[datetime] = None
     fulfillment_state: Optional[str] = None
+    emex_status: Optional[str] = None
+    requested_qty: int = 0
+    requested_sum: Optional[float] = None
     total_sum: float = 0.0
     stock_sum: float = 0.0
     supplier_sum: float = 0.0

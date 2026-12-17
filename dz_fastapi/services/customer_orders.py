@@ -3760,6 +3760,7 @@ async def _process_manual_rows(
     *,
     commit: bool = True,
     require_published_pricelist: bool = False,
+    require_published_positions: bool = False,
 ):
     await assert_customer_credit_available(
         session,
@@ -3776,6 +3777,11 @@ async def _process_manual_rows(
         snapshot_id=(order.external_payload or {}).get("pricelist_routing", {}).get("pricelist_id"),
         require_published_pricelist=require_published_pricelist,
     )
+    if require_published_positions and any(
+        _normalize_key(row.oem, row.brand, brand_aliases) not in expected_prices
+        for row in parsed_rows
+    ):
+        raise ValueError("Позиции нет в опубликованном прайсе Emex на момент заказа")
 
     order_items: List[CustomerOrderItem] = []
     supplier_items: Dict[Tuple[int, Optional[int]], List[CustomerOrderItem]] = {}
@@ -4796,10 +4802,25 @@ async def create_manual_customer_order(
 async def process_manual_customer_order(
     session: AsyncSession,
     order_id: int,
+    *,
+    automatic_emex_code: str | None = None,
 ) -> CustomerOrder:
     order = await _get_customer_order_for_processing(session, order_id)
     if not order:
         raise LookupError("Order not found")
+    if automatic_emex_code is not None:
+        payload = order.external_payload or {}
+        remote = payload.get("remote") or {}
+        if (
+            order.external_source != "emex"
+            or order.import_origin != "emex_api"
+            or order.status != CUSTOMER_ORDER_STATUS.NEW
+            or remote.get("priceListCode") != automatic_emex_code
+            or remote.get("status") != "new"
+            or remote.get("confirmedQuantity") is not None
+            or (payload.get("response") or {}).get("state") in {"sending", "unknown", "applied"}
+        ):
+            return order
     if order.status != CUSTOMER_ORDER_STATUS.NEW:
         raise ValueError("Order already processed")
     if str(order.external_source or "").upper() == "PARTS_SOFT":
@@ -4847,6 +4868,38 @@ async def process_manual_customer_order(
             raise ValueError("Customer order config not found")
     if not config.pricelist_config_id:
         raise ValueError("Order config must be linked to a pricelist config")
+    if automatic_emex_code is not None:
+        if config.reference_pricelist_config_id not in (None, config.pricelist_config_id):
+            raise ValueError("Для автоподбора Emex настройте единый прайс для заказов и публикации")
+        publication_at = func.coalesce(CustomerPriceList.published_at, CustomerPriceList.sent_at)
+        snapshot_id = await session.scalar(
+            select(CustomerPriceList.id)
+            .join(
+                CustomerPriceListConfig,
+                CustomerPriceListConfig.id == CustomerPriceList.customer_config_id,
+            )
+            .where(
+                CustomerPriceList.customer_config_id == config.pricelist_config_id,
+                CustomerPriceList.customer_id == order.customer_id,
+                CustomerPriceListConfig.is_active.is_(True),
+                CustomerPriceListConfig.emex_import_orders.is_(True),
+                CustomerPriceListConfig.emex_price_list_code == automatic_emex_code,
+                CustomerPriceList.generation_status == "sent",
+                CustomerPriceList.generation_summary["emex"]["code"].as_string()
+                == automatic_emex_code,
+                CustomerPriceList.generation_summary["emex"]["status"].as_string() == "completed",
+                publication_at <= order.received_at,
+            )
+            .order_by(publication_at.desc(), CustomerPriceList.id.desc())
+            .limit(1)
+        )
+        if snapshot_id is None:
+            raise ValueError("Нет подтверждённой публикации прайса Emex на момент заказа")
+        order.external_payload = {
+            **payload,
+            "pricelist_routing": {"pricelist_id": snapshot_id},
+        }
+        order.order_config_id = config.id
     order.processing_owner = "LOCAL"
     order.processing_state = "LOCAL_PROCESSING"
     await session.flush()
@@ -4878,7 +4931,13 @@ async def process_manual_customer_order(
 
     await session.execute(delete(CustomerOrderItem).where(CustomerOrderItem.order_id == order.id))
     await session.flush()
-    order_items, rejected_items = await _process_manual_rows(session, config, order, parsed_rows)
+    if automatic_emex_code is not None:
+        await _process_manual_rows(
+            session, config, order, parsed_rows,
+            require_published_pricelist=True, require_published_positions=True,
+        )
+        return order
+    _, rejected_items = await _process_manual_rows(session, config, order, parsed_rows)
     if rejected_items:
         await _send_reject_report(session, order, rejected_items)
     await session.refresh(order)
