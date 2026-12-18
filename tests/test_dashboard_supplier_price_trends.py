@@ -6,16 +6,48 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.api.dashboard import (
     _load_pair_stats_batch,
+    _load_pricelist_upload_times,
     get_supplier_price_trends,
     get_supplier_pricelist_health,
 )
-from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.autopart import AutoPart, AutoPartPriceHistory
 from dz_fastapi.models.partner import (
     PriceList,
     PriceListAutoPartAssociation,
     Provider,
     ProviderPriceListConfig,
 )
+
+
+@pytest.mark.asyncio
+async def test_upload_times_cache_exact_legacy_history_and_empty_prices(
+    test_session, created_providers, created_pricelist_config, created_autopart,
+):
+    provider_id = created_providers[0].id
+    config_id = created_pricelist_config.id
+    legacy = PriceList(provider_id=provider_id, provider_config_id=config_id)
+    empty = PriceList(provider_id=provider_id, provider_config_id=config_id)
+    test_session.add_all([legacy, empty])
+    await test_session.flush()
+    latest = now_moscow()
+    for uploaded in (latest - timedelta(minutes=5), latest):
+        test_session.add(AutoPartPriceHistory(
+            autopart_id=created_autopart.id, provider_id=provider_id,
+            provider_config_id=config_id, pricelist_id=legacy.id,
+            created_at=uploaded, quantity=1, price=100,
+        ))
+    await test_session.commit()
+    ids = [legacy.id, empty.id]
+    expected = {legacy.id: latest, empty.id: None}
+    assert await _load_pricelist_upload_times(test_session, ids) == expected
+
+    await test_session.execute(
+        delete(AutoPartPriceHistory).where(AutoPartPriceHistory.pricelist_id == legacy.id)
+    )
+    await test_session.commit()
+    test_session.expunge_all()
+    assert await _load_pricelist_upload_times(test_session, ids) == expected
 
 
 @pytest.mark.asyncio

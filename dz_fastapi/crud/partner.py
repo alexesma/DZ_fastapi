@@ -2033,6 +2033,8 @@ class CRUDPriceList(CRUDBase[PriceList, PriceListCreate, PriceListUpdate]):
                     f"records into AutoPartPriceHistory."
                 )
                 await session.execute(insert(AutoPartPriceHistory), bulk_insert_data_history)
+            db_obj.history_uploaded_at = created_at_ts if bulk_insert_data_history else None
+            db_obj.history_upload_known = True
 
             if provider_config_id is not None and missing_brand_counts:
                 missing_rows = [

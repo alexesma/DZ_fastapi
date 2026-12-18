@@ -114,6 +114,15 @@ async def test_order_dynamics_aggregates_daily_and_partner_totals(
     assert result["suppliers_warehouse"][0]["total_sum"] == 300.0
     assert result["suppliers_cross_docking"][0]["order_count"] == 1
     assert result["suppliers_cross_docking"][0]["total_sum"] == 320.0
+    daily_only = await get_order_dynamics(
+        days=14, partner_limit=10, session=test_session, include_partners=False,
+    )
+    assert daily_only["daily"] == result["daily"]
+    assert daily_only["summary"] == result["summary"]
+    assert not daily_only["customers"]
+    assert not daily_only["suppliers"]
+    assert not daily_only["suppliers_warehouse"]
+    assert not daily_only["suppliers_cross_docking"]
 
 
 @pytest.mark.asyncio

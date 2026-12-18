@@ -12,10 +12,11 @@ import io
 
 import pandas as pd
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from dz_fastapi.crud.partner import crud_pricelist
-from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.autopart import AutoPart, AutoPartPriceHistory
+from dz_fastapi.models.partner import PriceList
 from dz_fastapi.services.process import (
     _apply_pricelist_regulatory,
     _collect_regulatory_rows,
@@ -113,6 +114,14 @@ async def test_pricelist_intake_writes_regulatory(
         session=test_session,
         enforce_anomaly_guard=False,
     )
+    saved = await test_session.get(PriceList, created.id)
+    history_time = await test_session.scalar(
+        select(func.max(AutoPartPriceHistory.created_at))
+        .where(AutoPartPriceHistory.pricelist_id == created.id)
+    )
+    assert saved.history_upload_known
+    assert history_time is not None
+    assert saved.history_uploaded_at == history_time
 
     part = (
         await test_session.execute(

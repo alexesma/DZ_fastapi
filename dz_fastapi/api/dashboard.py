@@ -5,7 +5,19 @@ from statistics import median
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import Integer, and_, case, column, func, literal, select, text, tuple_, values
+from sqlalchemy import (
+    Integer,
+    and_,
+    case,
+    column,
+    func,
+    literal,
+    select,
+    text,
+    tuple_,
+    update,
+    values,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -232,9 +244,12 @@ async def get_order_dynamics(
     days: int = Query(default=14, ge=7, le=31),
     partner_limit: int = Query(default=200, ge=1, le=1000),
     session: AsyncSession = Depends(get_session),
+    include_partners: bool = True,
 ):
-    today = now_moscow().date()
+    now = now_moscow()
+    today = now.date()
     start_date = today - timedelta(days=days - 1)
+    start_at = datetime.combine(start_date, time.min, tzinfo=now.tzinfo)
     customer_day = func.date(
         func.timezone("Europe/Moscow", CustomerOrder.received_at)
     )
@@ -304,7 +319,7 @@ async def get_order_dynamics(
         )
         .select_from(CustomerOrder)
         .join(CustomerOrderItem, CustomerOrderItem.order_id == CustomerOrder.id)
-        .where(customer_day >= start_date)
+        .where(CustomerOrder.received_at >= start_at)
         .group_by(customer_day)
         .order_by(customer_day.asc())
     )
@@ -323,7 +338,7 @@ async def get_order_dynamics(
             SupplierOrderItem,
             SupplierOrderItem.supplier_order_id == SupplierOrder.id,
         )
-        .where(supplier_day >= start_date)
+        .where(SupplierOrder.created_at >= start_at)
         .group_by(supplier_day)
         .order_by(supplier_day.asc())
     )
@@ -337,7 +352,7 @@ async def get_order_dynamics(
         )
         .select_from(Order)
         .join(OrderItem, OrderItem.order_id == Order.id)
-        .where(site_order_day >= start_date)
+        .where(Order.created_at >= start_at)
         .group_by(site_order_day)
         .order_by(site_order_day.asc())
     )
@@ -355,7 +370,7 @@ async def get_order_dynamics(
         .select_from(CustomerOrder)
         .join(Customer, Customer.id == CustomerOrder.customer_id)
         .join(CustomerOrderItem, CustomerOrderItem.order_id == CustomerOrder.id)
-        .where(customer_day >= start_date)
+        .where(CustomerOrder.received_at >= start_at)
         .group_by(Customer.id, Customer.name)
         .order_by(func.sum(CustomerOrderItem.requested_qty).desc())
     )
@@ -377,7 +392,7 @@ async def get_order_dynamics(
             SupplierOrderItem.supplier_order_id == SupplierOrder.id,
         )
         .where(
-            supplier_day >= start_date,
+            SupplierOrder.created_at >= start_at,
             func.coalesce(SupplierOrder.source_type, "")
             != ORDER_TRACKING_SOURCE.CUSTOMER_ORDER.value,
             SupplierOrderItem.customer_order_item_id.is_(None),
@@ -403,7 +418,7 @@ async def get_order_dynamics(
             SupplierOrderItem.supplier_order_id == SupplierOrder.id,
         )
         .where(
-            supplier_day >= start_date,
+            SupplierOrder.created_at >= start_at,
             (
                 func.coalesce(SupplierOrder.source_type, "")
                 == ORDER_TRACKING_SOURCE.CUSTOMER_ORDER.value
@@ -438,7 +453,7 @@ async def get_order_dynamics(
             .select_from(Order)
             .join(Provider, Provider.id == Order.provider_id)
             .join(OrderItem, OrderItem.order_id == Order.id)
-            .where(site_order_day >= start_date, source_filter)
+            .where(Order.created_at >= start_at, source_filter)
             .group_by(Provider.id, Provider.name)
         )
 
@@ -452,21 +467,17 @@ async def get_order_dynamics(
     site_order_daily_rows = (
         await session.execute(site_order_daily_stmt)
     ).all()
-    customer_partner_rows = (
-        await session.execute(customer_partner_stmt)
-    ).all()
-    supplier_partner_rows = (
-        await session.execute(supplier_partner_stmt)
-    ).all()
-    site_order_partner_rows = (
-        await session.execute(site_order_partner_stmt)
-    ).all()
-    site_order_cross_docking_rows = (
-        await session.execute(site_order_cross_docking_stmt)
-    ).all()
-    cross_docking_partner_rows = (
-        await session.execute(cross_docking_partner_stmt)
-    ).all()
+    customer_partner_rows = []
+    supplier_partner_rows = []
+    site_order_partner_rows = []
+    site_order_cross_docking_rows = []
+    cross_docking_partner_rows = []
+    if include_partners:
+        customer_partner_rows = (await session.execute(customer_partner_stmt)).all()
+        supplier_partner_rows = (await session.execute(supplier_partner_stmt)).all()
+        site_order_partner_rows = (await session.execute(site_order_partner_stmt)).all()
+        site_order_cross_docking_rows = (await session.execute(site_order_cross_docking_stmt)).all()
+        cross_docking_partner_rows = (await session.execute(cross_docking_partner_stmt)).all()
 
     def aggregate_map(*row_groups):
         result = {}
@@ -1384,6 +1395,39 @@ def _rolling_median(
     return result
 
 
+async def _load_pricelist_upload_times(
+    session: AsyncSession, pricelist_ids: list[int],
+) -> dict[int, Optional[datetime]]:
+    rows = (await session.execute(
+        select(PriceList.id, PriceList.history_uploaded_at, PriceList.history_upload_known)
+        .where(PriceList.id.in_(pricelist_ids))
+    )).all()
+    result = {row.id: row.history_uploaded_at for row in rows if row.history_upload_known}
+    missing = [row.id for row in rows if not row.history_upload_known]
+    if not missing:
+        return result
+    computed = dict((await session.execute(
+        select(AutoPartPriceHistory.pricelist_id, func.max(AutoPartPriceHistory.created_at))
+        .where(AutoPartPriceHistory.pricelist_id.in_(missing))
+        .group_by(AutoPartPriceHistory.pricelist_id)
+    )).all())
+    result.update({pricelist_id: computed.get(pricelist_id) for pricelist_id in missing})
+    try:
+        await session.execute(
+            update(PriceList),
+            [
+                {"id": pricelist_id, "history_uploaded_at": result[pricelist_id],
+                 "history_upload_known": True}
+                for pricelist_id in missing
+            ],
+        )
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        logger.exception("Не удалось сохранить время загрузки прайса")
+    return result
+
+
 @router.get(
     "/dashboard/supplier-price-trends",
     tags=["dashboard"],
@@ -1484,20 +1528,7 @@ async def get_supplier_price_trends(
 
     metric_map = await _load_pricelist_metrics(session, pricelist_ids)
 
-    # Реальное время загрузки прайса берём из истории цен (created_at
-    # пишется в момент загрузки) — у самого PriceList времени нет.
-    uploaded_stmt = (
-        select(
-            AutoPartPriceHistory.pricelist_id,
-            func.max(AutoPartPriceHistory.created_at).label("uploaded_at"),
-        )
-        .where(AutoPartPriceHistory.pricelist_id.in_(pricelist_ids))
-        .group_by(AutoPartPriceHistory.pricelist_id)
-    )
-    uploaded_map = {
-        int(row.pricelist_id): row.uploaded_at
-        for row in (await session.execute(uploaded_stmt)).all()
-    }
+    uploaded_map = await _load_pricelist_upload_times(session, pricelist_ids)
 
     # Базовый прайс для «цены к началу периода» — самая ранняя загрузка
     # внутри окна days, а не самая ранняя из показанных points_limit точек.

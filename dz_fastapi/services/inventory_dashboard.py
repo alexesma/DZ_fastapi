@@ -20,7 +20,6 @@ from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.partner import PriceList, PriceListAutoPartAssociation
 from dz_fastapi.services.autopurchase import (
-    AUTOPURCHASE_DEMAND_WINDOWS,
     _calculate_in_stock_days,
     _calculate_snapshot_sales,
     _load_customer_order_requested_by_oem_windows,
@@ -42,6 +41,7 @@ SLOW_COVER_DAYS = 90
 OVERSTOCK_COVER_DAYS = 180
 # Сколько строк показываем в каждой панели дашборда.
 DASHBOARD_TOP_LIMIT = 100
+DASHBOARD_DEMAND_WINDOWS = (30, 90, 365)
 
 # Минимум дней наблюдения, чтобы не делить на крошечный знаменатель.
 MIN_OBSERVED_DAYS = 7
@@ -251,17 +251,12 @@ async def get_inventory_control_dashboard(
         days: _calculate_snapshot_sales(
             snapshots, normalized_oem_numbers, days=days
         )
-        for days in AUTOPURCHASE_DEMAND_WINDOWS
+        for days in DASHBOARD_DEMAND_WINDOWS
     }
-    in_stock_days_by_window = {
-        days: _calculate_in_stock_days(
-            snapshots, normalized_oem_numbers, days=days
-        )
-        for days in AUTOPURCHASE_DEMAND_WINDOWS
-    }
+    in_stock_days = _calculate_in_stock_days(snapshots, normalized_oem_numbers, days=365)
     customer_requested_by_window = (
         await _load_customer_order_requested_by_oem_windows(
-            session, normalized_oem_numbers, windows=AUTOPURCHASE_DEMAND_WINDOWS
+            session, normalized_oem_numbers, windows=DASHBOARD_DEMAND_WINDOWS
         )
     )
     unit_cost_by_autopart = await _load_unit_cost_by_autopart(
@@ -294,10 +289,10 @@ async def get_inventory_control_dashboard(
                 int(customer_requested_by_window[days].get(oem_number, 0)),
                 int(snapshot_demand_by_window[days].get(oem_number, 0)),
             )
-            for days in AUTOPURCHASE_DEMAND_WINDOWS
+            for days in DASHBOARD_DEMAND_WINDOWS
         }
         observed_in_stock_days = int(
-            in_stock_days_by_window[365].get(oem_number, 0)
+            in_stock_days.get(oem_number, 0)
         )
         # Скорость продаж по дням фактического наличия (без потолка):
         # реалистичная картина для дашборда, учитывает короткий период
