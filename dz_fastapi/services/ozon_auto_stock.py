@@ -29,7 +29,9 @@ from dz_fastapi.models.partner import (
     STOCK_ORDER_STATUS,
     CustomerOrder,
     CustomerOrderItem,
+    PriceList,
     PriceListAutoPartAssociation,
+    Provider,
     ProviderPriceListConfig,
     ProviderPricelistReview,
     StockOrder,
@@ -119,6 +121,35 @@ async def stock_donor(session, autopart_id: int, warehouse_id: int) -> tuple[int
         if free is not None and (best is None or free > best):
             best_id, best = part_id, free
     return best_id, best
+
+
+async def own_price(session, autopart_id: int):
+    """Цена детали в нашем действующем прайсе — там же, где «Наше наличие»."""
+    association = PriceListAutoPartAssociation
+    latest = (
+        select(
+            PriceList.id.label("pricelist_id"),
+            func.coalesce(ProviderPriceListConfig.use_for_order_insights, False).label("base"),
+            func.row_number().over(
+                partition_by=func.coalesce(PriceList.provider_config_id, PriceList.provider_id),
+                order_by=(PriceList.date.desc(), PriceList.id.desc()),
+            ).label("rank"),
+        )
+        .join(Provider, Provider.id == PriceList.provider_id)
+        .outerjoin(
+            ProviderPriceListConfig,
+            ProviderPriceListConfig.id == PriceList.provider_config_id,
+        )
+        .where(PriceList.is_active.is_(True), Provider.is_own_price.is_(True))
+        .subquery()
+    )
+    return await session.scalar(
+        select(association.price)
+        .join(latest, latest.c.pricelist_id == association.pricelist_id)
+        .where(latest.c.rank == 1, association.autopart_id == autopart_id)
+        .order_by(latest.c.base.desc(), association.price)
+        .limit(1)
+    )
 
 
 async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand_aliases, kit=()):

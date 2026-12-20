@@ -43,6 +43,7 @@ from dz_fastapi.models.user import User
 from dz_fastapi.services.ozon_auto_stock import (
     incoming_price,
     invalidate_stock_publication,
+    own_price,
     stock_donor,
     stock_source,
 )
@@ -1013,6 +1014,8 @@ async def donor_prices(session, rows):
                 price = await session.scalar(
                     select(AutoPart.wholesale_price).where(AutoPart.id == donor_id)
                 )
+            if not price:
+                price = await own_price(session, donor_id)
         result.append((brand, offer, name, stock, price, local))
     return result
 
@@ -1034,7 +1037,7 @@ async def get_stock_donor(
     )).mappings().first()
     if part is None:
         raise HTTPException(404, "Карточка не найдена")
-    return {**part, "free": free}
+    return {**part, "free": free, "own_price": await own_price(session, donor_id)}
 
 
 @router.get("/prices/excel")

@@ -1,8 +1,11 @@
 """Остаток Ozon берётся у кросса с наибольшим свободным количеством."""
 
+from datetime import date
+
 from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.cross import AutoPartCross
 from dz_fastapi.models.inventory import StockByLocation, Warehouse
+from dz_fastapi.models.partner import PriceList, PriceListAutoPartAssociation
 from dz_fastapi.services import ozon_auto_stock
 
 
@@ -58,3 +61,21 @@ async def test_stock_of_a_cross_is_offered_for_the_linked_card(
     )
 
     assert donor == (cross.id, 58)
+
+
+async def test_own_price_comes_from_the_latest_own_pricelist(
+    test_session, created_autopart, created_providers
+):
+    provider = created_providers[0]
+    provider.is_own_price = True
+    for day, price in ((1, 40), (2, 52)):
+        pricelist = PriceList(provider_id=provider.id, date=date(2026, 1, day))
+        test_session.add(pricelist)
+        await test_session.flush()
+        test_session.add(PriceListAutoPartAssociation(
+            pricelist_id=pricelist.id, autopart_id=created_autopart.id,
+            quantity=1, price=price,
+        ))
+    await test_session.commit()
+
+    assert await ozon_auto_stock.own_price(test_session, created_autopart.id) == 52
