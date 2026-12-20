@@ -938,6 +938,30 @@ async def dispatch_next(
             dependencies.c.entity_id == OneCExchangeEvent.entity_id,
         )
     )
+    # Historical operational orders should not delay accounting documents.
+    # Keep customer orders linked to a shipment in the same chronological tier,
+    # so their references can be available when exporting that shipment.
+    linked_customer_order = and_(
+        OneCExchangeEvent.entity_type == ENTITY_CUSTOMER_ORDER,
+        exists(
+            select(1).where(
+                ShipmentDocument.customer_order_id == OneCExchangeEvent.entity_id,
+                exchangeable_shipment(),
+            )
+        ),
+    )
+    accounting_priority = case(
+        (
+            or_(
+                OneCExchangeEvent.entity_type.not_in(
+                    (ENTITY_CUSTOMER_ORDER, ENTITY_SUPPLIER_ORDER)
+                ),
+                linked_customer_order,
+            ),
+            0,
+        ),
+        else_=1,
+    )
     candidates = (
         (
             await session.execute(
@@ -952,6 +976,7 @@ async def dispatch_next(
                     or_(OneCExchangeEvent.event_type != EVENT_POSTED, ~waiting_for_production),
                 )
                 .order_by(
+                    accounting_priority,
                     OneCExchangeEvent.payload["document_date"].as_string(),
                     case((OneCExchangeEvent.entity_type == ENTITY_RECEIPT, 0), else_=1),
                     OneCExchangeEvent.id,

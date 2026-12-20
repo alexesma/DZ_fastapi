@@ -275,6 +275,63 @@ async def test_batch_dispatch_deduplicates_references_and_recovers_all_events(
 
 
 @pytest.mark.asyncio
+async def test_history_prioritizes_accounting_documents_over_unrelated_orders(
+    test_session, monkeypatch, created_customers,
+):
+    from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
+
+    customer = created_customers[0]
+    linked_order = CustomerOrder(customer_id=customer.id, order_number="linked-sale")
+    test_session.add(linked_order)
+    await test_session.flush()
+    shipment = ShipmentDocument(
+        customer_id=customer.id,
+        customer_order_id=linked_order.id,
+        status=ShipmentDocumentStatus.POSTED,
+    )
+    test_session.add(shipment)
+    await test_session.flush()
+
+    unrelated = _event(501)
+    unrelated.entity_type = "supplier_order"
+    unrelated.payload = {"document_date": "2026-05-01"}
+    receipt = _event(502)
+    receipt.payload = {"document_date": "2026-06-01"}
+    order_event = _event(503)
+    order_event.entity_type = "customer_order"
+    order_event.entity_id = linked_order.id
+    order_event.payload = {"document_date": "2026-06-02"}
+    sale = _event(504)
+    sale.entity_type = "shipment"
+    sale.entity_id = shipment.id
+    sale.payload = {"document_date": "2026-06-03"}
+    test_session.add_all([unrelated, receipt, order_event, sale])
+    test_session.add(OneCEnterpriseConfig(
+        enabled=True, send_receipts=True, send_shipments=True, send_customer_orders=True,
+        send_supplier_orders=True, first_event_id=1, batch_size=3,
+    ))
+    await test_session.commit()
+
+    transport = {"incoming_files": [], "pending_body": None, "last_confirmed_body": None}
+
+    async def payload(_session, event, *, repair_receipt):
+        return event.payload
+
+    async def company(_session):
+        return {"short_name": "Test"}
+
+    monkeypatch.setattr(dispatch, "get_exchange_status", lambda: transport)
+    monkeypatch.setattr(dispatch, "_current_payload", payload)
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    monkeypatch.setattr(dispatch, "send_body_message", lambda *_a, **_kw: {"message_no": 1})
+
+    result = await dispatch.dispatch_next(test_session)
+    assert result["sent_event_ids"] == [receipt.id, order_event.id, sale.id]
+    assert unrelated.ed_message_no is None
+
+
+@pytest.mark.asyncio
 async def test_invalid_event_is_quarantined_without_blocking_next_document(
     test_session,
     monkeypatch,
