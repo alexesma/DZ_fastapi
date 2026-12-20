@@ -1,11 +1,13 @@
 import asyncio
 import copy
+import csv
 import hashlib
 import itertools
 import logging
 import os
 import re
 import uuid
+from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import partial
@@ -2314,6 +2316,50 @@ def _text_sanity_score(df: pd.DataFrame) -> float:
     return (good - suspicious * 2) / len(sample)
 
 
+# Какую долю нечитаемых байт и битых строк терпим, не считая файл испорченным.
+CSV_MAX_UNDEFINED_BYTE_SHARE = 0.001
+CSV_MAX_SKIPPED_LINE_SHARE = 0.01
+
+
+def _read_csv_line_by_line(
+    file: bytes, encoding: str, sep: str, errors: str
+) -> pd.DataFrame:
+    """Читает CSV построчно, когда из-за кавычки pandas отвергает весь файл.
+
+    Поставщик может прислать поле с незакрытой кавычкой. Такую строку режем
+    по разделителю как есть, остальные разбираем обычными правилами CSV.
+    """
+    rows = []
+    for line in re.split(r"\r\n|\n|\r", file.decode(encoding, errors)):
+        if not line.strip():
+            continue
+        if line.count('"') % 2:
+            rows.append(line.split(sep))
+        else:
+            rows.append(next(csv.reader([line], delimiter=sep)))
+    if not rows:
+        raise pd.errors.ParserError("empty file")
+
+    width = Counter(len(row) for row in rows).most_common(1)[0][0]
+    result = []
+    for row in rows:
+        # Лишние непустые поля сдвинули бы цену и остаток — строку не берём.
+        if any(cell.strip() for cell in row[width:]):
+            continue
+        row = row[:width] + [""] * (width - len(row))
+        result.append([cell if cell else np.nan for cell in row])
+
+    skipped = len(rows) - len(result)
+    if skipped > len(rows) * CSV_MAX_SKIPPED_LINE_SHARE:
+        raise pd.errors.ParserError(f"too many broken lines: {skipped}")
+    logger.warning(
+        "CSV с битыми кавычками прочитан построчно: строк=%s пропущено=%s",
+        len(result),
+        skipped,
+    )
+    return pd.DataFrame(result)
+
+
 def open_csv(file: bytes) -> pd.DataFrame:
     encodings = [
         "utf-8-sig",
@@ -2326,21 +2372,37 @@ def open_csv(file: bytes) -> pd.DataFrame:
     ]
     separators = [",", ";", "\t", "|"]
     best: tuple[float, pd.DataFrame, str, str] | None = None
+    first_line = file.split(b"\n", 1)[0]
+    header_sep = max(separators, key=lambda sep: first_line.count(sep.encode()))
+    # 0x98 — единственный байт, не определённый в cp1251. Один такой символ
+    # в названии не должен отдавать файл другой кодировке.
+    mostly_cp1251 = (
+        file.count(b"\x98") <= len(file) * CSV_MAX_UNDEFINED_BYTE_SHARE
+    )
     for encoding in encodings:
+        errors = "strict"
+        if mostly_cp1251 and encoding in ("cp1251", "windows-1251"):
+            errors = "replace"
         for sep in separators:
             try:
-                df = pd.read_csv(
-                    BytesIO(file),
-                    sep=sep,
-                    engine="python",
-                    header=None,
-                    encoding=encoding,
-                )
+                try:
+                    df = pd.read_csv(
+                        BytesIO(file),
+                        sep=sep,
+                        engine="python",
+                        header=None,
+                        encoding=encoding,
+                        encoding_errors=errors,
+                    )
+                except pd.errors.ParserError:
+                    if sep != header_sep:
+                        raise
+                    df = _read_csv_line_by_line(file, encoding, sep, errors)
                 if df.shape[1] > 1:
                     score = _text_sanity_score(df)
                     if best is None or score > best[0]:
                         best = (score, df, encoding, sep)
-            except (UnicodeDecodeError, pd.errors.ParserError):
+            except (UnicodeDecodeError, pd.errors.ParserError, csv.Error):
                 continue
     if best is not None:
         _, df, encoding, sep = best
