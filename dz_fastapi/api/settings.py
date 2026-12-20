@@ -34,6 +34,7 @@ from dz_fastapi.schemas.settings import (
 )
 from dz_fastapi.services.holidays import _auto_holidays_for_years, get_manual_holidays
 from dz_fastapi.services.monitoring import build_snapshot_payload, get_monitor_summary
+from dz_fastapi.services.monitoring_health import get_health
 
 router = APIRouter()
 
@@ -254,6 +255,19 @@ async def get_monitor_summary_api(
 ):
     summary = await get_monitor_summary(session=session, app=request.app)
     return summary
+
+
+@router.get(
+    "/settings/monitor/health",
+    tags=["settings"],
+    status_code=status.HTTP_200_OK,
+    summary="Проблемы системы, прогноз места и рост таблиц",
+)
+async def get_monitor_health(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    return await get_health(session, request.app)
 
 
 @router.post(

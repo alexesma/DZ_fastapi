@@ -95,6 +95,7 @@ from dz_fastapi.services.monitoring import (
     get_monitor_summary,
     tracked_execution,
 )
+from dz_fastapi.services.monitoring_health import TABLE_SIZES_TRACE, table_stats
 from dz_fastapi.services.notifications import create_admin_notifications, notify_admin_all
 from dz_fastapi.services.one_c_enterprise_data import drop_inbox, process_exchange_directory
 from dz_fastapi.services.one_c_enterprise_data_apply import apply_inbox
@@ -3944,6 +3945,15 @@ async def collect_system_metrics_snapshot_task(app: FastAPI):
             summary = await get_monitor_summary(session=session, app=app)
             payload = build_snapshot_payload(summary)
             await crud_system_metric_snapshot.create(session=session, payload=payload)
+            sizes = {item["table"]: item["size_bytes"] for item in await table_stats(session)}
+            async with tracked_execution(
+                app,
+                trace_type=TABLE_SIZES_TRACE,
+                job_key=TABLE_SIZES_TRACE,
+                job_name="Table sizes",
+                details={"tables": sizes},
+            ):
+                pass
             if setting:
                 await _mark_scheduler_ran(session, setting, now_moscow())
             logger.info("Completed collect_system_metrics_snapshot_task")
