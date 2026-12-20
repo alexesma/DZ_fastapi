@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -483,6 +483,12 @@ async def _current_payload(
             await ensure_posted_receipt_stock(session, receipt_id=int(receipt.id))
             await session.flush()
         current = await build_receipt_snapshot(session, int(receipt.id))
+        # Supplier documents may include rejected lines with zero received quantity.
+        # They do not represent a warehouse receipt; negative quantities still fail validation.
+        accepted_items = [item for item in current["items"] if item["quantity"] != 0]
+        if current["items"] and not accepted_items:
+            raise ValueError(f"Поступление №{receipt.id}: нет фактически принятых товаров")
+        current["items"] = accepted_items
         current = await resolve_snapshot_nomenclature(session, current)
         return {
             **current,
@@ -609,13 +615,24 @@ async def current_event_payload(
 
 async def recheck_enterprise_preparation_errors(
     session: AsyncSession, *, after_id: int = 0, limit: int = 50, apply: bool = False,
+    retry_before: datetime | None = None, entity_types: list[str] | None = None,
+    first_event_id: int = 1,
 ) -> dict[str, Any]:
     """Revalidate only previously blocked and never sent documents."""
+    retry_scope = [OneCExchangeEvent.id >= first_event_id]
+    if retry_before is not None:
+        retry_scope.append(OneCExchangeEvent.updated_at <= retry_before)
+    ordering = (OneCExchangeEvent.updated_at, OneCExchangeEvent.id) if retry_before else (
+        OneCExchangeEvent.id,
+    )
+    if entity_types is None:
+        entity_types = [ENTITY_CUSTOMER_ORDER, ENTITY_RECEIPT]
     events = (await session.scalars(
         select(OneCExchangeEvent)
         .where(
+            *retry_scope,
             OneCExchangeEvent.id > after_id,
-            OneCExchangeEvent.entity_type.in_((ENTITY_CUSTOMER_ORDER, ENTITY_RECEIPT)),
+            OneCExchangeEvent.entity_type.in_(entity_types),
             OneCExchangeEvent.event_type == EVENT_POSTED,
             OneCExchangeEvent.ed_last_error.is_not(None),
             OneCExchangeEvent.ed_message_no.is_(None),
@@ -623,7 +640,7 @@ async def recheck_enterprise_preparation_errors(
             OneCExchangeEvent.ed_transport_confirmed_at.is_(None),
             OneCExchangeEvent.ed_excluded_at.is_(None),
         )
-        .order_by(OneCExchangeEvent.id)
+        .order_by(*ordering)
         .limit(limit)
         .with_for_update(of=OneCExchangeEvent, skip_locked=True)
     )).all()
@@ -645,9 +662,9 @@ async def recheck_enterprise_preparation_errors(
                 raise ValueError(
                     "У поставщика указан тестовый договор УНФ; нужен действующий договор"
                 )
-            error = format_errors(
-                check_payload(event.entity_type, event.event_type, payload, company)
-            )
+            problems = check_payload(event.entity_type, event.event_type, payload, company)
+            problems += await check_purchase_cost(session, event.entity_type, payload)
+            error = format_errors(problems)
             if not error:
                 event_body_objects(event.entity_type, event.event_type, payload, company)
         except FullyRejectedOrder as exc:
@@ -671,6 +688,7 @@ async def recheck_enterprise_preparation_errors(
             if apply:
                 event.ed_last_error = None
         if apply:
+            event.updated_at = now_moscow()
             await session.flush()
     return result
 
@@ -930,6 +948,12 @@ async def dispatch_next(
         result["note"] = "Не выбран ни один тип документа"
         return result
 
+    # Revalidate a bounded rotation of blocked documents once a new package can
+    # be prepared. Persistent errors are checked again after the cooldown.
+    result["rechecked"] = await recheck_enterprise_preparation_errors(
+        session, limit=25, apply=True, retry_before=now_moscow() - timedelta(minutes=15),
+        entity_types=entity_types, first_event_id=config.first_event_id or 1,
+    )
     batch_size = min(max(config.batch_size or 1, 1), _MAX_BATCH_SIZE)
     dependencies = outstanding_production_dependencies()
     waiting_for_production = exists(

@@ -116,11 +116,40 @@ async def resolve_snapshot_nomenclature(session: AsyncSession, payload: dict) ->
     for row in rows:
         rows_by_oem.setdefault(row.oem_number, []).append(row)
     aliases = None
+    provider_name = str((payload.get("provider") or {}).get("name") or "").casefold().strip()
     for item in missing:
         oem = preprocess_oem_number(item["oem"])
         brand = normalize_brand_name(item["brand"])
         candidates = rows_by_oem.get(oem, [])
         exact = [row for row in candidates if normalize_brand_name(row.brand) == brand]
+        if not exact and candidates and provider_name:
+            # Some historical supplier receipts used a description in the brand
+            # column or the supplier-specific abbreviation JD. Accept only a
+            # verified brand and the same article, never an OEM-only match.
+            if provider_name == "tmparts" and brand == "JD":
+                brand = "JUST DRIVE"
+            elif item["brand"].upper().startswith(f'{item["oem"].upper()} '):
+                description = item["brand"][len(item["oem"]):].strip().lower()
+                for prefix, canonical_brand in (
+                    ("hyundai ", "HYUNDAI-KIA"),
+                    ("toyota ", "TOYOTA"),
+                    ("land rover ", "LAND ROVER"),
+                    ("ford ", "FORD"),
+                    ("detazor ", "DETAZOR"),
+                ):
+                    if description.startswith(prefix):
+                        brand = canonical_brand
+                        break
+            elif provider_name == "ivers" and "\\" in str(item.get("name") or ""):
+                # IVERS stores the manufacturer after the last backslash in its descriptions.
+                brand = normalize_brand_name(item["name"].rsplit("\\", 1)[-1])
+            exact = [row for row in candidates if normalize_brand_name(row.brand) == brand]
+            if not exact:
+                compact = brand.replace(" ", "").replace("-", "")
+                exact = [
+                    row for row in candidates
+                    if normalize_brand_name(row.brand).replace(" ", "").replace("-", "") == compact
+                ]
         if not exact and candidates:
             if aliases is None:
                 aliases = await _load_brand_alias_map(session)

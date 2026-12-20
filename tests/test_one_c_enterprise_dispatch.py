@@ -749,6 +749,98 @@ async def test_receipt_nomenclature_can_be_resolved_without_changing_stock(
 
 
 @pytest.mark.asyncio
+async def test_receipt_supplier_brand_fallback_requires_the_same_oem(
+    test_session, created_autopart, created_brand,
+):
+    created_brand.name = "JUST DRIVE"
+    await test_session.flush()
+    payload = {"provider": {"name": "TmParts"}, "items": [
+        {"oem": created_autopart.oem_number, "brand": "JD"},
+        {"oem": "MISSING", "brand": "JD"},
+    ]}
+    resolved = await resolve_snapshot_nomenclature(test_session, payload)
+    assert resolved["items"][0]["autopart"]["autopart_id"] == created_autopart.id
+    assert "autopart" not in resolved["items"][1]
+    other = {"provider": {"name": "Other"}, "items": [
+        {"oem": created_autopart.oem_number, "brand": "JD"},
+    ]}
+    assert "autopart" not in (await resolve_snapshot_nomenclature(test_session, other))["items"][0]
+    ivers = {"provider": {"name": "IVERS"}, "items": [
+        {"oem": created_autopart.oem_number, "brand": "Ролик", "name": "Ролик\\JUST DRIVE"},
+        {"oem": created_autopart.oem_number, "brand": "JUSTDRIVE"},
+    ]}
+    resolved = await resolve_snapshot_nomenclature(test_session, ivers)
+    assert all(item["autopart"]["autopart_id"] == created_autopart.id for item in resolved["items"])
+    created_brand.name = "DETAZOR"
+    await test_session.flush()
+    aruda = {"provider": {"name": "ARUDA"}, "items": [
+        {"oem": created_autopart.oem_number,
+         "brand": f"{created_autopart.oem_number} detazor Кольцо"},
+    ]}
+    assert (await resolve_snapshot_nomenclature(test_session, aruda))["items"][0][
+        "autopart"
+    ]["autopart_id"] == created_autopart.id
+
+
+@pytest.mark.asyncio
+async def test_receipt_skips_zero_quantity_only_in_enterprise_data(
+    test_session, created_providers, created_autopart,
+):
+    provider = created_providers[0]
+    provider.one_c_contract_name = "Договор"
+    provider.one_c_contract_number = "1"
+    provider.one_c_contract_date = date(2026, 1, 1)
+    receipt = SupplierReceipt(provider_id=provider.id, posted_at=now_moscow())
+    receipt.items = [
+        SupplierReceiptItem(autopart_id=created_autopart.id, received_quantity=quantity,
+                            price=Decimal("100"))
+        for quantity in (0, 1, -1)
+    ]
+    test_session.add(receipt)
+    await test_session.flush()
+    event = _event(receipt.id)
+    payload = await dispatch.current_event_payload(test_session, event, repair_receipt=False)
+    assert sorted(item["quantity"] for item in payload["items"]) == [-1, 1]
+    assert sorted(item.received_quantity for item in receipt.items) == [-1, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_recheck_uses_cooldown_and_rotates_persistent_errors(test_session, monkeypatch):
+    from datetime import timedelta
+
+    cutoff = now_moscow() - timedelta(minutes=15)
+    first, second, fresh = [_event(i) for i in (501, 502, 503)]
+    for event in (first, second, fresh):
+        event.ed_last_error = "old error"
+    first.updated_at = cutoff - timedelta(minutes=10)
+    second.updated_at = cutoff - timedelta(minutes=5)
+    test_session.add_all([first, second, fresh])
+    await test_session.flush()
+
+    async def company(*args):
+        return {"short_name": "Test"}
+
+    async def payload(_session, event, **kwargs):
+        if event.id == first.id:
+            raise ValueError("Still blocked")
+        return event.payload
+
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "current_event_payload", payload)
+    monkeypatch.setattr(dispatch, "event_body_objects", lambda *_: [ET.Element("Document")])
+    one = await dispatch.recheck_enterprise_preparation_errors(
+        test_session, limit=1, apply=True, retry_before=cutoff,
+    )
+    assert one["still_blocked"] == 1 and one["next_id"] == first.id
+    two = await dispatch.recheck_enterprise_preparation_errors(
+        test_session, limit=1, apply=True, retry_before=cutoff,
+    )
+    assert two["requeued"] == 1 and two["next_id"] == second.id
+    assert first.ed_last_error == "Still blocked"
+    assert fresh.ed_last_error == "old error"
+
+
+@pytest.mark.asyncio
 async def test_receipt_payload_prefers_selected_contract_over_provider_default(
     test_session, created_providers
 ):
