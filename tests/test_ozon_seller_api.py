@@ -2625,7 +2625,9 @@ async def test_ozon_batch_scan_picks_and_packs_oldest_posting(
     assert (batch["items"][0]["total"], batch["items"][0]["picked"]) == (2, 0)
 
     for number, left in (("SOON", 1), ("LATE", 0)):
-        response = await async_client.post(f"{root}/scan", json={"code": "BATCH-CODE"})
+        # первое отправление — сканером, второе — кнопкой «Собрано»
+        body = {"code": "BATCH-CODE"} if left else {"autopart_id": created_autopart.id}
+        response = await async_client.post(f"{root}/scan", json=body)
         assert response.status_code == 200, response.text
         assert response.json() == {
             "posting_number": number, "complete": True, "packed": True, "warning": None,

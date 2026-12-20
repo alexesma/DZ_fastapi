@@ -796,7 +796,8 @@ async def get_ozon_batch(session: AsyncSession = Depends(get_session)):
 
 
 class OzonScan(BaseModel):
-    code: str = Field(min_length=1, max_length=500)
+    code: str | None = Field(default=None, min_length=1, max_length=500)
+    autopart_id: int | None = Field(default=None, gt=0)  # кнопка «Собрано» без сканера
 
 
 @router.post("/ozon-batch/scan")
@@ -806,7 +807,10 @@ async def scan_ozon_batch(
     user: User = Depends(get_current_user),
 ):
     try:
-        result = await batch_scan(session, ozon_account_id(), payload.code, user.id)
+        result = await batch_scan(
+            session, ozon_account_id(), user.id,
+            code=payload.code, autopart_id=payload.autopart_id,
+        )
         await session.commit()
         return result
     except ValueError as exc:

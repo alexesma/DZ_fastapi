@@ -103,13 +103,17 @@ async def batch_list(session, account: str) -> dict:
     }
 
 
-async def batch_scan(session, account: str, code: str, user_id: int) -> dict:
-    """Один скан — одна штука в самое срочное отправление, где она нужна."""
-    parts = await find_autoparts(session, code)
-    if not parts:
+async def batch_scan(
+    session, account: str, user_id: int, *, code: str = None, autopart_id: int = None,
+) -> dict:
+    """Один скан (или «Собрано») — одна штука в самое срочное отправление."""
+    ids = [autopart_id] if autopart_id else [
+        part.id for part in await find_autoparts(session, code)
+    ]
+    if not ids:
         raise ValueError("Код не распознан. Введите артикул вручную")
     wanted = _open_lines(account).where(
-        StockOrderItem.autopart_id.in_([part.id for part in parts]),
+        StockOrderItem.autopart_id.in_(ids),
         StockOrderItem.picked_quantity < StockOrderItem.quantity,
     )
     found = (await session.execute(wanted.limit(1))).first()
