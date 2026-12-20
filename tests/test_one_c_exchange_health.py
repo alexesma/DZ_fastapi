@@ -60,6 +60,42 @@ async def test_exchange_is_healthy_while_unf_keeps_reading(test_session):
 
 
 @pytest.mark.asyncio
+async def test_old_backlog_and_missing_posting_are_not_a_transport_stall(test_session, monkeypatch):
+    monkeypatch.setattr(health_module, "WORK_HOURS", range(0, 24))
+    test_session.add(User(
+        name="Admin", email="quality-admin@example.com", password_hash="unused",
+        role=UserRole.ADMIN, status=UserStatus.ACTIVE,
+    ))
+    await _enable(test_session)
+    now = now_moscow()
+    waiting = _event(1, created_minutes_ago=110891)
+    posted_without_reply = _event(2, created_minutes_ago=76000)
+    posted_without_reply.ed_message_no = 3
+    posted_without_reply.ed_transport_confirmed_at = now - timedelta(minutes=75756)
+    test_session.add_all([waiting, posted_without_reply, _event(3, error="нет договора")])
+    await test_session.flush()
+    transport = {
+        **_transport(pending_minutes=4),
+        "last_confirmed_body": {
+            "transport_confirmed_at": (now - timedelta(minutes=5)).isoformat(),
+        },
+        "last_peer_activity_at": (now - timedelta(minutes=5)).isoformat(),
+    }
+    health = await exchange_health(test_session, transport)
+    assert health["stalled"] is False
+    assert not health["reasons"]
+    assert health["waiting_events"] == 1
+    assert health["awaiting_posting_count"] == 1
+    assert health["error_events"] == 1
+    assert health["error_groups"] == [{"category": "contract", "count": 1}]
+    assert len(health["warnings"]) == 3
+    assert (await notify_exchange_stall(test_session, transport))["notified"] is True
+    title = await test_session.scalar(select(AppNotification.title))
+    assert title == health_module.QUALITY_TITLE
+    assert (await notify_exchange_stall(test_session, transport))["notified"] is False
+
+
+@pytest.mark.asyncio
 async def test_unread_message_and_stuck_queue_are_reported(test_session):
     await _enable(test_session)
     test_session.add_all(

@@ -24,7 +24,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -1061,22 +1061,43 @@ async def list_one_c_events(
     enterprise_error: bool = Query(default=False),
     enterprise_excluded: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    error_category: Optional[str] = Query(default=None),
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
-    stmt = select(OneCExchangeEvent).order_by(
-        OneCExchangeEvent.created_at.desc(), OneCExchangeEvent.id.desc()
-    )
+    stmt = select(OneCExchangeEvent)
     if event_status:
         stmt = stmt.where(OneCExchangeEvent.status == event_status)
     if entity_type:
         stmt = stmt.where(OneCExchangeEvent.entity_type == entity_type)
     if enterprise_error:
         stmt = stmt.where(OneCExchangeEvent.ed_last_error.is_not(None))
+        if not enterprise_excluded:
+            stmt = stmt.where(OneCExchangeEvent.ed_excluded_at.is_(None))
+    if error_category:
+        from dz_fastapi.services.one_c_exchange_health import (
+            ERROR_CATEGORIES,
+            enterprise_error_category,
+        )
+
+        if error_category not in ERROR_CATEGORIES:
+            raise HTTPException(status_code=422, detail="Неизвестная категория ошибки")
+        stmt = stmt.where(
+            OneCExchangeEvent.ed_last_error.is_not(None),
+            enterprise_error_category() == error_category,
+        )
     if enterprise_excluded:
         stmt = stmt.where(OneCExchangeEvent.ed_excluded_at.is_not(None))
-    rows = (await session.execute(stmt.limit(limit))).scalars().all()
-    return {"items": [serialize_one_c_event(row, include_payload=False) for row in rows]}
+    total = await session.scalar(select(func.count()).select_from(stmt.subquery()))
+    rows = (await session.execute(
+        stmt.order_by(OneCExchangeEvent.created_at.desc(), OneCExchangeEvent.id.desc())
+        .offset(offset).limit(limit)
+    )).scalars().all()
+    return {
+        "items": [serialize_one_c_event(row, include_payload=False) for row in rows],
+        "total": int(total or 0),
+    }
 
 
 @router.get(

@@ -13,7 +13,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -29,6 +29,7 @@ from dz_fastapi.services.one_c_production_dependencies import (
 )
 
 STALL_TITLE = "Обмен с 1С стоит"
+QUALITY_TITLE = "Обмен с 1С: требуется проверка документов"
 STALL_LINK = "/documents/1c"
 EXPECTED_INTERVAL_MINUTES = max(1, int(os.getenv("ONE_C_ED_EXPECTED_INTERVAL_MINUTES", "15")))
 STALL_MINUTES = max(
@@ -37,6 +38,19 @@ STALL_MINUTES = max(
 )
 REMIND_EVERY = timedelta(hours=3)
 WORK_HOURS = range(8, 20)
+ERROR_CATEGORIES = ("contract", "nomenclature", "quantity", "price", "party", "other")
+
+
+def enterprise_error_category():
+    error = OneCExchangeEvent.ed_last_error
+    return case(
+        (error.ilike("%договор%"), "contract"),
+        (error.ilike("%номенклатур%"), "nomenclature"),
+        (error.ilike("%количество%"), "quantity"),
+        (error.ilike("%цен%"), "price"),
+        (error.ilike("%контрагент%"), "party"),
+        else_="other",
+    )
 
 
 def _parse(value: Any) -> Optional[datetime]:
@@ -53,6 +67,18 @@ def _minutes(since: Optional[datetime], now: datetime) -> Optional[int]:
     if since is None:
         return None
     return max(0, int((now - since).total_seconds() // 60))
+
+
+def _duration(minutes: int) -> str:
+    days, remainder = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(remainder, 60)
+    return " ".join(
+        part for part in (
+            f"{days} д." if days else "",
+            f"{hours} ч." if hours else "",
+            f"{minutes} мин.",
+        ) if part
+    )
 
 
 async def exchange_health(
@@ -84,17 +110,24 @@ async def exchange_health(
             )
         )
     ).one()
-    errors = await session.scalar(
-        select(func.count(OneCExchangeEvent.id)).where(
-            *scope,
-            OneCExchangeEvent.ed_last_error.is_not(None),
+    category = enterprise_error_category()
+    error_groups = (
+        await session.execute(
+            select(category.label("category"), func.count(OneCExchangeEvent.id))
+            .where(
+                *scope,
+                OneCExchangeEvent.ed_last_error.is_not(None),
+            )
+            .group_by(category)
         )
-    )
+    ).all()
+    errors = sum(count for _, count in error_groups)
 
     pending = transport.get("pending_body") or None
     last_ack = (transport.get("last_confirmed_body") or {}).get("transport_confirmed_at")
     last_peer = transport.get("last_peer_activity_at") or last_ack
     peer_age = _minutes(_parse(last_peer), now)
+    ack_age = _minutes(_parse(last_ack), now)
     pending_minutes = _minutes(_parse((pending or {}).get("sent_at")), now)
     incoming_minutes = _minutes(_parse(transport.get("oldest_incoming_modified_at")), now)
     for item in transport.get("incoming_messages") or []:
@@ -131,43 +164,61 @@ async def exchange_health(
     ).all()
 
     reasons: list[str] = []
+    warnings: list[str] = []
     posting_wait_age = _minutes(oldest_posting_wait, now)
     if enabled:
+        recent_progress = any(
+            age is not None and age < STALL_MINUTES
+            for age in (pending_minutes, ack_age)
+        )
         if pending_minutes is not None and pending_minutes >= STALL_MINUTES:
             reasons.append(
-                f"УНФ {pending_minutes} мин. не читает сообщение "
+                f"УНФ не читает сообщение {_duration(pending_minutes)} "
                 f"№ {pending.get('message_no')} с документами"
             )
         if incoming_minutes is not None and incoming_minutes >= STALL_MINUTES:
             reasons.append(
-                f"Входящее сообщение УНФ {incoming_minutes} мин. лежит неразобранным"
+                f"Входящее сообщение УНФ {_duration(incoming_minutes)} лежит неразобранным"
             )
         if (
             not reasons
+            and not recent_progress
             and waiting
             and waiting_minutes is not None
             and waiting_minutes >= STALL_MINUTES
         ):
             reasons.append(
-                f"Документы ждут отправки {waiting_minutes} мин., а обмен не движется"
+                f"Документы ждут отправки {_duration(waiting_minutes)}, а обмен не движется"
             )
         if (pending or waiting or posting_wait_count) and (
             peer_age is not None and peer_age >= STALL_MINUTES
         ):
-            reasons.append(f"От узла УНФ нет новых сообщений {peer_age} мин.")
+            reasons.append(f"От узла УНФ нет новых сообщений {_duration(peer_age)}")
+        if waiting_minutes is not None and waiting_minutes >= STALL_MINUTES:
+            warnings.append(
+                f"В очереди {waiting} событий. Старейшее ждёт {_duration(waiting_minutes)}"
+            )
+        if errors:
+            warnings.append(f"Ошибки подготовки: {errors} событий.")
         if posting_wait_age is not None and posting_wait_age >= STALL_MINUTES:
-            reasons.append(
-                f"УНФ прочитала пакет, проведение не подтверждено {posting_wait_age} мин."
+            warnings.append(
+                f"УНФ прочитала пакеты, но по {posting_wait_count} событиям нет подтверждения "
+                f"проведения. Старейшее ожидает {_duration(posting_wait_age)}"
             )
     return {
         "enabled": enabled,
         "stalled": bool(reasons),
         "reasons": reasons,
+        "warnings": warnings,
         "stall_minutes": STALL_MINUTES,
         "expected_interval_minutes": EXPECTED_INTERVAL_MINUTES,
         "waiting_events": int(waiting or 0),
         "waiting_minutes": waiting_minutes,
         "error_events": int(errors or 0),
+        "error_groups": [
+            {"category": category, "count": count}
+            for category, count in sorted(error_groups, key=lambda row: -row[1])
+        ],
         "pending_message_no": (pending or {}).get("message_no"),
         "pending_minutes": pending_minutes,
         "incoming_minutes": incoming_minutes,
@@ -194,27 +245,33 @@ async def notify_exchange_stall(
     health = await exchange_health(session, transport)
     health["notified"] = False
     now = now_moscow()
-    if not health["stalled"] or now.hour not in WORK_HOURS:
+    if now.hour not in WORK_HOURS:
+        return health
+    if health["stalled"]:
+        title, level = STALL_TITLE, AppNotificationLevel.ERROR
+        details = health["reasons"] + health["warnings"]
+    elif health["error_events"] or (
+        health["awaiting_posting_minutes"] is not None
+        and health["awaiting_posting_minutes"] >= STALL_MINUTES
+    ):
+        if not health["enabled"]:
+            return health
+        title, level, details = QUALITY_TITLE, AppNotificationLevel.WARNING, health["warnings"]
+    else:
         return health
     recent = await session.scalar(
         select(func.count(AppNotification.id)).where(
-            AppNotification.title == STALL_TITLE,
+            AppNotification.title == title,
             AppNotification.created_at >= now - REMIND_EVERY,
         )
     )
     if recent:
         return health
-    details = "; ".join(health["reasons"])
-    extra = []
-    if health["waiting_events"]:
-        extra.append(f"ждут отправки: {health['waiting_events']}")
-    if health["error_events"]:
-        extra.append(f"с ошибкой подготовки: {health['error_events']}")
     await create_admin_notifications(
         session,
-        title=STALL_TITLE,
-        message=details + (". Документов " + ", ".join(extra) if extra else "") + ".",
-        level=AppNotificationLevel.ERROR,
+        title=title,
+        message=" ".join(detail.rstrip(".") + "." for detail in details),
+        level=level,
         link=STALL_LINK,
     )
     health["notified"] = True

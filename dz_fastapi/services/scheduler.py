@@ -684,7 +684,10 @@ async def process_one_c_enterprise_handshake_task(app: FastAPI):
         async with app.state.session_factory() as session:
             health = await notify_exchange_stall(session)
             if health["notified"]:
-                logger.warning("EnterpriseData exchange is stalled: %s", health["reasons"])
+                logger.warning(
+                    "EnterpriseData exchange health: %s",
+                    health["reasons"] + health["warnings"],
+                )
     except Exception:
         logger.exception("EnterpriseData stall check failed")
 
