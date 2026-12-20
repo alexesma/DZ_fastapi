@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from dz_fastapi.api.deps import get_current_user
+from dz_fastapi.api.ozon import account_id as ozon_account_id
+from dz_fastapi.api.ozon import download_label
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart
@@ -45,6 +47,7 @@ from dz_fastapi.services.customer_order_stock_switch import (
 )
 from dz_fastapi.services.dispatch_calendar import DispatchCalendar, dispatch_plan
 from dz_fastapi.services.marking_code_parse import parse_marking_code
+from dz_fastapi.services.ozon_batch import batch_list, batch_scan
 from dz_fastapi.services.scan_codes import find_autoparts
 from dz_fastapi.services.shipment_marking_scan import (
     ShipmentMarkingScanError,
@@ -784,3 +787,33 @@ async def confirm_own_stock(
             await session.rollback()
             errors.append(order_id)
     return {"quantity": quantity, "order_ids": orders, "response_errors": errors}
+
+
+# Сводный отбор Ozon доступен сотруднику склада, а не только администратору.
+@router.get("/ozon-batch")
+async def get_ozon_batch(session: AsyncSession = Depends(get_session)):
+    return await batch_list(session, ozon_account_id())
+
+
+class OzonScan(BaseModel):
+    code: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/ozon-batch/scan")
+async def scan_ozon_batch(
+    payload: OzonScan,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    try:
+        result = await batch_scan(session, ozon_account_id(), payload.code, user.id)
+        await session.commit()
+        return result
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/ozon-batch/{number}/label")
+async def ozon_batch_label(number: str, session: AsyncSession = Depends(get_session)):
+    return await download_label(number, box_id=None, session=session)

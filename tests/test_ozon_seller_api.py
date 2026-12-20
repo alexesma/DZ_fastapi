@@ -2574,3 +2574,62 @@ def test_ozon_deductions_estimate_payout_range():
     result = ozon_deductions("1000", tariff)
     assert (result["commission"], result["payout_min"], result["payout_max"]) == (200, 675, 725)
     assert ozon_deductions("1000", None)["payout_max"] is None
+
+
+async def test_ozon_batch_scan_picks_and_packs_oldest_posting(
+    async_client,
+    ozon_mock,
+    test_session,
+    created_customers,
+    created_autopart,
+    created_storage,
+):
+    test_session.add(User(id=1, email="ozon-batch-scan@example.com", password_hash="test"))
+    warehouse = Warehouse(name="FBS batch")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(StockByLocation(
+        autopart_id=created_autopart.id, storage_location_id=created_storage.id, quantity=5,
+    ))
+    created_autopart.barcode = "BATCH-CODE"
+    await test_session.commit()
+    postings = [
+        {
+            "posting_number": number, "status": "awaiting_deliver", "shipment_date": date_,
+            "products": [{"offer_id": "P", "sku": 99, "quantity": 1, "price": "120",
+                          "currency_code": "RUB"}],
+        }
+        for number, date_ in (("LATE", "2026-12-25T10:00:00Z"), ("SOON", "2026-12-21T10:00:00Z"))
+    ]
+
+    def handler(path, payload):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        assert path == "/v4/posting/fbs/list"
+        return httpx.Response(200, json={"postings": postings, "has_next": False})
+
+    ozon_mock(handler)
+    for dataset in ("fbs", "products"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (await async_client.put(
+        "/ozon/offers/P", json={"autopart_id": created_autopart.id, "vat_rate": "22.00"},
+    )).status_code == 200
+    params = {"customer_id": created_customers[0].id, "warehouse_id": warehouse.id}
+    for number in ("LATE", "SOON"):
+        response = await async_client.post(f"/ozon/fbs/{number}/import", json=params)
+        assert response.status_code == 200, response.text
+
+    root = "/customer-orders/assembly/ozon-batch"
+    batch = (await async_client.get(root)).json()
+    assert (batch["items"][0]["total"], batch["items"][0]["picked"]) == (2, 0)
+
+    for number, left in (("SOON", 1), ("LATE", 0)):
+        response = await async_client.post(f"{root}/scan", json={"code": "BATCH-CODE"})
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "posting_number": number, "complete": True, "packed": True, "warning": None,
+        }
+        assert sum(row["total"] for row in (await async_client.get(root)).json()["items"]) == left
+    again = await async_client.post(f"{root}/scan", json={"code": "BATCH-CODE"})
+    assert again.status_code == 409
