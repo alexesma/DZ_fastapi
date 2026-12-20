@@ -43,7 +43,7 @@ from dz_fastapi.models.user import User
 from dz_fastapi.services.ozon_auto_stock import (
     incoming_price,
     invalidate_stock_publication,
-    part_available,
+    stock_donor,
     stock_source,
 )
 from dz_fastapi.services.ozon_automation import auto_fbs_ready
@@ -1002,6 +1002,41 @@ async def load_current_prices(session: AsyncSession = Depends(get_session)):
     return result
 
 
+async def donor_prices(session, rows):
+    """Оптовую цену берём у детали, чей остаток предлагаем за эту карточку."""
+    warehouse_id = settings.ozon_fbs_warehouse_id
+    result = []
+    for brand, offer, name, stock, price, local, autopart_id in rows:
+        if autopart_id is not None and warehouse_id:
+            donor_id, _ = await stock_donor(session, autopart_id, warehouse_id)
+            if donor_id != autopart_id:
+                price = await session.scalar(
+                    select(AutoPart.wholesale_price).where(AutoPart.id == donor_id)
+                )
+        result.append((brand, offer, name, stock, price, local))
+    return result
+
+
+@router.get("/stock-donor")
+async def get_stock_donor(
+    autopart_id: int = Query(gt=0), session: AsyncSession = Depends(get_session),
+):
+    account_id()
+    warehouse_id = settings.ozon_fbs_warehouse_id
+    donor_id, free = autopart_id, None
+    if warehouse_id:
+        donor_id, free = await stock_donor(session, autopart_id, warehouse_id)
+    part = (await session.execute(
+        select(
+            AutoPart.id, AutoPart.oem_number, Brand.name.label("brand"),
+            AutoPart.retail_price, AutoPart.wholesale_price,
+        ).join(Brand, Brand.id == AutoPart.brand_id).where(AutoPart.id == donor_id)
+    )).mappings().first()
+    if part is None:
+        raise HTTPException(404, "Карточка не найдена")
+    return {**part, "free": free}
+
+
 @router.get("/prices/excel")
 async def export_ozon_prices_excel(session: AsyncSession = Depends(get_session)):
     account = account_id()
@@ -1012,7 +1047,7 @@ async def export_ozon_prices_excel(session: AsyncSession = Depends(get_session))
             func.coalesce(AutoPart.name, OzonRecord.payload["name"].as_string()),
             case((stock.c.fbs_present.is_not(None),
                   func.greatest(stock.c.fbs_present - stock.c.fbs_reserved, 0))),
-            AutoPart.wholesale_price, OzonRecord.local_price,
+            AutoPart.wholesale_price, OzonRecord.local_price, AutoPart.id,
         )
         .select_from(OzonRecord)
         .outerjoin(OzonOfferLink, (OzonOfferLink.account_id == OzonRecord.account_id)
@@ -1023,7 +1058,7 @@ async def export_ozon_prices_excel(session: AsyncSession = Depends(get_session))
         .where(*scope(account, Dataset.PRODUCTS))
         .order_by(Brand.name.nulls_last(), OzonRecord.external_id)
     )).all()
-    content = await asyncio.to_thread(build_price_workbook, rows)
+    content = await asyncio.to_thread(build_price_workbook, await donor_prices(session, rows))
     return Response(
         content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": 'attachment; filename="ozon-products.xlsx"'},
@@ -2334,7 +2369,9 @@ async def get_kit(autopart_id: int, session: AsyncSession = Depends(get_session)
     components = []
     for part_id, quantity in rows:
         part = parts.get(part_id)
-        free = await part_available(session, part_id, warehouse_id) if warehouse_id else None
+        free = (
+            (await stock_donor(session, part_id, warehouse_id))[1] if warehouse_id else None
+        )
         components.append(
             {
                 "autopart_id": part_id,

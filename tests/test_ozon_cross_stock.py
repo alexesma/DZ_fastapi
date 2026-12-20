@@ -1,0 +1,60 @@
+"""Остаток Ozon берётся у кросса с наибольшим свободным количеством."""
+
+from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.cross import AutoPartCross
+from dz_fastapi.models.inventory import StockByLocation, Warehouse
+from dz_fastapi.services import ozon_auto_stock
+
+
+async def test_stock_donor_picks_the_cross_with_most_stock(monkeypatch):
+    stock = {1: None, 2: 58, 3: 4}
+
+    async def group(session, autopart_id):
+        return [1, 2, 3]
+
+    async def free(session, autopart_id, warehouse_id):
+        return stock[autopart_id]
+
+    monkeypatch.setattr(ozon_auto_stock, "cross_group", group)
+    monkeypatch.setattr(ozon_auto_stock, "part_available", free)
+
+    assert await ozon_auto_stock.stock_donor(None, 1, 1) == (2, 58)
+
+    stock.update({1: 58})
+    assert await ozon_auto_stock.stock_donor(None, 1, 1) == (1, 58)
+
+    stock.update({1: None, 2: None, 3: None})
+    assert await ozon_auto_stock.stock_donor(None, 1, 1) == (1, None)
+
+
+async def test_stock_of_a_cross_is_offered_for_the_linked_card(
+    test_session, created_autopart, created_storage
+):
+    warehouse = Warehouse(name="FBS cross")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    cross = AutoPart(
+        brand_id=created_autopart.brand_id, oem_number="DZCROSS1", name="Кросс"
+    )
+    test_session.add(cross)
+    await test_session.flush()
+    test_session.add_all([
+        AutoPartCross(
+            source_autopart_id=created_autopart.id,
+            cross_brand_id=cross.brand_id,
+            cross_oem_number=cross.oem_number,
+            cross_autopart_id=cross.id,
+            is_bidirectional=True,
+        ),
+        StockByLocation(
+            autopart_id=cross.id, storage_location_id=created_storage.id, quantity=58
+        ),
+    ])
+    await test_session.commit()
+
+    donor = await ozon_auto_stock.stock_donor(
+        test_session, created_autopart.id, warehouse.id
+    )
+
+    assert donor == (cross.id, 58)

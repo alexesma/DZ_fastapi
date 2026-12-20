@@ -18,7 +18,13 @@ from dz_fastapi.models.inventory import (
     StockReserve,
     Warehouse,
 )
-from dz_fastapi.models.ozon import OzonFulfillment, OzonOfferLink, OzonRecord, OzonStockConfig
+from dz_fastapi.models.ozon import (
+    AutoPartKitComponent,
+    OzonFulfillment,
+    OzonOfferLink,
+    OzonRecord,
+    OzonStockConfig,
+)
 from dz_fastapi.models.partner import (
     STOCK_ORDER_STATUS,
     CustomerOrder,
@@ -30,6 +36,7 @@ from dz_fastapi.models.partner import (
     StockOrderItem,
     SupplierReceiptItem,
 )
+from dz_fastapi.services.crosses import resolve_bidirectional_cross_component_ids
 from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset, OzonError
 from dz_fastapi.services.ozon_sync import OzonBusy, lock, open_seller, scope
@@ -85,6 +92,35 @@ async def incoming_price(session, config_id):
     return config, latest, "Новый прайс ожидает проверки" if review is not None else None
 
 
+async def cross_group(session, autopart_id: int) -> list[int]:
+    """Карточка и её кроссы, первой — сама карточка. Комплекты не берём."""
+    ids = await resolve_bidirectional_cross_component_ids(
+        session, seed_autopart_ids=[autopart_id]
+    )
+    others = ids - {autopart_id}
+    if others:
+        others -= set(await session.scalars(
+            select(AutoPartKitComponent.kit_autopart_id).where(
+                AutoPartKitComponent.kit_autopart_id.in_(others)
+            )
+        ))
+    return [autopart_id, *sorted(others)]
+
+
+async def stock_donor(session, autopart_id: int, warehouse_id: int) -> tuple[int, int | None]:
+    """Чей остаток предлагаем за эту карточку: кросс с наибольшим свободным.
+
+    Остатки не складываются: отгружается одна конкретная деталь, и её же
+    цены показываем. При равенстве остаётся сама карточка.
+    """
+    best_id, best = autopart_id, None
+    for part_id in await cross_group(session, autopart_id):
+        free = await part_available(session, part_id, warehouse_id)
+        if free is not None and (best is None or free > best):
+            best_id, best = part_id, free
+    return best_id, best
+
+
 async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand_aliases, kit=()):
     from dz_fastapi.services.process import (
         _apply_provider_mailing_brand_whitelist,
@@ -92,6 +128,7 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
     )
 
     parts = kit or [(autopart_id, 1)]
+    groups = {part_id: await cross_group(session, part_id) for part_id, _ in parts}
     association = PriceListAutoPartAssociation
     rows = (await session.execute(select(
         association.autopart_id, association.quantity, association.price,
@@ -100,7 +137,9 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         .join(Brand, Brand.id == AutoPart.brand_id)
         .where(
             association.pricelist_id == pricelist_id,
-            association.autopart_id.in_([part_id for part_id, _ in parts]),
+            association.autopart_id.in_(
+                [member for group in groups.values() for member in group]
+            ),
         ))).mappings().all()
     if not rows:
         return 0
@@ -113,9 +152,13 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
     quantities = dict(zip(allowed["autopart_id"], allowed["quantity"], strict=True))
     available = []
     for part_id, per_kit in parts:
-        quantity = int(quantities.get(part_id, 0))
-        pending = await pending_stock_order_quantity(session, part_id)
-        available.append(max(0, quantity - pending - settings.ozon_stock_buffer) // per_kit)
+        best = 0
+        for member in groups[part_id]:
+            if member not in quantities:
+                continue
+            pending = await pending_stock_order_quantity(session, member)
+            best = max(best, int(quantities[member]) - pending - settings.ozon_stock_buffer)
+        available.append(max(0, best) // per_kit)
     return min(2**31 - 1, *available)
 
 
@@ -123,13 +166,13 @@ async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> in
     kit = await kit_components(session, autopart_id)
     if kit:
         return await warehouse_kit_stock(session, kit, warehouse_id)
-    return await part_available(session, autopart_id, warehouse_id)
+    return (await stock_donor(session, autopart_id, warehouse_id))[1]
 
 
 async def warehouse_kit_stock(session, kit, warehouse_id):
     counts = []
     for part_id, per_kit in kit:
-        free = await part_available(session, part_id, warehouse_id)
+        _, free = await stock_donor(session, part_id, warehouse_id)
         counts.append((free or 0) // per_kit)
     return min(counts)
 
@@ -293,10 +336,8 @@ async def publish_ozon_stock(app, account: str) -> None:
                     stock = 0 if source_error else await incoming_price_stock(
                         session, config, latest.id, row.autopart_id, brand_aliases, kit,
                     )
-                elif kit:
-                    stock = await warehouse_kit_stock(session, kit, warehouse_id)
                 else:
-                    stock = await part_available(session, row.autopart_id, warehouse_id)
+                    stock = await available_for_ozon(session, row.autopart_id, warehouse_id)
                 if stock is None:
                     raise ValueError("По товару нет учётного остатка на складе DragonZap")
                 if (row.published_warehouse_id, row.published_stock) != (remote_id, stock):

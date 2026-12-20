@@ -6,6 +6,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from dz_fastapi.core.config import settings
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.inventory import (
@@ -46,6 +47,7 @@ from dz_fastapi.services.customer_assembly import (
     validate_assembly_packing,
 )
 from dz_fastapi.services.marking_code_parse import fix_russian_layout, parse_marking_code
+from dz_fastapi.services.ozon_auto_stock import stock_donor
 from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset
 
@@ -176,14 +178,21 @@ async def import_posting(
             parts = kit
         units = sum(per_kit for _, per_kit in parts)
         for position, (part_id, per_kit) in enumerate(parts):
-            part = await session.scalar(
-                select(AutoPart)
-                .options(selectinload(AutoPart.brand))
-                .where(AutoPart.id == part_id)
-            )
             line_qty = qty * per_kit
             if line_qty > 2**31 - 1:
                 raise ValueError("Заказ содержит неподдерживаемое количество")
+            # Ozon мог получить остаток кросса — тогда его и отгружаем.
+            donor_id, free = await stock_donor(session, part_id, warehouse.id)
+            if free is None or free + settings.ozon_stock_buffer < line_qty:
+                donor_id = part_id
+            part, shipped = [
+                await session.scalar(
+                    select(AutoPart)
+                    .options(selectinload(AutoPart.brand))
+                    .where(AutoPart.id == wanted)
+                )
+                for wanted in (part_id, donor_id)
+            ]
             payload = {"ozon_sku": str(sku), "offer_id": offer, "vat": str(mapping.vat_rate)}
             if kit:
                 # Комплект раскрыт в детали: цена комплекта делится поровну на штуки.
@@ -193,13 +202,13 @@ async def import_posting(
                 row_index=len(order.items) + 1,
                 external_order_item_id=str(len(order.items) + 1),
                 external_offer_id=offer[:128],
-                autopart_id=part.id,
+                autopart_id=shipped.id,
                 oem=part.oem_number,
                 brand=part.brand.name,
                 name=part.name,
-                actual_oem=part.oem_number,
-                actual_brand=part.brand.name,
-                actual_name=part.name,
+                actual_oem=shipped.oem_number,
+                actual_brand=shipped.brand.name,
+                actual_name=shipped.name,
                 requested_qty=line_qty,
                 ship_qty=line_qty,
                 reject_qty=0,
@@ -210,7 +219,7 @@ async def import_posting(
             stock_order.items.append(
                 StockOrderItem(
                     customer_order_item=item,
-                    autopart_id=part.id,
+                    autopart_id=shipped.id,
                     quantity=line_qty,
                 )
             )
