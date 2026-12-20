@@ -11,6 +11,11 @@ from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.services.ozon_fulfillment import decimal_amount
 
 
+def payout_amount(value) -> Decimal:
+    """Сумма выплаты. Ozon пишет перечисление продавцу с минусом (списание с его баланса)."""
+    return decimal_amount(str(value).strip().removeprefix("-"))
+
+
 async def payout_plan(
     session: AsyncSession,
     record: OzonRecord,
@@ -28,7 +33,7 @@ async def payout_plan(
     )
     payments = record.payload.get("payments") or []
     keys = [
-        (payment.get("currency_code"), decimal_amount(payment.get("payment")))
+        (payment.get("currency_code"), payout_amount(payment.get("payment")))
         for payment in payments
     ]
     counts = Counter(keys)

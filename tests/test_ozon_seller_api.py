@@ -9,7 +9,7 @@ from openpyxl import load_workbook
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
-from dz_fastapi.api.ozon import daily_accruals
+from dz_fastapi.api.ozon import daily_accruals, ozon_deductions
 from dz_fastapi.core.config import settings
 from dz_fastapi.main import app
 from dz_fastapi.models.finance import BankAccount, BankStatement, BankTransaction, BankTxnDirection
@@ -2441,7 +2441,7 @@ async def test_payout_plan_blocks_ambiguity_and_exports_only_matches(
         synced_at=datetime.now(MOSCOW),
         payload={
             "payments": [
-                {"currency_code": "RUB", "payment": "123.45"},
+                {"currency_code": "RUB", "payment": "-123.45"},
                 {"currency_code": "RUB", "payment": "25"},
             ]
         },
@@ -2561,3 +2561,14 @@ async def test_warehouse_details_and_disabled_rename(async_client, ozon_mock, mo
     assert status.json()["status"] == "SUCCESS"
     methods = (await async_client.get("/ozon/delivery-methods?warehouse_id=25")).json()["items"]
     assert methods[0]["id"] == str(id_fbs) and methods[0]["warehouse_id"] == "25"
+
+
+def test_ozon_deductions_estimate_payout_range():
+    tariff = {"acquiring": 10, "commissions": {
+        "sales_percent_fbs": 20, "fbs_deliv_to_customer_amount": 25,
+        "fbs_first_mile_min_amount": 0, "fbs_first_mile_max_amount": 30,
+        "fbs_direct_flow_trans_min_amount": 40, "fbs_direct_flow_trans_max_amount": 60,
+    }}
+    result = ozon_deductions("1000", tariff)
+    assert (result["commission"], result["payout_min"], result["payout_max"]) == (200, 675, 725)
+    assert ozon_deductions("1000", None)["payout_max"] is None

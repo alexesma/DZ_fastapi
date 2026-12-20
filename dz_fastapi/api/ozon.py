@@ -53,7 +53,6 @@ from dz_fastapi.services.ozon_automation import auto_fbs_ready
 from dz_fastapi.services.ozon_catalog import build_item, draft, find_types
 from dz_fastapi.services.ozon_fulfillment import (
     create_return,
-    decimal_amount,
     get_fulfillment,
     get_record,
     get_shipment,
@@ -74,7 +73,7 @@ from dz_fastapi.services.ozon_operations import (
     refresh_split_fbs,
     workflow_data,
 )
-from dz_fastapi.services.ozon_payout import bank_exchange, payout_plan
+from dz_fastapi.services.ozon_payout import bank_exchange, payout_amount, payout_plan
 from dz_fastapi.services.ozon_price_workbook import (
     MAX_FILE_BYTES,
     build_price_workbook,
@@ -1166,6 +1165,73 @@ async def publish_prices(data: PricePublishRequest, session: AsyncSession = Depe
          else [{"message": "Ozon не вернул результат для артикула"}]}
         for offer in reviewed
     ]
+
+
+@router.get("/fbs/{number}/money")
+async def posting_money(number: str, session: AsyncSession = Depends(get_session)):
+    """Цена продажи, расчётные удержания Ozon и наша оптовая цена по отправлению."""
+    account = account_id()
+    record = await get_record(session, account, Dataset.FBS, number)
+    products = record.payload.get("products") or []
+    offers = [str(product.get("offer_id")) for product in products if product.get("offer_id")]
+    if not offers:
+        return {"items": []}
+    with translate_ozon_errors():
+        async with open_seller(account) as client:
+            tariffs = {row.get("offer_id"): row for row in await client.product_prices(offers)}
+    links = dict((await session.execute(
+        select(OzonOfferLink.offer_id, OzonOfferLink.autopart_id).where(
+            OzonOfferLink.account_id == account, OzonOfferLink.offer_id.in_(offers),
+        )
+    )).all())
+    items = []
+    for product in products:
+        offer = product.get("offer_id")
+        price = product.get("price")
+        currency = product.get("currency_code")
+        if isinstance(price, dict):
+            price, currency = price.get("amount"), price.get("currency") or currency
+        our = await own_price(session, links[offer]) if offer in links else None
+        items.append({
+            "offer_id": offer,
+            "name": product.get("name"),
+            "quantity": product.get("quantity"),
+            "price": price,
+            "currency_code": currency,
+            "our_price": our,
+            **ozon_deductions(price, tariffs.get(offer)),
+        })
+    return {"items": items}
+
+
+def ozon_deductions(price, tariff: dict | None) -> dict:
+    """Оценка на одну штуку по тарифам Ozon; фактические удержания видны в начислениях."""
+    commissions = (tariff or {}).get("commissions") or {}
+    percent = commissions.get("sales_percent_fbs")
+    if price is None or percent is None:
+        return {"commission_percent": None, "payout_min": None, "payout_max": None}
+
+    def money(value):
+        return Decimal(str(value or 0))
+
+    price = money(price)
+    commission = (price * money(percent) / 100).quantize(Decimal("0.01"))
+    fixed = money(commissions.get("fbs_deliv_to_customer_amount"))
+    acquiring = money(tariff.get("acquiring"))
+    logistics = [
+        fixed + money(commissions.get(f"fbs_first_mile_{edge}_amount"))
+        + money(commissions.get(f"fbs_direct_flow_trans_{edge}_amount"))
+        for edge in ("min", "max")
+    ]
+    return {
+        "commission_percent": float(percent),
+        "commission": float(commission),
+        "acquiring": float(acquiring),
+        "logistics_min": float(logistics[0]),
+        "logistics_max": float(logistics[1]),
+        "payout_min": float(price - commission - acquiring - logistics[1]),
+        "payout_max": float(price - commission - acquiring - logistics[0]),
+    }
 
 
 @router.get("/prices")
@@ -2690,7 +2756,7 @@ async def match_payout(
             or (
                 txn.counterparty_inn != data.payer_inn
                 or txn.currency != payment.get("currency_code")
-                or txn.amount != decimal_amount(payment.get("payment"))
+                or txn.amount != payout_amount(payment.get("payment"))
             )
         ):
             raise ValueError("Поступление должно совпадать с выплатой по ИНН, валюте и сумме")
@@ -2760,7 +2826,7 @@ async def payout_candidates(
                     BankTransaction.direction == BankTxnDirection.INCOMING,
                     BankTransaction.counterparty_inn == payer_inn,
                     BankTransaction.currency == payment.get("currency_code"),
-                    BankTransaction.amount == decimal_amount(payment.get("payment")),
+                    BankTransaction.amount == payout_amount(payment.get("payment")),
                     ~select(OzonPayoutLink.id)
                     .where(OzonPayoutLink.transaction_id == BankTransaction.id)
                     .exists(),
@@ -2918,7 +2984,7 @@ async def payout_bank_export(
         if any(
             link.payment_index >= len(payments)
             or payments[link.payment_index] != link.payment_snapshot
-            or txn.amount != decimal_amount(link.payment_snapshot.get("payment"))
+            or txn.amount != payout_amount(link.payment_snapshot.get("payment"))
             for link, txn in rows
         ):
             raise ValueError(
