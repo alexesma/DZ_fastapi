@@ -39,6 +39,12 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.services.crosses import resolve_bidirectional_cross_component_ids
+from dz_fastapi.services.customer_order_closing import (
+    _REAL_SHIPMENT,
+    _shipped_by_item,
+    closing_deadline,
+    is_working_day,
+)
 from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset, OzonError
 from dz_fastapi.services.ozon_sync import OzonBusy, lock, open_seller, scope
@@ -64,9 +70,15 @@ async def stock_source(session, account: str) -> StockSource:
     return StockSource(config.mode, config.provider_config_id, frozenset(config.offer_ids))
 
 
-async def incoming_price(session, config_id):
-    from dz_fastapi.services.process import source_pricelist_business_age
+def business_days_since(day, today) -> int:
+    """Рабочих дней после даты прайса: праздники, как и выходные, не считаются."""
+    return sum(
+        is_working_day(day + timedelta(days=offset))
+        for offset in range(1, (today - day).days + 1)
+    )
 
+
+async def incoming_price(session, config_id):
     if config_id is None:
         return None, None, "Входящий прайс не выбран или удалён"
     config = await session.scalar(
@@ -82,7 +94,7 @@ async def incoming_price(session, config_id):
     if latest is None or latest.date is None:
         return config, latest, "У источника нет загруженного прайса с датой"
     now = now_moscow()
-    if (source_pricelist_business_age(latest.date, now.date()) > 1
+    if (business_days_since(latest.date, now.date()) > 1
             and not (config.stale_override_until and config.stale_override_until > now)):
         return config, latest, "Прайс устарел: больше одного рабочего дня"
     review = await session.scalar(select(ProviderPricelistReview.id).where(
@@ -220,7 +232,7 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         for member in groups[part_id]:
             if member not in quantities:
                 continue
-            pending = await pending_stock_order_quantity(session, member)
+            pending = await unshipped_quantity(session, member)
             free = max(0, int(quantities[member]) - pending - settings.ozon_stock_buffer)
             best = max(best, free)
             total += free
@@ -290,6 +302,49 @@ async def part_available(session, autopart_id: int, warehouse_id: int) -> int | 
     pending = await pending_stock_order_quantity(session, autopart_id)
     return min(
         2**31 - 1, max(0, physical - reserved - cross_dock - pending - settings.ozon_stock_buffer)
+    )
+
+
+async def unshipped_quantity(session, autopart_id: int, now: datetime | None = None) -> int:
+    """Сколько вычитать из входящего прайса: продано, но ещё не отгружено.
+
+    Отгруженное поставщик уже снял из прайса. Отправление Ozon держит товар,
+    пока ждёт отгрузки по статусу Ozon. Остальные заказы — до того же срока,
+    когда ставятся отказы (21:00 следующего рабочего дня), за вычетом
+    проведённых реализаций.
+    """
+    from dz_fastapi.services.ozon_fulfillment import AWAITING_STATUSES
+
+    now = now or now_moscow()
+    rows = (await session.execute(
+        select(
+            StockOrderItem.quantity, StockOrderItem.customer_order_item_id,
+            func.coalesce(CustomerOrder.received_at, StockOrder.created_at), OzonRecord.status,
+        )
+        .join(StockOrder, StockOrder.id == StockOrderItem.stock_order_id)
+        .outerjoin(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
+        .outerjoin(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+        .outerjoin(OzonFulfillment, OzonFulfillment.order_id == CustomerOrder.id)
+        .outerjoin(OzonRecord, OzonRecord.id == OzonFulfillment.record_id)
+        .where(
+            StockOrderItem.autopart_id == autopart_id,
+            StockOrderItem.supplier_receipt_item_id.is_(None),
+            StockOrder.status.in_((STOCK_ORDER_STATUS.NEW, STOCK_ORDER_STATUS.COMPLETED)),
+            CustomerOrder.deleted_at.is_(None),
+        )
+    )).all()
+    ozon, other, ordered = 0, 0, {}
+    for quantity, item_id, received_at, ozon_status in rows:
+        if ozon_status is not None:
+            ozon += quantity if ozon_status in AWAITING_STATUSES else 0
+        elif now < closing_deadline(received_at):
+            if item_id is None:
+                other += quantity
+            else:
+                ordered[item_id] = ordered.get(item_id, 0) + quantity
+    shipped = await _shipped_by_item(session, list(ordered), _REAL_SHIPMENT)
+    return ozon + other + sum(
+        max(0, quantity - shipped.get(item_id, 0)) for item_id, quantity in ordered.items()
     )
 
 
