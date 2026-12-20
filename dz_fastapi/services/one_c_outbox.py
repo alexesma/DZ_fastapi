@@ -14,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.autopart import AutoPart, preprocess_oem_number
+from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.inventory import (
     ProductionWave,
     ProductionWaveAllocation,
@@ -37,6 +38,7 @@ from dz_fastapi.models.one_c import (
     OneCExchangeEventStatus,
 )
 from dz_fastapi.models.partner import (
+    CUSTOMER_ORDER_ITEM_STATUS,
     CustomerOrder,
     CustomerOrderItem,
     SupplierOrder,
@@ -85,6 +87,56 @@ def _item_autopart_payload(autopart: Optional[AutoPart]) -> dict[str, Any]:
         "name": getattr(autopart, "name", None),
         "barcode": getattr(autopart, "barcode", None),
     }
+
+
+async def resolve_snapshot_nomenclature(session: AsyncSession, payload: dict) -> dict:
+    """Resolve missing catalogue references for export without moving stock."""
+    from dz_fastapi.api.validators import normalize_brand_name
+    from dz_fastapi.services.customer_orders import _canonicalize_brand_key, _load_brand_alias_map
+
+    missing = [
+        item for item in payload.get("items") or []
+        if not (item.get("autopart") or {}).get("autopart_id")
+        and item.get("oem") and item.get("brand")
+    ]
+    if not missing:
+        return payload
+    oems = {preprocess_oem_number(item["oem"]) for item in missing}
+    rows = (await session.execute(
+        select(
+            AutoPart.id, AutoPart.oem_number, AutoPart.name, AutoPart.barcode,
+            Brand.name.label("brand"),
+        )
+        .join(Brand, Brand.id == AutoPart.brand_id)
+        .where(AutoPart.oem_number.in_(oems))
+    )).all()
+    if not rows:
+        return payload
+    rows_by_oem: dict[str, list[Any]] = {}
+    for row in rows:
+        rows_by_oem.setdefault(row.oem_number, []).append(row)
+    aliases = None
+    for item in missing:
+        oem = preprocess_oem_number(item["oem"])
+        brand = normalize_brand_name(item["brand"])
+        candidates = rows_by_oem.get(oem, [])
+        exact = [row for row in candidates if normalize_brand_name(row.brand) == brand]
+        if not exact and candidates:
+            if aliases is None:
+                aliases = await _load_brand_alias_map(session)
+            canonical = _canonicalize_brand_key(brand, aliases)
+            exact = [
+                row for row in candidates
+                if _canonicalize_brand_key(row.brand, aliases) == canonical
+            ]
+        if len(exact) != 1:
+            continue
+        row = exact[0]
+        item["autopart"] = {
+            "autopart_id": row.id, "oem": row.oem_number, "brand": row.brand,
+            "name": row.name, "barcode": row.barcode,
+        }
+    return payload
 
 
 async def build_shipment_snapshot(
@@ -316,6 +368,8 @@ async def build_receipt_snapshot(
 async def build_customer_order_snapshot(
     session: AsyncSession,
     order_id: int,
+    *,
+    accepted_only: bool = False,
 ) -> dict[str, Any]:
     order = (
         await session.execute(
@@ -332,6 +386,38 @@ async def build_customer_order_snapshot(
     if order is None:
         raise LookupError("Заказ клиента не найден")
     customer = order.customer
+    items = []
+    fully_rejected = any(int(item.requested_qty or 0) > 0 for item in order.items)
+    for item in order.items:
+        requested = max(int(item.requested_qty or 0), 0)
+        accepted = 0
+        if item.status in {
+            CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK, CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER,
+        }:
+            accepted = (
+                int(item.ship_qty) if item.ship_qty is not None
+                else requested - int(item.reject_qty or 0)
+            )
+            accepted = max(0, min(requested, accepted))
+        if requested and item.status != CUSTOMER_ORDER_ITEM_STATUS.REJECTED and (
+            accepted or int(item.reject_qty or 0) < requested
+        ):
+            fully_rejected = False
+        quantity = accepted if accepted_only else requested
+        if not quantity:
+            continue
+        items.append({
+            "item_id": item.id,
+            "autopart": _item_autopart_payload(item.autopart),
+            "oem": item.actual_oem or item.oem,
+            "brand": item.actual_brand or item.brand,
+            "name": item.actual_name or item.name,
+            "quantity": quantity,
+            "requested_qty": requested,
+            "price": _value(item.requested_price),
+            "requested_price": _value(item.requested_price),
+            "vat_rate": "22",
+        })
     return {
         "document_id": order.id,
         "document_number": order.order_number or f"DZ-CO-{order.id}",
@@ -345,22 +431,8 @@ async def build_customer_order_snapshot(
             "kpp": getattr(customer, "kpp", None),
         },
         "warehouse": None,
-        "items": [
-            {
-                "item_id": item.id,
-                "autopart": _item_autopart_payload(item.autopart),
-                "oem": item.actual_oem or item.oem,
-                "brand": item.actual_brand or item.brand,
-                "name": item.actual_name or item.name,
-                "quantity": int(item.requested_qty or 0),
-                "requested_qty": int(item.requested_qty or 0),
-                "price": _value(item.requested_price),
-                "requested_price": _value(item.requested_price),
-                "vat_rate": "22",
-            }
-            for item in (order.items or [])
-            if int(item.requested_qty or 0) > 0
-        ],
+        "items": items,
+        **({"fully_rejected": fully_rejected} if accepted_only else {}),
     }
 
 

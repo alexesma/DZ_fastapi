@@ -10,6 +10,7 @@ from dz_fastapi.api.one_c import (
     _payload_for_enterprise_data,
     enterprise_data_prepare_receipt,
     enterprise_data_send,
+    list_one_c_events,
 )
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import (
@@ -41,6 +42,29 @@ from dz_fastapi.services.one_c_outbox import (
     get_or_create_delivery_batch,
     retry_one_c_event,
 )
+
+
+@pytest.mark.asyncio
+async def test_error_journal_paginates_and_excludes_quarantined_events(test_session):
+    rows = [
+        OneCExchangeEvent(
+            entity_type="shipment", entity_id=index, event_type="posted",
+            idempotency_key=f"journal-error:{index}", payload={},
+            ed_last_error="Нет договора",
+            ed_excluded_at=now_moscow() if index == 3 else None,
+        )
+        for index in range(1, 4)
+    ]
+    test_session.add_all(rows)
+    await test_session.commit()
+    result = await list_one_c_events(
+        event_status=None, entity_type="shipment", enterprise_error=True,
+        enterprise_excluded=False, limit=1, offset=1, error_category="contract",
+        session=test_session, _=None,
+    )
+    assert result["total"] == 2
+    assert len(result["items"]) == 1
+    assert result["items"][0]["id"] == rows[0].id
 
 
 @pytest.mark.asyncio

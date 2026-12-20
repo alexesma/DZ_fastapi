@@ -11,9 +11,11 @@ from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import StockLot
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent, OneCExchangeEventStatus
 from dz_fastapi.models.partner import (
+    CUSTOMER_ORDER_ITEM_STATUS,
     CUSTOMER_ORDER_STATUS,
     ClientContract,
     CustomerOrder,
+    CustomerOrderItem,
     Provider,
     SupplierOrder,
     SupplierOrderItem,
@@ -22,7 +24,12 @@ from dz_fastapi.models.partner import (
 )
 from dz_fastapi.services import one_c_enterprise_dispatch as dispatch
 from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS
-from dz_fastapi.services.one_c_outbox import CHANNEL_JSON, get_or_create_delivery_batch
+from dz_fastapi.services.one_c_outbox import (
+    CHANNEL_JSON,
+    build_customer_order_snapshot,
+    get_or_create_delivery_batch,
+    resolve_snapshot_nomenclature,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -595,6 +602,93 @@ async def test_order_payload_uses_customer_contract_added_after_enqueue(
 
     assert payload["customer"]["one_c_contract"]["number"] == "17"
     assert "one_c_contract" not in event.payload["customer"]
+
+
+@pytest.mark.asyncio
+async def test_enterprise_customer_order_excludes_refusals_and_uses_main_contract(
+    test_session, created_customers, created_autopart,
+):
+    customer = created_customers[0]
+    contract = ClientContract(
+        client_id=customer.id, role="customer", number="MAIN", is_main=True, is_active=True,
+    )
+    order = CustomerOrder(customer_id=customer.id, status=CUSTOMER_ORDER_STATUS.PROCESSED)
+    test_session.add_all([contract, order])
+    await test_session.flush()
+    test_session.add_all([
+        CustomerOrderItem(
+            order_id=order.id, oem=created_autopart.oem_number, brand="TEST BRAND",
+            autopart_id=created_autopart.id, requested_qty=5, ship_qty=2, reject_qty=3,
+            requested_price=Decimal("100"), status=CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
+        ),
+        CustomerOrderItem(
+            order_id=order.id, oem="UNKNOWN", brand="TEST BRAND", requested_qty=3,
+            ship_qty=0, reject_qty=3, status=CUSTOMER_ORDER_ITEM_STATUS.REJECTED,
+        ),
+    ])
+    await test_session.flush()
+    event = _event(order.id)
+    event.entity_type = "customer_order"
+    event.payload = await build_customer_order_snapshot(test_session, order.id)
+    payload = await dispatch.current_event_payload(test_session, event)
+    assert len(event.payload["items"]) == 2
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["quantity"] == 2
+    assert payload["items"][0]["requested_qty"] == 5
+    assert payload["customer"]["one_c_contract"]["number"] == "MAIN"
+    assert customer.one_c_contract_number is None
+
+
+@pytest.mark.asyncio
+async def test_recheck_excludes_fully_rejected_never_sent_order(
+    test_session, created_customers, monkeypatch,
+):
+    order = CustomerOrder(
+        customer_id=created_customers[0].id, status=CUSTOMER_ORDER_STATUS.PROCESSED,
+    )
+    test_session.add(order)
+    await test_session.flush()
+    test_session.add(CustomerOrderItem(
+        order_id=order.id, oem="NOOFFER", brand="TEST BRAND", requested_qty=3,
+        reject_qty=3, ship_qty=0, status=CUSTOMER_ORDER_ITEM_STATUS.REJECTED,
+    ))
+    await test_session.flush()
+    event = _event(order.id)
+    event.entity_type = "customer_order"
+    event.payload = await build_customer_order_snapshot(test_session, order.id)
+    event.ed_last_error = "Нет номенклатуры"
+    test_session.add(event)
+    await test_session.flush()
+
+    async def company(*args):
+        return {"short_name": "Company"}
+
+    monkeypatch.setattr(dispatch, "_company", company)
+    preview = await dispatch.recheck_enterprise_preparation_errors(test_session)
+    assert preview["excluded"] == 1
+    assert event.ed_excluded_at is None and event.ed_last_error
+    applied = await dispatch.recheck_enterprise_preparation_errors(test_session, apply=True)
+    assert applied["excluded"] == 1
+    assert event.ed_excluded_at is not None
+    assert event.ed_last_error is None
+    assert event.ed_exclusion_reason == dispatch.FULLY_REJECTED_ORDER_REASON
+    assert len(event.payload["items"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_receipt_nomenclature_can_be_resolved_without_changing_stock(
+    test_session, created_autopart, created_brand,
+):
+    payload = {"items": [
+        {"item_id": 1, "oem": created_autopart.oem_number, "brand": created_brand.name,
+         "autopart": {"autopart_id": None}, "quantity": 2},
+        {"item_id": 2, "oem": created_autopart.oem_number, "brand": "UNRELATED BRAND",
+         "autopart": {"autopart_id": None}, "quantity": 1},
+    ]}
+    resolved = await resolve_snapshot_nomenclature(test_session, payload)
+    assert resolved["items"][0]["autopart"]["autopart_id"] == created_autopart.id
+    assert resolved["items"][1]["autopart"]["autopart_id"] is None
+    assert not (await test_session.scalars(select(StockLot))).all()
 
 
 @pytest.mark.asyncio
