@@ -75,6 +75,7 @@ from dz_fastapi.services.one_c_outbox import (
     build_supplier_order_snapshot,
     enqueue_one_c_event,
     event_can_be_rebuilt,
+    resolve_snapshot_nomenclature,
 )
 from dz_fastapi.services.one_c_production_dependencies import (
     outstanding_production_dependencies,
@@ -91,6 +92,37 @@ ACTIVATION_MODES = {"new", "resume", "history"}
 
 PLACEHOLDER_CONTRACT_PREFIX = "ТЕСТОВЫЙ договор DragonZap — заменить"
 PLACEHOLDER_CONTRACT_DATE = date(2020, 1, 1)
+FULLY_REJECTED_ORDER_REASON = "Все позиции заказа отклонены; к исполнению ничего не принято"
+
+
+class FullyRejectedOrder(ValueError):
+    """A rejected order has no accounting document to export."""
+
+
+async def customer_contract_data(session: AsyncSession, customer: Customer) -> dict:
+    data = {
+        "name": customer.one_c_contract_name,
+        "number": customer.one_c_contract_number,
+        "date": customer.one_c_contract_date,
+        "guid": customer.one_c_contract_guid,
+    }
+    if data["guid"] or data["name"] or data["number"]:
+        return data
+    contracts = (await session.scalars(
+        select(ClientContract).where(
+            ClientContract.client_id == customer.id, ClientContract.role == "customer",
+            ClientContract.is_active.is_(True), ClientContract.is_main.is_(True),
+        ).limit(2)
+    )).all()
+    if len(contracts) != 1:
+        return data
+    contract = contracts[0]
+    return {
+        "name": contract.name or contract.label,
+        "number": contract.number,
+        "date": contract.contract_date,
+        "guid": contract.one_c_guid,
+    }
 
 
 def has_one_c_contract(provider: Provider) -> bool:
@@ -358,12 +390,7 @@ async def _shipment_payload(
     party = dict(payload.get("customer") or {})
     customer = await session.get(Customer, party.get("id")) if party.get("id") else None
     if customer is not None:
-        party["one_c_contract"] = {
-            "name": customer.one_c_contract_name,
-            "number": customer.one_c_contract_number,
-            "date": customer.one_c_contract_date,
-            "guid": customer.one_c_contract_guid,
-        }
+        party["one_c_contract"] = await customer_contract_data(session, customer)
         payload["customer"] = party
     # На заказ ссылаемся, только если он уже ушёл в УНФ: иначе документ
     # сослался бы на объект, которого там нет.
@@ -456,6 +483,7 @@ async def _current_payload(
             await ensure_posted_receipt_stock(session, receipt_id=int(receipt.id))
             await session.flush()
         current = await build_receipt_snapshot(session, int(receipt.id))
+        current = await resolve_snapshot_nomenclature(session, current)
         return {
             **current,
             "provider": {
@@ -476,7 +504,7 @@ async def _current_payload(
         if event.event_type == EVENT_CANCELLED:
             return event.payload
         order = await session.get(CustomerOrder, event.entity_id)
-        if order is None or order.status not in {
+        if order is None or order.deleted_at is not None or order.status not in {
             CUSTOMER_ORDER_STATUS.PROCESSED,
             CUSTOMER_ORDER_STATUS.SENT,
         }:
@@ -484,22 +512,19 @@ async def _current_payload(
         customer = await session.get(Customer, order.customer_id)
         if customer is None:
             raise ValueError(f"Покупатель заказа №{order.id} не найден")
-        if not (
-            customer.one_c_contract_guid
-            or customer.one_c_contract_name
-            or customer.one_c_contract_number
-        ):
+        current = await build_customer_order_snapshot(session, order.id, accepted_only=True)
+        if current["fully_rejected"]:
+            raise FullyRejectedOrder(FULLY_REJECTED_ORDER_REASON)
+        current = await resolve_snapshot_nomenclature(session, current)
+        contract = await customer_contract_data(session, customer)
+        if not (contract["guid"] or contract["name"] or contract["number"]):
             raise ValueError(f"У покупателя заказа №{order.id} не задан основной договор для УНФ")
         return {
             **event.payload,
+            "items": current.get("items") or [],
             "customer": {
-                **event.payload["customer"],
-                "one_c_contract": {
-                    "name": customer.one_c_contract_name,
-                    "number": customer.one_c_contract_number,
-                    "date": customer.one_c_contract_date,
-                    "guid": customer.one_c_contract_guid,
-                },
+                **current["customer"],
+                "one_c_contract": contract,
             },
         }
     if event.entity_type == ENTITY_SUPPLIER_ORDER:
@@ -580,6 +605,74 @@ async def current_event_payload(
         event,
         repair_receipt=repair_receipt,
     )
+
+
+async def recheck_enterprise_preparation_errors(
+    session: AsyncSession, *, after_id: int = 0, limit: int = 50, apply: bool = False,
+) -> dict[str, Any]:
+    """Revalidate only previously blocked and never sent documents."""
+    events = (await session.scalars(
+        select(OneCExchangeEvent)
+        .where(
+            OneCExchangeEvent.id > after_id,
+            OneCExchangeEvent.entity_type.in_((ENTITY_CUSTOMER_ORDER, ENTITY_RECEIPT)),
+            OneCExchangeEvent.event_type == EVENT_POSTED,
+            OneCExchangeEvent.ed_last_error.is_not(None),
+            OneCExchangeEvent.ed_message_no.is_(None),
+            OneCExchangeEvent.ed_sent_at.is_(None),
+            OneCExchangeEvent.ed_transport_confirmed_at.is_(None),
+            OneCExchangeEvent.ed_excluded_at.is_(None),
+        )
+        .order_by(OneCExchangeEvent.id)
+        .limit(limit)
+        .with_for_update(of=OneCExchangeEvent, skip_locked=True)
+    )).all()
+    result: dict[str, Any] = {
+        "checked": len(events), "requeued": 0, "excluded": 0, "still_blocked": 0,
+        "next_id": events[-1].id if events else None,
+    }
+    for event in events:
+        # Mapping previews may populate legacy provider metadata. Roll those
+        # writes back, and persist only the outcome of validation.
+        savepoint = await session.begin_nested()
+        excluded = False
+        error = None
+        try:
+            company = await _company(session, await event_company_id(session, event))
+            payload = await current_event_payload(session, event, repair_receipt=False)
+            provider_contract = (payload.get("provider") or {}).get("one_c_contract") or {}
+            if str(provider_contract.get("name") or "").startswith(PLACEHOLDER_CONTRACT_PREFIX):
+                raise ValueError(
+                    "У поставщика указан тестовый договор УНФ; нужен действующий договор"
+                )
+            error = format_errors(
+                check_payload(event.entity_type, event.event_type, payload, company)
+            )
+            if not error:
+                event_body_objects(event.entity_type, event.event_type, payload, company)
+        except FullyRejectedOrder as exc:
+            excluded, error = True, str(exc)
+        except (KeyError, LookupError, TypeError, ValueError) as exc:
+            error = str(exc)
+        finally:
+            await savepoint.rollback()
+        if excluded:
+            result["excluded"] += 1
+            if apply:
+                event.ed_excluded_at = now_moscow()
+                event.ed_exclusion_reason = error
+                event.ed_last_error = None
+        elif error:
+            result["still_blocked"] += 1
+            if apply:
+                event.ed_last_error = error
+        else:
+            result["requeued"] += 1
+            if apply:
+                event.ed_last_error = None
+        if apply:
+            await session.flush()
+    return result
 
 
 async def _ensure_configured_events(
@@ -904,6 +997,7 @@ async def dispatch_next(
     seen_references: set[tuple[str, str | bytes]] = set()
     events: list[OneCExchangeEvent] = []
     blocked_event_ids: list[int] = []
+    excluded_event_ids: list[int] = []
     # A full replay (including a resumed replay) must not create stock for old receipts.
     repair_receipt = config.activation_mode != "history" and config.first_event_id != 1
     for event in candidates:
@@ -917,6 +1011,12 @@ async def dispatch_next(
             if blocking:
                 raise ValueError(blocking)
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
+        except FullyRejectedOrder as exc:
+            event.ed_excluded_at = now_moscow()
+            event.ed_exclusion_reason = str(exc)
+            event.ed_last_error = None
+            excluded_event_ids.append(event.id)
+            continue
         except (KeyError, TypeError, ValueError) as exc:
             event.ed_last_error = str(exc)
             blocked_event_ids.append(event.id)
@@ -934,6 +1034,7 @@ async def dispatch_next(
                 documents.append(obj)
     await session.flush()
     result["blocked_event_ids"] = blocked_event_ids
+    result["excluded_event_ids"] = excluded_event_ids
     if not events:
         result["note"] = (
             "Подходящие документы заблокированы ошибками подготовки"
