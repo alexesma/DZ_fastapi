@@ -4319,7 +4319,14 @@ async def cleanup_misc_logs_task(app: FastAPI):
 
             # ExecutionTrace — хранить 14 дней
             r3 = await session.execute(
-                delete(ExecutionTrace).where(ExecutionTrace.started_at < trace_cutoff)
+                delete(ExecutionTrace).where(
+                    ExecutionTrace.started_at < trace_cutoff,
+                    # Замеры таблиц нужны дольше: по ним считается прирост за неделю.
+                    or_(
+                        ExecutionTrace.trace_type != TABLE_SIZES_TRACE,
+                        ExecutionTrace.started_at < now - timedelta(days=10),
+                    ),
+                )
             )
             deleted_traces = r3.rowcount or 0
 

@@ -58,12 +58,16 @@ async def capacity(session, system: dict) -> dict:
     )
     free = system.get("disk_free_bytes")
     days_left = None
-    if free is not None and disk_growth and disk_growth > 0:
-        days_left = int(free / disk_growth)
+    # Занятое место скачет: обновления то занимают, то освобождают гигабайты.
+    # База растёт ровно, поэтому прогноз не должен быть оптимистичнее её роста.
+    rate = max(disk_growth or 0, db_growth or 0)
+    if free is not None and rate > 0:
+        days_left = int(free / rate)
     return {
         "db_growth_per_day": db_growth,
         "disk_growth_per_day": disk_growth,
         "disk_days_left": days_left,
+        "rate_per_day": rate or None,
     }
 
 
