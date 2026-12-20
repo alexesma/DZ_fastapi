@@ -1,4 +1,6 @@
+import hashlib
 import logging
+import os
 import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -13,8 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
-from dz_fastapi.api.deps import get_current_user
-from dz_fastapi.core.base import (
+# Боевые переключатели из .env разработчика меняют поведение под тестом:
+# в CI их нет, поэтому и локально тесты должны идти с настройками по умолчанию.
+# Состав обмена с 1С читается при импорте, поэтому чистим до dz_fastapi.
+for _name in [n for n in os.environ if n.startswith(("ONE_C_ED_", "OZON_ALLOW_"))]:
+    del os.environ[_name]
+
+from dz_fastapi.api.deps import get_current_user  # noqa: E402
+from dz_fastapi.core.base import (  # noqa: E402
     AutoPart,
     Brand,
     Category,
@@ -23,11 +31,11 @@ from dz_fastapi.core.base import (
     ProviderPriceListConfig,
     StorageLocation,
 )
-from dz_fastapi.core.config import settings
-from dz_fastapi.core.constants import get_max_file_size, get_upload_dir
-from dz_fastapi.core.db import Base, get_async_session, get_session
-from dz_fastapi.main import app
-from dz_fastapi.models.user import User, UserRole, UserStatus
+from dz_fastapi.core.config import settings  # noqa: E402
+from dz_fastapi.core.constants import get_max_file_size, get_upload_dir  # noqa: E402
+from dz_fastapi.core.db import Base, get_async_session, get_session  # noqa: E402
+from dz_fastapi.main import app  # noqa: E402
+from dz_fastapi.models.user import User, UserRole, UserStatus  # noqa: E402
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -48,7 +56,10 @@ def test_schema_name(request) -> str:
     """Give every xdist worker an isolated PostgreSQL schema."""
     worker_input = getattr(request.config, "workerinput", None) or {}
     worker_id = worker_input.get("workerid", "master")
-    return f"pytest_{worker_id}"
+    # Своя схема у каждой копии репозитория: параллельные прогоны из разных
+    # веток не удаляют таблицы друг друга в общей тестовой базе.
+    copy_id = hashlib.sha1(str(request.config.rootpath).encode()).hexdigest()[:6]
+    return f"pytest_{copy_id}_{worker_id}"
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +67,7 @@ def isolate_inbox_sync_locks(monkeypatch, test_schema_name):
     from dz_fastapi.services import inbox_sync
 
     # PostgreSQL advisory locks are shared across schemas in the same database.
-    worker = test_schema_name.removeprefix("pytest_")
+    worker = test_schema_name.rsplit("_", 1)[-1]
     offset = int(worker.removeprefix("gw")) + 1 if worker.startswith("gw") else 0
     monkeypatch.setattr(inbox_sync, "_LOCK_NAMESPACE", inbox_sync._LOCK_NAMESPACE + offset)
 
@@ -352,15 +363,33 @@ async def async_client(test_session: AsyncSession):
         yield client
 
 
-@pytest_asyncio.fixture(scope="function", autouse=True)
-async def override_dependencies(
-    test_engine, test_session, test_schema_name, request, monkeypatch
-):
-    """
-    Fixture that automatically overrides dependencies for all tests.
-    """
+_DB_FIXTURES = {"test_session", "test_engine"}
 
-    # Logger setup
+
+def pytest_collection_modifyitems(items):
+    """Подмену зависимостей приложения получают только тесты с базой.
+
+    Раньше она была autouse и тянула за собой базу в каждый тест, включая
+    чистые расчёты: подключение и очистка таблиц стоили 1–3 секунды.
+    Тесту, который ходит в приложение без фикстур базы, нужен
+    ``@pytest.mark.usefixtures("override_dependencies")``.
+    """
+    for item in items:
+        names = getattr(item, "fixturenames", None)
+        if names is None or "override_dependencies" in names:
+            continue
+        if _DB_FIXTURES & set(names):
+            # Первой, как раньше autouse: остальные фикстуры видят подмену.
+            names.insert(0, "override_dependencies")
+
+
+@pytest.fixture(autouse=True)
+def isolate_environment(monkeypatch, test_schema_name):
+    """Изоляция, не требующая базы: переключатели, логи и файлы."""
+    for name in type(settings).model_fields:
+        if name.startswith("ozon_allow_"):
+            monkeypatch.setattr(settings, name, False)
+
     logger = logging.getLogger("dz_fastapi")
     if not logger.handlers:
         logger.setLevel(logging.DEBUG)
@@ -374,21 +403,26 @@ async def override_dependencies(
         handler.setFormatter(formatter)
         logger.addHandler(handler)
 
-    # Use a temporary directory
-    temp_upload_dir = tempfile.TemporaryDirectory()
-    logger.debug(f"Temporary upload directory: {temp_upload_dir.name}")
-
     from dz_fastapi.api import partner as partner_api
     from dz_fastapi.services import customer_pricelist_jobs, process
 
-    # Database IDs repeat across xdist schemas. Keep their files isolated too.
-    artifact_root = Path(temp_upload_dir.name) / "customer_pricelists"
-    for module in (process, partner_api, customer_pricelist_jobs):
-        monkeypatch.setattr(module, "CUSTOMER_PRICELIST_ARTIFACT_ROOT", artifact_root)
+    with tempfile.TemporaryDirectory() as temp_upload_dir:
+        # Database IDs repeat across xdist schemas. Keep their files isolated too.
+        artifact_root = Path(temp_upload_dir) / "customer_pricelists"
+        for module in (process, partner_api, customer_pricelist_jobs):
+            monkeypatch.setattr(module, "CUSTOMER_PRICELIST_ARTIFACT_ROOT", artifact_root)
+        yield Path(temp_upload_dir)
+
+
+@pytest_asyncio.fixture(scope="function")
+async def override_dependencies(
+    test_engine, test_session, isolate_environment, request
+):
+    """Overrides the application dependencies for tests that use the database."""
 
     # Override UPLOAD_DIR
     async def override_get_upload_dir():
-        return Path(temp_upload_dir.name)
+        return isolate_environment
 
     # Override MAX_FILE_SIZE
     async def override_get_max_file_size():
@@ -426,14 +460,10 @@ async def override_dependencies(
 
     yield  # Run the test
 
-    # Clean up
-    temp_upload_dir.cleanup()
-
     # Clear overrides after test
     app.dependency_overrides.clear()
     if hasattr(app.state, "session_factory"):
         delattr(app.state, "session_factory")
-    logger.debug("Dependencies overrides cleared after the test")
 
 
 @pytest_asyncio.fixture

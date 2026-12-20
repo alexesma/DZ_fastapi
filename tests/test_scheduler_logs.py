@@ -440,6 +440,7 @@ async def test_should_run_scheduled_job_allows_watchlist_notify_catch_up(
     assert resolved_setting is setting
 
 
+@pytest.mark.usefixtures("override_dependencies")
 @pytest.mark.asyncio
 async def test_shutdown_during_price_download_is_not_reported_as_error(
     monkeypatch,
@@ -481,6 +482,7 @@ async def test_shutdown_during_price_download_is_not_reported_as_error(
     assert уведомления == []
 
 
+@pytest.mark.usefixtures("override_dependencies")
 @pytest.mark.asyncio
 async def test_missing_summary_is_not_reported_as_error(monkeypatch):
     """Подстраховка: пустая сводка не должна доходить до .get()."""
