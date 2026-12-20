@@ -50,6 +50,7 @@ from dz_fastapi.services.inventory_stock import (
     apply_receipt_to_stock_by_id,
     resolve_warehouse_for_provider,
 )
+from dz_fastapi.services.lykmc import relabel_receipt_items
 from dz_fastapi.services.marking_receipt_check import summarize_receipt_marking
 from dz_fastapi.services.supplier_order_state import set_supplier_item_decision
 
@@ -990,6 +991,7 @@ async def create_supplier_receipt(
             receipt_id=receipt_id,
             user_id=user.id,
         )
+    await relabel_receipt_items(session, receipt_id)
     await session.commit()
 
     for customer_order_id in sorted(affected_customer_order_ids):
@@ -1545,6 +1547,7 @@ async def update_supplier_receipt(
                 receipt.vat_rate = contract.vat_rate
     if vat_rate is not _UNSET:
         receipt.vat_rate = vat_rate
+    await relabel_receipt_items(session, receipt_id)
     await session.commit()
     return await _reload_receipt_detail(session, receipt_id)
 
@@ -1594,6 +1597,7 @@ async def update_supplier_receipt_item(
         item.country_code, item.country_name = complete_country(
             item.country_code, item.country_name
         )
+    await relabel_receipt_items(session, item.receipt_id)
     await session.commit()
     await _refresh_receipt_links(
         session,
@@ -1685,6 +1689,7 @@ async def add_supplier_receipt_items(
             new_item.autopart_id = matched_site_order_item.autopart_id
         session.add(new_item)
 
+    await relabel_receipt_items(session, receipt_id)
     await session.commit()
     await _refresh_receipt_links(
         session,
@@ -1835,6 +1840,7 @@ async def create_manual_supplier_receipt(
             receipt_id=receipt.id,
             user_id=user.id,
         )
+    await relabel_receipt_items(session, receipt.id)
     await session.commit()
     await _refresh_receipt_links(
         session,

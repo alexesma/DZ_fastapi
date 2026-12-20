@@ -129,6 +129,7 @@ from dz_fastapi.services.email_outbox import (
     enqueue_email,
     record_customer_pricelist_delivery_channel,
 )
+from dz_fastapi.services.lykmc import rename_lykmc_rows
 from dz_fastapi.services.notifications import create_admin_notifications
 from dz_fastapi.services.pricelist_guard import guard_automatic_provider_pricelist
 from dz_fastapi.services.regulatory import (
@@ -4452,6 +4453,7 @@ async def _process_customer_pricelist_unlocked(
                     excluded_autoparts=excluded_autoparts,
                     df=final_df,
                 )
+        final_df = rename_lykmc_rows(final_df)
         publication_price_book = _build_publication_price_book(final_df)
         # Сворачивание дубликатов на больших прайсах — чистый CPU (pandas),
         # выносим из event loop.
@@ -4459,6 +4461,11 @@ async def _process_customer_pricelist_unlocked(
             _collapse_duplicate_rows,
             final_df,
             prefer_min_price=bool(getattr(config, "collapse_duplicates_by_min_price", True)),
+        )
+        lykmc_rows = (
+            final_df[final_df["__lykmc"].eq(True)].to_dict("records")
+            if "__lykmc" in final_df.columns
+            else []
         )
         if pipeline_v2:
             physical_records = final_df.to_dict("records")
@@ -4996,6 +5003,21 @@ async def _process_customer_pricelist_unlocked(
             regulatory_attrs,
         )
         df_excel = pd.concat([df_excel, source_excel], ignore_index=True)
+    # Связь «артикул без L → деталь LYKMC»: по ней разбирается заказ клиента.
+    for row in lykmc_rows:
+        session.add(
+            CustomerPriceListPublishedAlias(
+                customer_pricelist_id=customer_pricelist.id,
+                source_autopart_id=int(row["autopart_id"]),
+                advertised_oem=str(row["oem_number"]),
+                advertised_brand=str(row["brand"]),
+                advertised_name=(str(row.get("name") or "").strip() or None),
+                normalized_oem=_normalize_dedup_oem_key(row["oem_number"]),
+                normalized_brand=_normalize_dedup_brand_key(row["brand"]),
+                quantity=int(row.get("quantity") or 0),
+                price=float(row.get("price") or 0),
+            )
+        )
     if dragonzap_alias_records:
         for alias in dragonzap_alias_records:
             session.add(

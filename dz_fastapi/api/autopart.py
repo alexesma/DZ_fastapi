@@ -134,6 +134,7 @@ from dz_fastapi.services.crosses import (
     save_cross_relation,
 )
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
+from dz_fastapi.services.lykmc import merge_offers, with_prefixed_oems
 from dz_fastapi.services.process import (
     assign_brand,
     check_start_and_finish_date,
@@ -307,7 +308,7 @@ async def get_autopart_offers(
     oem_filter = (
         AutoPart.oem_number.ilike(contains_pattern)
         if partial
-        else AutoPart.oem_number == normalized_oem
+        else AutoPart.oem_number.in_(with_prefixed_oems([normalized_oem]))
     )
     oem_rank = case(
         (AutoPart.oem_number == normalized_oem, 0),
@@ -564,6 +565,9 @@ async def get_autopart_offers(
                 ),
             )
         )
+
+    offers = merge_offers(offers)
+    historical_offers = merge_offers(historical_offers)
 
     # ── Check nomenclature ──────────────────────────────────────────────────
     in_nomenclature = False

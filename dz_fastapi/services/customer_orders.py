@@ -105,6 +105,7 @@ from dz_fastapi.services.email import (
     send_via_resend_fallback,
 )
 from dz_fastapi.services.google_oauth import refresh_google_access_token
+from dz_fastapi.services.lykmc import public_oem, rename_lykmc_rows, with_prefixed_oems
 from dz_fastapi.services.notifications import create_admin_notifications
 from dz_fastapi.services.process import (
     _apply_provider_mailing_brand_whitelist,
@@ -1863,7 +1864,9 @@ async def _build_current_offers(
         df = await crud_pricelist.fetch_pricelist_dataframe(
             latest_pl.id,
             session,
-            oem_numbers=required_oems,
+            oem_numbers=(
+                with_prefixed_oems(required_oems) if required_oems else required_oems
+            ),
         )
         if df.empty:
             continue
@@ -1917,7 +1920,7 @@ async def _build_current_offers(
     if not combined_data:
         return {}
 
-    final_df = pd.concat(combined_data, ignore_index=True)
+    final_df = rename_lykmc_rows(pd.concat(combined_data, ignore_index=True))
     final_df["__normalized_oem"] = final_df["oem_number"].map(_normalize_oem_key)
     final_df["__normalized_brand"] = final_df["brand"].map(
         lambda brand: _canonicalize_brand_key(brand, brand_aliases)
@@ -2923,6 +2926,9 @@ def _build_supplier_order_rows(
         oem_number = _supplier_order_clean_oem(
             item.oem_number or (autopart.oem_number if autopart else "") or ""
         )
+        # LYKMC принимает заказ только по своему артикулу с префиксом.
+        if autopart and public_oem(brand_name, autopart.oem_number):
+            oem_number = _supplier_order_clean_oem(autopart.oem_number)
         part_name = item.autopart_name or (autopart.name if autopart else "") or ""
         quantity = int(item.quantity or 0)
         price = float(item.price) if item.price is not None else 0.0

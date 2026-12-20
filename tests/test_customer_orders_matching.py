@@ -723,7 +723,7 @@ async def test_build_current_offers_keeps_supplier_price_before_markups(
     )
 
     assert len(offers) == 1
-    assert requested_oems == {"SMD359158"}
+    assert requested_oems == {"SMD359158", "LSMD359158"}  # + префикс LYKMC
     offer = next(iter(offers.values()))
     assert offer.supplier_price == pytest.approx(100.0)
     assert offer.price == pytest.approx(300.0)

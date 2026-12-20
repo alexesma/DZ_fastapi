@@ -73,6 +73,7 @@ from dz_fastapi.services.inventory_stock import (
     apply_receipt_to_stock_by_id,
     resolve_warehouse_for_provider,
 )
+from dz_fastapi.services.lykmc import LYKMC_BRAND, public_oem, relabel_receipt_items
 from dz_fastapi.services.notifications import create_admin_notifications
 from dz_fastapi.services.order_status_mapping import (
     EXTERNAL_STATUS_SOURCE_SUPPLIER_EMAIL,
@@ -3206,6 +3207,10 @@ def _collect_row_candidate_oem_keys(
     primary = _normalize_oem_key(row.oem_number)
     if primary:
         keys.append(primary)
+    # Поставщик отвечает артикулом с L, а в нашем заказе он без префикса.
+    lykmc = public_oem(row.brand_name or LYKMC_BRAND, primary)
+    if lykmc:
+        keys.append(lykmc)
     row_brand_key = _canonical_brand_key_for_value(
         row.brand_name,
         brand_aliases,
@@ -4119,6 +4124,7 @@ async def _append_document_receipt_items(
             supplier_order_item_ids=linked_supplier_order_item_ids,
             order_item_ids=linked_site_order_item_ids,
         )
+        await relabel_receipt_items(session, int(receipt.id))
         await mark_receipt_price_discrepancies(
             session, receipt_id=int(receipt.id)
         )
@@ -4718,6 +4724,7 @@ async def _append_supplier_receipt_items(
         receipt.posted_at = now_moscow()
     if added:
         await session.flush()
+        await relabel_receipt_items(session, int(receipt.id))
         await mark_receipt_price_discrepancies(
             session, receipt_id=int(receipt.id)
         )

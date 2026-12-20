@@ -105,6 +105,7 @@ from dz_fastapi.services.customer_order_stock_switch import (
     restore_unpicked_switches_for_unpost,
     switch_unpicked_crosses_after_receipt,
 )
+from dz_fastapi.services.lykmc import relabel_receipt_items
 from dz_fastapi.services.marking_codes import (
     allocate_marking_codes_for_shipment_allocation,
     register_receipt_marking_codes,
@@ -1121,6 +1122,8 @@ async def apply_receipt_to_stock_by_id(
     reverse: bool = False,
     check_marking: bool = False,
 ) -> None:
+    if not reverse:
+        await relabel_receipt_items(session, receipt_id)
     stmt = (
         select(SupplierReceipt)
         .options(selectinload(SupplierReceipt.items))

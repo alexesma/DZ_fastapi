@@ -188,7 +188,7 @@ async def test_current_offers_keep_second_supplier_and_rank_by_net_cost(monkeypa
         provider_id, price, quantity = (
             (930, 32.9, 78) if _pricelist_id == 33 else (938, 80, 156)
         )
-        assert oem_numbers == {"9030122013"}
+        assert oem_numbers == {"9030122013", "L9030122013"}  # + префикс LYKMC
         return pd.DataFrame([{
             "autopart_id": 4680,
             "provider_id": provider_id,
