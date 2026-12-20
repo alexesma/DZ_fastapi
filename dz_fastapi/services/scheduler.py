@@ -21,6 +21,7 @@ from dz_fastapi.core.constants import (
     CONFIG_DATA_PROVIDER,
     CUSTOMER,
     CUSTOMER_IN,
+    MAX_PRICE_LISTS,
     PROVIDER_IN,
 )
 from dz_fastapi.core.scheduler_settings import SCHEDULER_SETTING_DEFAULTS
@@ -3594,8 +3595,10 @@ async def cleanup_old_pricelists_task(app: FastAPI):
                 cleanup = crud_customer_pricelist.cleanup_old_pricelists_keep_last_n
                 deleted = await cleanup(
                     session=session,
-                    keep_last_n=10,
-                    batch_size=500,
+                    keep_last_n=MAX_PRICE_LISTS,
+                    # Мелкими порциями: в копии десятки тысяч строк, а на
+                    # диске мало места под журнал большой транзакции.
+                    batch_size=10,
                 )
                 total_deleted_customer += deleted
                 if deleted == 0:

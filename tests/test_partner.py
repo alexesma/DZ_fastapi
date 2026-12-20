@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from dz_fastapi.api import partner as partner_api
+from dz_fastapi.core.time import now_moscow
 from dz_fastapi.crud.partner import crud_customer_pricelist, crud_pricelist, crud_provider
 from dz_fastapi.main import app
 from dz_fastapi.models.autopart import (
@@ -27,6 +28,7 @@ from dz_fastapi.models.inventory import Warehouse
 from dz_fastapi.models.partner import (
     EMAIL_OUTBOX_STATUS,
     Customer,
+    CustomerOrder,
     CustomerPriceList,
     CustomerPriceListAutoPartAssociation,
     CustomerPriceListConfig,
@@ -667,6 +669,35 @@ async def test_scheduled_customer_pricelist_cleanup_removes_artifact_files(
 
     assert deleted == 2
     assert [path.exists() for path in artifact_paths] == [False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_published_and_used_copies(
+    test_session: AsyncSession, created_customers: list[Customer],
+):
+    customer = created_customers[0]
+    today = date.today()
+    pricelists = [
+        CustomerPriceList(customer_id=customer.id, date=today - timedelta(days=offset))
+        for offset in (3, 2, 1, 0)
+    ]
+    test_session.add_all(pricelists)
+    await test_session.flush()
+    used, published, stale, newest = pricelists
+    published.published_at = now_moscow()
+    test_session.add(CustomerOrder(
+        customer_id=customer.id,
+        external_payload={"pricelist_routing": {"pricelist_id": used.id}},
+    ))
+    await test_session.commit()
+
+    deleted = await crud_customer_pricelist.cleanup_old_pricelists_keep_last_n(
+        session=test_session, keep_last_n=1,
+    )
+
+    assert deleted == 1
+    left = set(await test_session.scalars(select(CustomerPriceList.id)))
+    assert left == {used.id, published.id, newest.id}
 
 
 @pytest.mark.asyncio

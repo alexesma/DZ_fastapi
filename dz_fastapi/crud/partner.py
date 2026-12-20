@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from math import ceil
 from pathlib import Path
@@ -8,13 +9,13 @@ from typing import Any, Dict, Iterable, List, Optional, Union
 import pandas as pd
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import case, delete, func, insert, select, tuple_, update
+from sqlalchemy import case, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import joinedload, lazyload, raiseload, selectinload
 from sqlalchemy.sql import and_
 
 from dz_fastapi.api.validators import change_brand_name
-from dz_fastapi.core.constants import DEFAULT_PAGE_SIZE
+from dz_fastapi.core.constants import DEFAULT_PAGE_SIZE, MAX_PRICE_LISTS
 from dz_fastapi.core.db import AsyncSession
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.crud.autopart import crud_autopart
@@ -33,6 +34,7 @@ from dz_fastapi.models.partner import (
     Client,
     Customer,
     CustomerExternalReference,
+    CustomerOrder,
     CustomerOrderItem,
     CustomerPriceList,
     CustomerPriceListAutoPartAssociation,
@@ -2490,44 +2492,75 @@ crud_pricelist = CRUDPriceList(PriceList)
 class CRUDCustomerPriceList(
     CRUDBase[CustomerPriceList, CustomerPriceListCreate, CustomerPriceListUpdate]
 ):
+    async def _stale_pricelist_ids(
+        self,
+        session: AsyncSession,
+        keep_last_n: int,
+        customer_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[int]:
+        """Копии прайсов, которые больше не нужны.
+
+        Остаются: keep_last_n последних на каждую конфигурацию клиента,
+        действующая (последняя отправленная или опубликованная), ожидающая
+        загрузки в Emex и те, по которым считаются заказы за две недели.
+        """
+        from dz_fastapi.services.emex import pending_price_filter
+
+        newest_first = (
+            CustomerPriceList.date.desc().nullslast(),
+            CustomerPriceList.id.desc(),
+        )
+        group = (CustomerPriceList.customer_id, CustomerPriceList.customer_config_id)
+        published = or_(
+            CustomerPriceList.published_at.is_not(None),
+            CustomerPriceList.sent_at.is_not(None),
+        )
+        query = select(
+            CustomerPriceList.id.label("id"),
+            func.row_number().over(partition_by=group, order_by=newest_first).label("rank"),
+            published.label("published"),
+            func.row_number()
+            .over(partition_by=(*group, published), order_by=newest_first)
+            .label("published_rank"),
+            func.coalesce(pending_price_filter(), False).label("pending"),
+        ).where(CustomerPriceList.customer_id.is_not(None))
+        if customer_id is not None:
+            query = query.where(CustomerPriceList.customer_id == customer_id)
+        ranked = query.subquery()
+
+        routed = CustomerOrder.external_payload["pricelist_routing"]["pricelist_id"].as_string()
+        used = {
+            int(value)
+            for value in await session.scalars(
+                select(routed).where(
+                    CustomerOrder.received_at >= now_moscow() - timedelta(days=14),
+                    routed.is_not(None),
+                )
+            )
+            if str(value).isdigit()
+        }
+        stale = select(ranked.c.id).where(
+            ranked.c.rank > max(1, int(keep_last_n)),
+            ~and_(ranked.c.published, ranked.c.published_rank == 1),
+            ~ranked.c.pending,
+        )
+        if used:
+            stale = stale.where(ranked.c.id.not_in(used))
+        return list(await session.scalars(stale.limit(limit)))
+
     async def cleanup_old_pricelists_keep_last_n(
         self,
         session: AsyncSession,
-        keep_last_n: int = 10,
+        keep_last_n: int = MAX_PRICE_LISTS,
         batch_size: int = 500,
     ) -> int:
         """
-        Удаляет старые CustomerPriceList и их связи,
-        оставляя последние keep_last_n прайсов на каждого customer_id.
+        Удаляет лишние копии CustomerPriceList и их связи.
 
         Возвращает: сколько прайс-листов удалено.
         """
-        ranked = (
-            select(
-                CustomerPriceList.id.label("id"),
-                func.row_number()
-                .over(
-                    partition_by=CustomerPriceList.customer_id,
-                    order_by=(
-                        CustomerPriceList.date.desc().nullslast(),
-                        CustomerPriceList.id.desc(),
-                    ),
-                )
-                .label("rn"),
-            )
-            .where(CustomerPriceList.customer_id.is_not(None))
-            .subquery()
-        )
-
-        ids = (
-            (
-                await session.execute(
-                    select(ranked.c.id).where(ranked.c.rn > keep_last_n).limit(batch_size)
-                )
-            )
-            .scalars()
-            .all()
-        )
+        ids = await self._stale_pricelist_ids(session, keep_last_n, limit=batch_size)
         if not ids:
             return 0
 
@@ -3020,32 +3053,22 @@ class CRUDCustomerPriceList(
             )
 
     async def delete_older_pricelists(
-        self, session: AsyncSession, customer_id: int, max_count: int = 10
+        self, session: AsyncSession, customer_id: int, max_count: int = MAX_PRICE_LISTS
     ) -> int:
         """
-        Удаляет самые старые прайс-листы (по дате, потом по id),
-        если общее количество у клиента превышает max_count.
+        Удаляет лишние копии прайсов клиента (см. _stale_pricelist_ids).
 
         Выбираем только id и удаляем связи пакетно. Загрузка ORM-объектов
         прайсов вместе с сотнями тысяч позиций исчерпывала память scheduler.
         """
         try:
-            from dz_fastapi.services.emex import pending_price_filter
-
-            result = await session.execute(
-                select(self.model.id, self.model.artifact_path)
-                .where(
-                    self.model.customer_id == customer_id,
-                    ~func.coalesce(pending_price_filter(), False),
-                )
-                .order_by(
-                    self.model.date.desc().nullslast(),
-                    self.model.id.desc(),
-                )
-                .offset(max(0, int(max_count)))
+            ids_to_delete = await self._stale_pricelist_ids(
+                session, max_count, customer_id=customer_id
             )
-            rows_to_delete = list(result.all())
-            ids_to_delete = [row.id for row in rows_to_delete]
+            rows_to_delete = list(await session.execute(
+                select(self.model.id, self.model.artifact_path)
+                .where(self.model.id.in_(ids_to_delete))
+            ))
             if not ids_to_delete:
                 return 0
 

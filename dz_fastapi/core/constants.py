@@ -13,7 +13,8 @@ MAX_LIGHT_NAME_CAR_MODEL = 56
 MAX_LIGHT_NAME_BODY = 256
 MAX_LIGHT_NAME_ENGINE = 256
 MAX_LEN_WEBSITE = 1056
-MAX_PRICE_LISTS = 10
+# Копии прайса на конфигурацию клиента: действует только последняя.
+MAX_PRICE_LISTS = 3
 MAX_FILE_SIZE = int(os.getenv("MAX_FILE_SIZE", 5 * 1024 * 1024))  # 5 МБ
 ERROR_MESSAGE_FORMAT_DATE = '{key} должен быть в формате "YYYY" или "MM.YYYY"'
 ERROR_MESSAGE_RANGE_DATE = (
