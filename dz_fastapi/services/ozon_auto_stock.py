@@ -18,6 +18,7 @@ from dz_fastapi.models.inventory import (
     StockReserve,
     Warehouse,
 )
+from dz_fastapi.models.notification import AppNotification
 from dz_fastapi.models.ozon import (
     AutoPartKitComponent,
     OzonFulfillment,
@@ -45,6 +46,7 @@ from dz_fastapi.services.customer_order_closing import (
     closing_deadline,
     is_working_day,
 )
+from dz_fastapi.services.notifications import notify_admin_all
 from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset, OzonError
 from dz_fastapi.services.ozon_sync import OzonBusy, lock, open_seller, scope
@@ -104,6 +106,42 @@ async def incoming_price(session, config_id):
             ProviderPricelistReview.previous_pricelist_id.is_(None)),
     ).limit(1))
     return config, latest, "Новый прайс ожидает проверки" if review is not None else None
+
+
+# Прайс старше одного рабочего дня — предупреждаем и держим остатки,
+# старше двух — обнуляем.
+STALE_HOLD_DAYS = 2
+
+
+def on_hold(config, latest) -> bool:
+    """При проблеме с прайсом пока не трогаем остатки на Ozon."""
+    return bool(
+        config is not None and latest is not None and latest.date is not None
+        and business_days_since(latest.date, now_moscow().date()) <= STALE_HOLD_DAYS
+    )
+
+
+async def warn_source_problem(factory, config_id) -> None:
+    """Раз в день сообщить администраторам, что с прайсом для Ozon беда."""
+    async with factory() as session:
+        config, latest, error = await incoming_price(session, config_id)
+        if not error:
+            return
+        hold = on_hold(config, latest)
+        title = "Ozon: остатки заморожены" if hold else "Ozon: остатки обнуляются"
+        today = now_moscow().replace(hour=0, minute=0, second=0, microsecond=0)
+        if await session.scalar(select(AppNotification.id).where(
+            AppNotification.title == title, AppNotification.created_at >= today,
+        ).limit(1)):
+            return
+        advice = (
+            "Остатки на Ozon пока не меняются. Загрузите свежий прайс или проверьте новый: "
+            "если прайс отстанет больше чем на два рабочих дня, отправим нули."
+            if hold else "По артикулам из этого прайса на Ozon отправляется 0."
+        )
+        await notify_admin_all(
+            session, title=title, message=f"{error}. {advice}", level="error",
+        )
 
 
 async def cross_group(session, autopart_id: int) -> list[int]:
@@ -428,6 +466,8 @@ async def publish_ozon_stock(app, account: str) -> None:
 
         async with factory() as session:
             brand_aliases = await load_provider_filter_brand_aliases(session)
+    if source.mode == "pricelist":
+        await warn_source_problem(factory, source.provider_config_id)
     deadline = monotonic() + 40
     for row_id in ids:
         if monotonic() >= deadline:
@@ -457,6 +497,10 @@ async def publish_ozon_stock(app, account: str) -> None:
                     config, latest, source_error = await incoming_price(
                         session, source.provider_config_id,
                     )
+                    if source_error and on_hold(config, latest):
+                        row.stock_error = f"{source_error}. Остаток на Ozon не меняем"[:500]
+                        await session.commit()
+                        continue
                     stock = 0 if source_error else await incoming_price_stock(
                         session, config, latest.id, row.autopart_id, brand_aliases, kit,
                     )

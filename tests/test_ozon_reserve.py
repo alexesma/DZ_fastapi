@@ -1,6 +1,12 @@
-from datetime import datetime, timedelta
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
-from dz_fastapi.core.time import MOSCOW_TZ
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
+from dz_fastapi.models.inventory import Warehouse
+from dz_fastapi.models.ozon import OzonOfferLink, OzonRecord
 from dz_fastapi.models.partner import (
     STOCK_ORDER_STATUS,
     CustomerOrder,
@@ -8,7 +14,9 @@ from dz_fastapi.models.partner import (
     StockOrder,
     StockOrderItem,
 )
+from dz_fastapi.services import ozon_auto_stock as auto
 from dz_fastapi.services.ozon_auto_stock import business_days_since, unshipped_quantity
+from dz_fastapi.services.ozon_seller import Dataset
 
 
 async def test_reserve_lasts_until_the_refusal_deadline(
@@ -48,3 +56,66 @@ async def test_reserve_lasts_until_the_refusal_deadline(
 def test_holidays_do_not_age_the_source_pricelist():
     new_year = datetime(2026, 12, 31).date()
     assert business_days_since(new_year, datetime(2027, 1, 11).date()) == 1
+
+
+async def test_stale_price_freezes_stock_before_zeroing(
+    test_session, created_autopart, monkeypatch,
+):
+    today = now_moscow().date()
+    age = {"days": 2}
+    sent, warnings = [], []
+
+    def price_date():
+        day = today
+        while business_days_since(day, today) < age["days"]:
+            day -= timedelta(days=1)
+        return day
+
+    async def fake_price(session, config_id):
+        return SimpleNamespace(), SimpleNamespace(id=1, date=price_date()), "Прайс устарел"
+
+    async def fake_warn(session, **kwargs):
+        warnings.append(kwargs["title"])
+
+    class Client:
+        async def set_stock(self, offer_id, warehouse_id, stock):
+            sent.append(stock)
+
+    @asynccontextmanager
+    async def fake_seller(account):
+        yield Client()
+
+    async def fake_source(session, account):
+        return auto.StockSource("pricelist", 1, frozenset({"A-1"}))
+
+    warehouse = Warehouse(name="Ozon hold test", is_active=True)
+    test_session.add(warehouse)
+    await test_session.flush()
+    moment = datetime.now(timezone.utc)
+    for dataset, key in (("sync-state", Dataset.FBS.value), (Dataset.WAREHOUSES.value, "7")):
+        test_session.add(OzonRecord(
+            account_id="1", dataset=dataset, external_id=key, status="", payload={},
+            synced_at=moment,
+        ))
+    test_session.add(OzonOfferLink(
+        account_id="1", offer_id="A-1", autopart_id=created_autopart.id, vat_rate=0,
+    ))
+    await test_session.commit()
+    for name, value in (
+        ("ozon_allow_stock_writes", True), ("ozon_remote_warehouse_id", 7),
+        ("ozon_fbs_warehouse_id", warehouse.id),
+    ):
+        monkeypatch.setattr(auto.settings, name, value)
+    monkeypatch.setattr(auto, "incoming_price", fake_price)
+    monkeypatch.setattr(auto, "notify_admin_all", fake_warn)
+    monkeypatch.setattr(auto, "open_seller", fake_seller)
+    monkeypatch.setattr(auto, "stock_source", fake_source)
+    factory = async_sessionmaker(test_session.bind, expire_on_commit=False)
+    app = SimpleNamespace(state=SimpleNamespace(session_factory=factory))
+
+    await auto.publish_ozon_stock(app, "1")
+    assert sent == [] and warnings == ["Ozon: остатки заморожены"]
+
+    age["days"] = 3
+    await auto.publish_ozon_stock(app, "1")
+    assert sent == [0] and warnings[-1] == "Ozon: остатки обнуляются"
