@@ -11,6 +11,7 @@ from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord, OzonReturnLink
 from dz_fastapi.models.partner import CustomerOrder
 from dz_fastapi.services.ozon_auto_stock import publish_ozon_stock
 from dz_fastapi.services.ozon_fulfillment import (
+    AWAITING_STATUSES,
     HANDOFF_STATUSES,
     create_return,
     get_record,
@@ -80,7 +81,7 @@ async def advance_fbs(session, account: str, number: str) -> None:
 
     _, record.status, record.payload = compact_record(Dataset.FBS, remote)
     if link is None:
-        if record.status == "awaiting_packaging":
+        if record.status in AWAITING_STATUSES:
             await import_posting(
                 session,
                 record,
@@ -91,12 +92,16 @@ async def advance_fbs(session, account: str, number: str) -> None:
         await close_cancelled_fbs(session, account, number, remote=remote)
     elif record.status in HANDOFF_STATUSES:
         await confirm_fbs(session, account, number, remote=remote)
-    elif record.status == "awaiting_packaging":
+    elif record.status in AWAITING_STATUSES:
         if link.assembly_state == "pending" and remote.get("substatus") == "ship_failed":
             raise ValueError("Ozon отклонил сборку. Откройте черновик после ошибки")
         if link.shipment_id is None:
             await make_draft(session, record, link)
-        elif settings.ozon_allow_fbs_assembly and link.assembly_state in {"new", "marks_pending"}:
+        elif (
+            record.status == "awaiting_packaging"
+            and settings.ozon_allow_fbs_assembly
+            and link.assembly_state in {"new", "marks_pending"}
+        ):
             has_closed_box = await session.scalar(
                 select(
                     exists().where(
@@ -129,7 +134,9 @@ async def _candidates(session, account: str, dataset: Dataset, now: datetime):
         stmt = stmt.outerjoin(OzonFulfillment, OzonFulfillment.record_id == OzonRecord.id).where(
             or_(
                 and_(
-                    OzonFulfillment.id.is_(None), OzonRecord.status == "awaiting_packaging", fresh
+                    OzonFulfillment.id.is_(None),
+                    OzonRecord.status.in_(AWAITING_STATUSES),
+                    fresh,
                 ),
                 and_(
                     OzonFulfillment.id.is_not(None),

@@ -679,6 +679,7 @@ async def test_payout_link_checks_bank_payment_and_report_changes(
     assert (await async_client.delete(clear)).json() == {"cleared": False}
 
 
+@pytest.mark.parametrize("remote_status", ["awaiting_packaging", "awaiting_deliver"])
 async def test_auto_fbs_import_requires_matching_remote_warehouse(
     async_client,
     ozon_mock,
@@ -686,6 +687,7 @@ async def test_auto_fbs_import_requires_matching_remote_warehouse(
     test_session,
     created_customers,
     created_autopart,
+    remote_status,
 ):
     warehouse = Warehouse(name="FBS auto")
     test_session.add(warehouse)
@@ -698,7 +700,7 @@ async def test_auto_fbs_import_requires_matching_remote_warehouse(
     data = {
         "posting_number": "AUTO-FBS",
         "tpl_integration_type": "ozon",
-        "status": "awaiting_packaging",
+        "status": remote_status,
         "products": [
             {"offer_id": "P", "sku": 99, "quantity": 1, "price": "120", "currency_code": "RUB"}
         ],

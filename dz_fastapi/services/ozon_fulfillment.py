@@ -52,6 +52,8 @@ from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset
 
 HANDOFF_STATUSES = {"delivering", "delivered"}
+# Ozon может подтверждать сборку сам, и отправление приходит сразу «ожидает отгрузки».
+AWAITING_STATUSES = ("awaiting_packaging", "awaiting_deliver")
 
 
 def positive_int(value, label) -> int:
@@ -125,8 +127,8 @@ async def import_posting(
         )
     ):
         raise ValueError("Эта коробка относится к разделённому отправлению DragonZap")
-    if record.status != "awaiting_packaging":
-        raise ValueError("Импортируйте FBS-отправление, которое ожидает сборки")
+    if record.status not in AWAITING_STATUSES:
+        raise ValueError("Импортируйте FBS-отправление, которое ожидает сборки или отгрузки")
     if await session.get(Customer, customer_id) is None:
         raise ValueError("Выберите контрагента для заказов Ozon")
     warehouse = await session.get(Warehouse, warehouse_id)
@@ -253,8 +255,8 @@ async def get_fulfillment(session, record):
 async def make_draft(session, record, link):
     if link.shipment_id:
         return link.shipment_id
-    if record.status != "awaiting_packaging":
-        raise ValueError("Отправление больше не ожидает сборки")
+    if record.status not in AWAITING_STATUSES:
+        raise ValueError("Отправление уже не ожидает сборки или отгрузки")
     items = (
         await session.scalars(
             select(CustomerOrderItem).where(CustomerOrderItem.order_id == link.order_id)
