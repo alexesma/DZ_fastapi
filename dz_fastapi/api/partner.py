@@ -748,6 +748,7 @@ async def get_all_providers(
         None, description="Фильтр: есть активные прайс-листы"
     ),
     is_virtual: Optional[bool] = Query(None, description="Фильтр: виртуальный поставщик"),
+    problem_only: bool = Query(False, description="Только с проблемными прайсами"),
     sort_by: Optional[str] = Query(
         None,
         description="Сортировка: price_activity, name или id",
@@ -777,6 +778,7 @@ async def get_all_providers(
         has_pricelist_config=has_pricelist_config,
         has_active_pricelists=has_active_pricelists,
         is_virtual=is_virtual,
+        problem_only=problem_only,
         sort_by=sort_by,
         sort_dir=sort_dir,
     )

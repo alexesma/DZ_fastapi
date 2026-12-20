@@ -41,6 +41,8 @@ from dz_fastapi.models.partner import (
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
 from dz_fastapi.services.ozon_auto_stock import (
+    cross_group,
+    group_stock,
     incoming_price,
     invalidate_stock_publication,
     own_price,
@@ -1037,7 +1039,25 @@ async def get_stock_donor(
     )).mappings().first()
     if part is None:
         raise HTTPException(404, "Карточка не найдена")
-    return {**part, "free": free, "own_price": await own_price(session, donor_id)}
+    stock = dict(
+        await group_stock(session, autopart_id, warehouse_id) if warehouse_id else []
+    )
+    variants = []
+    for row in (await session.execute(
+        select(
+            AutoPart.id, AutoPart.oem_number, Brand.name.label("brand"),
+            AutoPart.retail_price, AutoPart.wholesale_price,
+        ).join(Brand, Brand.id == AutoPart.brand_id)
+        .where(AutoPart.id.in_(await cross_group(session, autopart_id)))
+    )).mappings().all():
+        price = await own_price(session, row["id"])
+        if stock.get(row["id"]) or price:
+            variants.append({**row, "free": stock.get(row["id"], 0), "own_price": price})
+    variants.sort(key=lambda item: (-item["free"], item["oem_number"]))
+    return {
+        **part, "free": free, "own_price": await own_price(session, donor_id),
+        "variants": variants, "total": sum(stock.values()),
+    }
 
 
 @router.get("/prices/excel")

@@ -123,6 +123,39 @@ async def stock_donor(session, autopart_id: int, warehouse_id: int) -> tuple[int
     return best_id, best
 
 
+async def group_stock(session, autopart_id: int, warehouse_id: int) -> list[tuple[int, int]]:
+    """Свободный остаток карточки и каждого её кросса, у кого он учтён."""
+    stock = []
+    for part_id in await cross_group(session, autopart_id):
+        free = await part_available(session, part_id, warehouse_id)
+        if free is not None:
+            stock.append((part_id, free))
+    return stock
+
+
+async def allocate_stock(session, autopart_id: int, quantity: int, warehouse_id: int):
+    """Из чьих остатков отгружать: [(деталь, штук)].
+
+    Ozon получает сумму по кроссам, поэтому заказ может не помещаться в одну
+    деталь. Тогда берём начиная с самого большого остатка, а нехватку
+    оставляем на самой карточке.
+    """
+    donor_id, free = await stock_donor(session, autopart_id, warehouse_id)
+    if free is not None and free + settings.ozon_stock_buffer >= quantity:
+        return [(donor_id, quantity)]
+    taken = {}
+    left = quantity
+    for part_id, part_free in sorted(
+        await group_stock(session, autopart_id, warehouse_id), key=lambda row: -row[1]
+    ):
+        if left and part_free:
+            taken[part_id] = min(left, part_free)
+            left -= taken[part_id]
+    if left:
+        taken[autopart_id] = taken.get(autopart_id, 0) + left
+    return list(taken.items())
+
+
 async def own_price(session, autopart_id: int):
     """Цена детали в нашем действующем прайсе — там же, где «Наше наличие»."""
     association = PriceListAutoPartAssociation
@@ -183,13 +216,17 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
     quantities = dict(zip(allowed["autopart_id"], allowed["quantity"], strict=True))
     available = []
     for part_id, per_kit in parts:
-        best = 0
+        best = total = 0
         for member in groups[part_id]:
             if member not in quantities:
                 continue
             pending = await pending_stock_order_quantity(session, member)
-            best = max(best, int(quantities[member]) - pending - settings.ozon_stock_buffer)
-        available.append(max(0, best) // per_kit)
+            free = max(0, int(quantities[member]) - pending - settings.ozon_stock_buffer)
+            best = max(best, free)
+            total += free
+        # Обычной карточке предлагаем сумму по кроссам; деталь комплекта
+        # отгружается одним артикулом, поэтому там берём наибольший.
+        available.append(best // per_kit if kit else total)
     return min(2**31 - 1, *available)
 
 
@@ -197,7 +234,8 @@ async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> in
     kit = await kit_components(session, autopart_id)
     if kit:
         return await warehouse_kit_stock(session, kit, warehouse_id)
-    return (await stock_donor(session, autopart_id, warehouse_id))[1]
+    stock = await group_stock(session, autopart_id, warehouse_id)
+    return min(2**31 - 1, sum(free for _, free in stock)) if stock else None
 
 
 async def warehouse_kit_stock(session, kit, warehouse_id):

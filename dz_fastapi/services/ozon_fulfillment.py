@@ -47,7 +47,7 @@ from dz_fastapi.services.customer_assembly import (
     validate_assembly_packing,
 )
 from dz_fastapi.services.marking_code_parse import fix_russian_layout, parse_marking_code
-from dz_fastapi.services.ozon_auto_stock import stock_donor
+from dz_fastapi.services.ozon_auto_stock import allocate_stock, stock_donor
 from dz_fastapi.services.ozon_kits import kit_components
 from dz_fastapi.services.ozon_seller import Dataset
 
@@ -181,48 +181,54 @@ async def import_posting(
             line_qty = qty * per_kit
             if line_qty > 2**31 - 1:
                 raise ValueError("Заказ содержит неподдерживаемое количество")
-            # Ozon мог получить остаток кросса — тогда его и отгружаем.
-            donor_id, free = await stock_donor(session, part_id, warehouse.id)
-            if free is None or free + settings.ozon_stock_buffer < line_qty:
-                donor_id = part_id
-            part, shipped = [
-                await session.scalar(
-                    select(AutoPart)
-                    .options(selectinload(AutoPart.brand))
-                    .where(AutoPart.id == wanted)
-                )
-                for wanted in (part_id, donor_id)
-            ]
-            payload = {"ozon_sku": str(sku), "offer_id": offer, "vat": str(mapping.vat_rate)}
+            # Ozon получил остаток с кроссами — их и отгружаем. Деталь комплекта
+            # берётся одним артикулом: на этом держится подсчёт коробок.
             if kit:
-                # Комплект раскрыт в детали: цена комплекта делится поровну на штуки.
-                payload.update(kit_offer=True, kit_per_unit=per_kit, kit_primary=position == 0)
-            item = CustomerOrderItem(
-                order=order,
-                row_index=len(order.items) + 1,
-                external_order_item_id=str(len(order.items) + 1),
-                external_offer_id=offer[:128],
-                autopart_id=shipped.id,
-                oem=part.oem_number,
-                brand=part.brand.name,
-                name=part.name,
-                actual_oem=shipped.oem_number,
-                actual_brand=shipped.brand.name,
-                actual_name=shipped.name,
-                requested_qty=line_qty,
-                ship_qty=line_qty,
-                reject_qty=0,
-                requested_price=(price / units).quantize(Decimal("0.01")) if kit else price,
-                status=CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
-                source_payload=payload,
-            )
-            stock_order.items.append(
-                StockOrderItem(
-                    customer_order_item=item,
+                donor_id, free = await stock_donor(session, part_id, warehouse.id)
+                if free is None or free + settings.ozon_stock_buffer < line_qty:
+                    donor_id = part_id
+                allocation = [(donor_id, line_qty)]
+            else:
+                allocation = await allocate_stock(session, part_id, line_qty, warehouse.id)
+            for donor_id, ship_qty in allocation:
+                part, shipped = [
+                    await session.scalar(
+                        select(AutoPart)
+                        .options(selectinload(AutoPart.brand))
+                        .where(AutoPart.id == wanted)
+                    )
+                    for wanted in (part_id, donor_id)
+                ]
+                payload = {"ozon_sku": str(sku), "offer_id": offer, "vat": str(mapping.vat_rate)}
+                if kit:
+                    # Комплект раскрыт в детали: цена комплекта делится поровну на штуки.
+                    payload.update(kit_offer=True, kit_per_unit=per_kit, kit_primary=position == 0)
+                item = CustomerOrderItem(
+                    order=order,
+                    row_index=len(order.items) + 1,
+                    external_order_item_id=str(len(order.items) + 1),
+                    external_offer_id=offer[:128],
                     autopart_id=shipped.id,
-                    quantity=line_qty,
+                    oem=part.oem_number,
+                    brand=part.brand.name,
+                    name=part.name,
+                    actual_oem=shipped.oem_number,
+                    actual_brand=shipped.brand.name,
+                    actual_name=shipped.name,
+                    requested_qty=ship_qty,
+                    ship_qty=ship_qty,
+                    reject_qty=0,
+                    requested_price=(price / units).quantize(Decimal("0.01")) if kit else price,
+                    status=CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
+                    source_payload=payload,
                 )
-            )
+                stock_order.items.append(
+                    StockOrderItem(
+                        customer_order_item=item,
+                        autopart_id=shipped.id,
+                        quantity=ship_qty,
+                    )
+                )
     session.add_all([order, stock_order])
     await session.flush()
     link = OzonFulfillment(record_id=record.id, order_id=order.id, warehouse_id=warehouse.id)

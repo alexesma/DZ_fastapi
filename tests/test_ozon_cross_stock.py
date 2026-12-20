@@ -79,3 +79,22 @@ async def test_own_price_comes_from_the_latest_own_pricelist(
     await test_session.commit()
 
     assert await ozon_auto_stock.own_price(test_session, created_autopart.id) == 52
+
+
+async def test_order_is_split_between_crosses_when_one_is_not_enough(monkeypatch):
+    stock = {1: 3, 2: 5}
+
+    async def group(session, autopart_id):
+        return [1, 2]
+
+    async def free(session, part_id, warehouse_id):
+        return stock[part_id]
+
+    monkeypatch.setattr(ozon_auto_stock, "cross_group", group)
+    monkeypatch.setattr(ozon_auto_stock, "part_available", free)
+    monkeypatch.setattr(ozon_auto_stock.settings, "ozon_stock_buffer", 0)
+
+    assert await ozon_auto_stock.group_stock(None, 1, 1) == [(1, 3), (2, 5)]
+    assert await ozon_auto_stock.allocate_stock(None, 1, 4, 1) == [(2, 4)]
+    assert await ozon_auto_stock.allocate_stock(None, 1, 7, 1) == [(2, 5), (1, 2)]
+    assert await ozon_auto_stock.allocate_stock(None, 1, 10, 1) == [(2, 5), (1, 5)]

@@ -92,6 +92,11 @@ from dz_fastapi.schemas.partner import (
     SupplierResponseConfigUpdate,
 )
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
+from dz_fastapi.services.pricelist_health import (
+    add_position_counts,
+    config_health,
+    problem_provider_ids,
+)
 from dz_fastapi.services.utils import (
     brand_filters,
     individual_markups,
@@ -728,6 +733,7 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
         is_virtual: Optional[bool] = None,
         sort_by: Optional[str] = None,
         sort_dir: Optional[str] = None,
+        problem_only: bool = False,
     ) -> Dict[str, Any]:
         """
         Вернёт постранично список поставщиков
@@ -763,6 +769,8 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
         )
 
         filters = []
+        if problem_only:
+            filters.append(Provider.id.in_(await problem_provider_ids(session)))
         if search:
             filters.append(Provider.name.ilike(f"%{search}%"))
         if is_virtual is not None:
@@ -853,6 +861,11 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
             if abbr.provider_id not in abbr_dict:
                 abbr_dict[abbr.provider_id] = []
             abbr_dict[abbr.provider_id].append(abbr.abbreviation)
+        health = await config_health(
+            session,
+            [config.id for provider in providers for config in provider.pricelist_configs],
+        )
+        await add_position_counts(session, health)
         items: List[Dict[str, Any]] = []
         for provider in providers:
             provider_abbrs = abbr_dict.get(provider.id, [])
@@ -869,7 +882,12 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
                     "email_incoming_price": provider.email_incoming_price,
                     "email_contact": email_contact,
                     "pricelist_configs": [
-                        {"id": config.id, "name_price": config.name_price}
+                        {
+                            "id": config.id,
+                            "name_price": config.name_price,
+                            "is_active": config.is_active,
+                            **health.get(config.id, {}),
+                        }
                         for config in sorted(
                             provider.pricelist_configs,
                             key=lambda c: (
@@ -878,6 +896,9 @@ class CRUDProvider(CRUDBase[Provider, ProviderCreate, ProviderUpdate]):
                             ),
                         )
                     ],
+                    "order_schedule_enabled": bool(provider.order_schedule_enabled),
+                    "order_schedule_days": provider.order_schedule_days or [],
+                    "order_schedule_times": provider.order_schedule_times or [],
                     "last_email_uid": (_build_provider_last_email_uid(provider)),
                     "price_lists": [
                         {
