@@ -7,11 +7,13 @@ import httpx
 import pytest
 from openpyxl import load_workbook
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from dz_fastapi.api.ozon import daily_accruals, ozon_deductions
 from dz_fastapi.core.config import settings
 from dz_fastapi.main import app
+from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.finance import BankAccount, BankStatement, BankTransaction, BankTxnDirection
 from dz_fastapi.models.inventory import (
     MarkingCodeStatus,
@@ -2695,6 +2697,26 @@ async def test_ozon_batch_run_makes_one_draft_and_posts_after_all(
         assert response.status_code == 200, response.text
 
     root = "/customer-orders/assembly/ozon-batch"
+    # после загрузки товар оказался под артикулом DZ: берём его
+    twin = AutoPart(
+        brand_id=created_autopart.brand_id,
+        oem_number=f"DZ{created_autopart.oem_number}", name="Двойник",
+    )
+    brand = await test_session.get(Brand, created_autopart.brand_id)
+    brand.name = "DRAGONZAP"
+    test_session.add(twin)
+    await test_session.flush()
+    await test_session.execute(
+        update(StockByLocation)
+        .where(StockByLocation.autopart_id == created_autopart.id)
+        .values(autopart_id=twin.id)
+    )
+    await test_session.commit()
+    batch = (await async_client.get(root)).json()
+    assert {row["article"] for row in batch["sheet"]} == {f"DRAGONZAP {twin.oem_number}"}
+    assert {row["place"] for row in batch["sheet"]} == {created_storage.name}
+    created_autopart = twin
+
     run = (await async_client.post(f"{root}/run")).json()
     assert (run["count"], run["problems"]) == (3, []), run
     assert sorted(shipped) == ["LOST", "ONE", "TWO"]

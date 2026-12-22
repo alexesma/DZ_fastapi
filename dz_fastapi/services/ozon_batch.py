@@ -8,7 +8,7 @@
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, exists, func, select, update
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart, StorageLocation
@@ -25,6 +25,7 @@ from dz_fastapi.models.inventory import (
 from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
 from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrder, StockOrderItem
 from dz_fastapi.services.customer_assembly import confirm_own_pick, print_own_labels
+from dz_fastapi.services.ozon_auto_stock import stock_donor
 from dz_fastapi.services.ozon_fulfillment import (
     AWAITING_STATUSES,
     cancel_fulfillment,
@@ -121,7 +122,51 @@ async def _parts(session, ids) -> dict:
     }
 
 
+async def repick_missing(session, account: str) -> None:
+    """Сменить деталь в ещё не собранных строках, если её нет на складе.
+
+    Деталь выбирается при загрузке отправления. С тех пор мог прийти товар
+    или появиться кросс: берём тот, что лежит на полке.
+    """
+    rows = (await session.execute(
+        _open_lines(account)
+        .add_columns(OzonFulfillment.warehouse_id)
+        .where(
+            StockOrderItem.picked_quantity == 0,
+            ~exists().where(
+                CustomerOrderPickLabel.stock_order_item_id == StockOrderItem.id,
+                CustomerOrderPickLabel.cancelled_at.is_(None),
+            ),
+        )
+        .with_for_update(of=StockOrderItem)
+    )).all()
+    changed = False
+    for item, _, warehouse_id in rows:
+        on_shelf = await session.scalar(
+            select(func.sum(StockByLocation.quantity))
+            .join(StorageLocation, StorageLocation.id == StockByLocation.storage_location_id)
+            .where(StockByLocation.autopart_id == item.autopart_id,
+                   StorageLocation.warehouse_id == warehouse_id)
+        )
+        if on_shelf and on_shelf > 0:
+            continue
+        donor_id, free = await stock_donor(session, item.autopart_id, warehouse_id)
+        if donor_id == item.autopart_id or not free or free < item.quantity:
+            continue
+        part = (await _parts(session, [donor_id]))[donor_id]
+        customer_item = await session.get(CustomerOrderItem, item.customer_order_item_id)
+        item.autopart_id = customer_item.autopart_id = donor_id
+        customer_item.actual_oem = part.oem_number
+        customer_item.actual_brand = part.brand
+        customer_item.actual_name = part.name
+        await session.flush()
+        changed = True
+    if changed:
+        await session.commit()
+
+
 async def batch_list(session, account: str) -> dict:
+    await repick_missing(session, account)
     found = (await session.execute(
         _open_lines(account).add_columns(
             CustomerOrderItem.external_offer_id, OzonFulfillment.warehouse_id,
@@ -331,6 +376,7 @@ async def print_run(session, account: str, user_id: int, *, assemble: bool) -> d
     Отправления, которые собрать нельзя, не мешают остальным. После сохранения
     каждое подтверждается в Ozon, чтобы появились этикетки.
     """
+    await repick_missing(session, account)
     numbers = list(dict.fromkeys(
         record.external_id for _, record in (await session.execute(_open_lines(account))).all()
     ))
