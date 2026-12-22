@@ -69,7 +69,8 @@ def test_unclear_reply_does_not_decide_the_whole_order(text):
 @pytest.mark.parametrize("text,decision", [
     ("отказ", "reject"), ("Нет в наличии", "reject"), ("снят с производства", "reject"),
     ("есть", "confirm"), ("не нашли", "reject"), ("продали", "reject"),
-    ("в резерв", "confirm"), ("в реззерве", "confirm"), ("Зарезервировано", "confirm"), ("отказов нет", "confirm"),
+    ("в резерв", "confirm"), ("в реззерве", "confirm"),
+    ("Зарезервировано", "confirm"), ("отказов нет", "confirm"),
 ])
 def test_whole_order_replies(text, decision):
     assert whole(text) == decision
