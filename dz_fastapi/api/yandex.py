@@ -1,21 +1,29 @@
 """Страница «Яндекс Маркет»: подключение, заказы, ярлыки и отгрузки."""
 
-from datetime import date
+from datetime import date, timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.inventory import Warehouse
 from dz_fastapi.models.ozon import OzonOfferLink
-from dz_fastapi.models.partner import Customer, CustomerOrderItem, StockOrderItem
-from dz_fastapi.models.yandex import YandexOrder, YandexSettings
-from dz_fastapi.services import yandex_market, yandex_orders
+from dz_fastapi.models.partner import (
+    Customer,
+    CustomerOrderItem,
+    Provider,
+    ProviderPriceListConfig,
+    StockOrderItem,
+)
+from dz_fastapi.models.yandex import YandexOffer, YandexOrder, YandexSettings
+from dz_fastapi.services import yandex_market, yandex_money, yandex_orders, yandex_stock
 
 router = APIRouter(prefix="/yandex", tags=["yandex"], dependencies=[Depends(require_admin)])
 
@@ -49,6 +57,9 @@ async def status(session: AsyncSession = Depends(get_session)):
         "warehouse_id": row.warehouse_id if row else None,
         "synced_at": row.synced_at if row else None,
         "sync_error": row.sync_error if row else None,
+        "stock_mode": row.stock_mode if row else None,
+        "stock_config_id": row.stock_config_id if row else None,
+        "auto_stock": row.auto_stock if row else False,
     }
 
 
@@ -67,6 +78,10 @@ async def save_key(data: Key, session: AsyncSession = Depends(get_session)):
     if row is None:
         row = YandexSettings()
         session.add(row)
+    if row.business_id and row.business_id != found[0]["business"]["id"]:
+        # другой кабинет: его товары загрузим заново, сами ничего не отправляем
+        await session.execute(delete(YandexOffer))
+        row.auto_stock, row.synced_at, row.sync_error = False, None, None
     row.secret = yandex_market.encrypt_key(key)
     row.business_id = found[0]["business"]["id"]
     row.campaigns = [
@@ -262,5 +277,204 @@ async def link_offer(data: Link, session: AsyncSession = Depends(get_session)):
         )
         session.add(link)
     link.autopart_id = data.autopart_id
+    offer = await session.scalar(
+        select(YandexOffer).where(YandexOffer.offer_id == data.offer_id)
+    )
+    if offer:
+        offer.sent_stock = None
     await session.commit()
     return data
+
+
+@router.post("/offers/load")
+async def load_offers(session: AsyncSession = Depends(get_session)):
+    return await reply(yandex_stock.load_offers(session))
+
+
+@router.get("/offers")
+async def offers(
+    q: str | None = Query(None, max_length=100),
+    unlinked: bool = False,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=500),
+    session: AsyncSession = Depends(get_session),
+):
+    row, _ = await connected(session)
+    linked = exists().where(
+        OzonOfferLink.account_id == yandex_orders.account(row),
+        OzonOfferLink.offer_id == YandexOffer.offer_id,
+    )
+    statement = select(YandexOffer).where(YandexOffer.archived.is_(False))
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        statement = statement.where(
+            or_(YandexOffer.offer_id.ilike(pattern), YandexOffer.name.ilike(pattern))
+        )
+    if unlinked:
+        statement = statement.where(~linked)
+    total = await session.scalar(select(func.count()).select_from(statement.subquery()))
+    rows = (await session.scalars(
+        statement.order_by(YandexOffer.offer_id)
+        .limit(page_size).offset((page - 1) * page_size)
+    )).all()
+    links = await yandex_stock.links_of(session, row, [item.offer_id for item in rows])
+    parts = {
+        part.id: f"{part.brand.name} {part.oem_number}" for part in (await session.scalars(
+            select(AutoPart).options(selectinload(AutoPart.brand))
+            .where(AutoPart.id.in_(links.values()))
+        )).all()
+    }
+    calculator = await yandex_stock.StockCalculator.create(session, row)
+    waiting = await yandex_stock.waiting_orders(session)
+    items = []
+    for offer in rows:
+        part_id = links.get(offer.offer_id)
+        stock = await calculator.stock(part_id) if part_id else None
+        price = await yandex_stock.our_price(session, row, part_id) if part_id else None
+        items.append({
+            "offer_id": offer.offer_id,
+            "name": offer.name,
+            "part": parts.get(part_id),
+            "stock": None if stock is None else max(0, stock - waiting.get(offer.offer_id, 0)),
+            "sent_stock": offer.sent_stock,
+            "sent_at": offer.sent_at,
+            "our_price": float(price) if price else None,
+            "market_price": float(offer.market_price) if offer.market_price else None,
+            "error": offer.error,
+        })
+    return {"total": total, "items": items, "warning": calculator.problem}
+
+
+@router.get("/stock-sources")
+async def stock_sources(session: AsyncSession = Depends(get_session)):
+    rows = (await session.execute(
+        select(ProviderPriceListConfig.id, ProviderPriceListConfig.name_price, Provider.name)
+        .join(Provider, Provider.id == ProviderPriceListConfig.provider_id)
+        .where(ProviderPriceListConfig.is_active.is_(True))
+        .order_by(Provider.name, ProviderPriceListConfig.name_price)
+    )).all()
+    return [{"id": key, "name": label, "provider": name} for key, label, name in rows]
+
+
+class StockSettings(BaseModel):
+    mode: Literal["pricelist", "warehouse"]
+    config_id: int | None = Field(default=None, gt=0)
+    auto: bool = False
+
+
+@router.put("/stock-settings")
+async def save_stock_settings(data: StockSettings, session: AsyncSession = Depends(get_session)):
+    row, _ = await connected(session)
+    config_id = data.config_id if data.mode == "pricelist" else None
+    if data.mode == "pricelist" and (
+        config_id is None or not await session.get(ProviderPriceListConfig, config_id)
+    ):
+        raise HTTPException(422, "Выберите прайс, из которого брать остатки")
+    if (row.stock_mode, row.stock_config_id) != (data.mode, config_id):
+        # другой источник — все остатки надо передать заново
+        await session.execute(update(YandexOffer).values(sent_stock=None))
+    row.stock_mode, row.stock_config_id, row.auto_stock = data.mode, config_id, data.auto
+    await session.commit()
+    return data
+
+
+@router.post("/stocks/send")
+async def send_stocks(session: AsyncSession = Depends(get_session)):
+    return await reply(yandex_stock.publish_stocks(session))
+
+
+class Price(BaseModel):
+    offer_id: str = Field(min_length=1, max_length=255)
+    price: int = Field(gt=0, le=10_000_000)
+
+
+class Prices(BaseModel):
+    items: list[Price] = Field(min_length=1, max_length=500)
+
+
+@router.post("/prices")
+async def send_prices(data: Prices, session: AsyncSession = Depends(get_session)):
+    try:
+        return await reply(yandex_stock.publish_prices(
+            session, {item.offer_id: item.price for item in data.items},
+        ))
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+
+
+def period(date_from: date, date_to: date) -> tuple[str, str]:
+    if not timedelta(0) <= date_to - date_from <= timedelta(days=92):
+        raise HTTPException(422, "Выберите период не больше трёх месяцев")
+    return str(date_from), str(date_to)
+
+
+@router.get("/money")
+async def money(date_from: date, date_to: date, session: AsyncSession = Depends(get_session)):
+    row, key = await connected(session)
+    start, end = period(date_from, date_to)
+    rows = []
+    for shop in row.campaigns:
+        found = await reply(yandex_market.order_stats(key, shop["id"], start, end))
+        rows += [yandex_money.order_money(item) for item in found if not item.get("fake")]
+    return {"items": sorted(rows, key=lambda item: (item["date"] or "", item["order_id"]),
+                            reverse=True)}
+
+
+@router.get("/returns")
+async def returns(date_from: date, date_to: date, session: AsyncSession = Depends(get_session)):
+    row, key = await connected(session)
+    start, end = period(date_from, date_to)
+    items = []
+    for shop in row.campaigns:
+        for item in await reply(yandex_market.returns(key, shop["id"], start, end)):
+            point = item.get("logisticPickupPoint") or {}
+            address = point.get("address") or {}
+            items.append({
+                "id": item.get("id"),
+                "order_id": item.get("orderId"),
+                "type": item.get("returnType"),
+                "created_at": item.get("creationDate"),
+                "status": item.get("shipmentStatus"),
+                "amount": (item.get("amount") or {}).get("value"),
+                "point": ", ".join(filter(None, [
+                    point.get("name"), address.get("city"), address.get("street"),
+                    address.get("house"),
+                ])),
+                "pickup_till": item.get("pickupTillDate"),
+                "items": [{"offer_id": line.get("shopSku"), "count": line.get("count")}
+                          for line in item.get("items") or []],
+            })
+    return {"items": sorted(items, key=lambda item: item["created_at"] or "", reverse=True)}
+
+
+class Report(BaseModel):
+    kind: Literal[
+        "united-netting", "united-marketplace-services", "united-orders", "united-returns",
+        "goods-realization",
+    ]
+    date_from: date
+    date_to: date
+
+
+@router.post("/reports")
+async def order_report(data: Report, session: AsyncSession = Depends(get_session)):
+    row, key = await connected(session)
+    start, end = period(data.date_from, data.date_to)
+    if data.kind == "goods-realization":
+        # отчёт о реализации Маркет даёт по магазину за календарный месяц
+        shop = next(
+            (item for item in row.campaigns if item.get("model") == "FBS"), row.campaigns[0]
+        )
+        body = {"campaignId": shop["id"], "year": data.date_from.year,
+                "month": data.date_from.month}
+    else:
+        body = {"businessId": row.business_id, "dateFrom": start, "dateTo": end}
+    return {"report_id": await reply(yandex_market.generate_report(key, data.kind, body))}
+
+
+@router.get("/reports/{report_id}")
+async def report_status(report_id: str, session: AsyncSession = Depends(get_session)):
+    row, key = await connected(session)
+    report = await reply(yandex_market.report_info(key, row.business_id, report_id))
+    return {"status": report.get("status"), "file": report.get("file"),
+            "substatus": report.get("subStatus")}

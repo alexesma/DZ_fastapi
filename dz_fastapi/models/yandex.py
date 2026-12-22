@@ -4,7 +4,17 @@
 account_id вида «yandex:<кабинет>».
 """
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+)
 
 from dz_fastapi.core.db import Base
 from dz_fastapi.core.time import now_moscow
@@ -22,6 +32,26 @@ class YandexSettings(Base):
     warehouse_id = Column(Integer, ForeignKey("warehouse.id", ondelete="SET NULL"), nullable=True)
     synced_at = Column(DateTime(timezone=True), nullable=True)
     sync_error = Column(String(500), nullable=True)
+    # откуда берём остаток: "pricelist" (наш прайс) или "warehouse" (склад)
+    stock_mode = Column(String(12), nullable=True)
+    stock_config_id = Column(
+        Integer, ForeignKey("providerpricelistconfig.id", ondelete="SET NULL"), nullable=True
+    )
+    auto_stock = Column(Boolean, nullable=False, default=False)
+
+
+class YandexOffer(Base):
+    """Товар кабинета Маркета и что мы по нему отправили."""
+
+    __tablename__ = "yandex_offers"
+
+    offer_id = Column(String(255), nullable=False, unique=True, index=True)
+    name = Column(String(500), nullable=True)
+    archived = Column(Boolean, nullable=False, default=False)
+    market_price = Column(Numeric(12, 2), nullable=True)
+    sent_stock = Column(Integer, nullable=True)
+    sent_at = Column(DateTime(timezone=True), nullable=True)
+    error = Column(String(500), nullable=True)
 
 
 class YandexOrder(Base):

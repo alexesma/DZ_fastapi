@@ -89,3 +89,116 @@ async def test_order_goes_to_assembly_and_is_confirmed(
     stock_order = (await test_session.scalars(select(StockOrder))).one()
     await test_session.refresh(stock_order)
     assert stock_order.status == STOCK_ORDER_STATUS.ERROR
+
+
+async def test_offers_stock_and_prices(
+    async_client, market, test_session, created_autopart, created_storage, monkeypatch,
+):
+    calls, _ = market
+    sent = []
+    base = yandex_market.request
+
+    async def request(key, method, path, *, params=None, body=None):
+        if path == "v2/businesses/1/offer-mappings":
+            return {"result": {"offerMappings": [
+                {"offer": {"offerId": "YA-1", "name": "Деталь", "basicPrice": {"value": 900}}},
+                {"offer": {"offerId": "YA-2", "name": "Чужая"}},
+            ]}}
+        if path == "v3/businesses/1/warehouses":
+            return {"result": {"warehouses": [{"id": 77, "campaignId": 10}]}}
+        if path.endswith(("stocks/update", "offer-prices/update")):
+            sent.append((path, body))
+            return {"status": "OK", "result": {}}
+        return await base(key, method, path, params=params, body=body)
+
+    monkeypatch.setattr(yandex_market, "request", request)
+    warehouse = Warehouse(name="Yandex")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(StockByLocation(
+        autopart_id=created_autopart.id, storage_location_id=created_storage.id, quantity=5,
+    ))
+    created_autopart.wholesale_price = 250
+    await test_session.commit()
+    part_id, warehouse_id = created_autopart.id, warehouse.id
+
+    await async_client.put("/yandex/key", json={"key": "ACMA:secret-token"})
+    assert (await async_client.post("/yandex/offers/load")).json() == {"loaded": 2, "linked": 0}
+    await async_client.put("/yandex/offers", json={"offer_id": "YA-1", "autopart_id": part_id})
+    # без выбранного источника ничего не отправляем
+    assert (await async_client.post("/yandex/stocks/send")).status_code == 502
+    settings_row = await yandex_market.get_settings(test_session)
+    settings_row.warehouse_id = warehouse_id
+    await test_session.commit()
+    assert (await async_client.put(
+        "/yandex/stock-settings", json={"mode": "warehouse"}
+    )).status_code == 200
+
+    rows = (await async_client.get("/yandex/offers")).json()["items"]
+    assert (rows[0]["stock"], rows[0]["our_price"], rows[0]["market_price"]) == (5, 250.0, 900.0)
+    assert rows[1]["part"] is None and rows[1]["stock"] is None
+
+    result = (await async_client.post("/yandex/stocks/send")).json()
+    assert (result["sent"], result["rejected"]) == (1, 0)
+    assert sent[-1][1] == {"offers": [{"offerId": "YA-1", "count": 5, "partnerWarehouseId": 77}]}
+
+    response = await async_client.post(
+        "/yandex/prices", json={"items": [{"offer_id": "YA-1", "price": 990}]}
+    )
+    assert response.json() == {"sent": 1, "rejected": 0}
+    assert sent[-1][1] == {"offers": [
+        {"offerId": "YA-1", "price": {"value": 990, "currencyId": "RUR"}},
+    ]}
+    assert calls
+
+
+async def test_money_returns_and_reports(async_client, market, monkeypatch):
+    base = yandex_market.request
+
+    async def request(key, method, path, *, params=None, body=None):
+        if path == "v2/campaigns/10/stats/orders":
+            return {"result": {"orders": [
+                {
+                    "id": 1, "creationDate": "2026-12-01", "status": "DELIVERED",
+                    "items": [{"shopSku": "YA-1", "count": 1, "prices": [
+                        {"type": "BUYER", "total": 900}, {"type": "MARKETPLACE", "total": 100},
+                    ]}],
+                    "commissions": [{"type": "FEE", "actual": 150}],
+                    "payments": [{"type": "PAYMENT", "total": 850}],
+                },
+                {
+                    "id": 2, "creationDate": "2026-12-02", "status": "CANCELLED_IN_DELIVERY",
+                    "items": [{"shopSku": "YA-1", "count": 1, "prices": [{"total": 500}]}],
+                    "commissions": [{"type": "SORTING", "actual": 45}],
+                },
+            ]}}
+        if path == "v2/campaigns/10/returns":
+            return {"result": {"returns": [{
+                "id": 5, "orderId": 2, "returnType": "UNREDEEMED", "items": [
+                    {"shopSku": "YA-1", "count": 1},
+                ],
+                "logisticPickupPoint": {"name": "Пункт", "address": {"city": "Москва"}},
+            }]}}
+        if path == "v2/reports/united-netting/generate":
+            return {"result": {"reportId": "r-1"}}
+        if path == "v3/businesses/1/reports/info":
+            return {"result": {"reports": [
+                {"reportId": "r-1", "report": {"status": "DONE", "file": "https://x/r.zip"}},
+            ]}}
+        return await base(key, method, path, params=params, body=body)
+
+    monkeypatch.setattr(yandex_market, "request", request)
+    await async_client.put("/yandex/key", json={"key": "ACMA:secret-token"})
+    period = {"date_from": "2026-12-01", "date_to": "2026-12-22"}
+
+    rows = (await async_client.get("/yandex/money", params=period)).json()["items"]
+    assert [(row["order_id"], row["state"], row["net"]) for row in rows] == [
+        (2, "debt", -45.0), (1, "accrued", 850.0),
+    ]
+    assert rows[1]["paid"] == 850.0 and rows[1]["fees"][0]["name"] == "Размещение товара"
+    returned = (await async_client.get("/yandex/returns", params=period)).json()["items"]
+    assert (returned[0]["order_id"], returned[0]["point"]) == (2, "Пункт, Москва")
+    report = await async_client.post("/yandex/reports", json={"kind": "united-netting", **period})
+    assert report.json() == {"report_id": "r-1"}
+    assert (await async_client.get("/yandex/reports/r-1")).json()["file"] == "https://x/r.zip"
