@@ -3,9 +3,16 @@
 import pytest
 from sqlalchemy import select
 
-from dz_fastapi.models.inventory import StockByLocation, Warehouse
+from dz_fastapi.models.inventory import (
+    ShipmentDocument,
+    ShipmentDocumentItem,
+    ShipmentDocumentStatus,
+    StockByLocation,
+    Warehouse,
+)
 from dz_fastapi.models.ozon import OzonOfferLink
 from dz_fastapi.models.partner import STOCK_ORDER_STATUS, CustomerOrder, StockOrder, StockOrderItem
+from dz_fastapi.models.user import User
 from dz_fastapi.services import yandex_market
 
 ORDER = {
@@ -202,3 +209,57 @@ async def test_money_returns_and_reports(async_client, market, monkeypatch):
     report = await async_client.post("/yandex/reports", json={"kind": "united-netting", **period})
     assert report.json() == {"report_id": "r-1"}
     assert (await async_client.get("/yandex/reports/r-1")).json()["file"] == "https://x/r.zip"
+
+
+async def test_batch_print_posts_realization_and_not_found(
+    async_client, market, test_session, created_customers, created_autopart, created_storage,
+):
+    calls, orders = market
+    test_session.add(User(id=1, email="yandex@example.com", password_hash="test"))
+    warehouse = Warehouse(name="Yandex")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(StockByLocation(
+        autopart_id=created_autopart.id, storage_location_id=created_storage.id, quantity=10,
+    ))
+    created_autopart.wholesale_price = 100
+    await test_session.commit()
+    part_id, customer_id, warehouse_id = created_autopart.id, created_customers[0].id, warehouse.id
+    orders.append({**ORDER, "orderId": 556})
+    await async_client.put("/yandex/key", json={"key": "ACMA:secret-token"})
+    await async_client.put("/yandex/settings", json={
+        "customer_id": customer_id, "warehouse_id": warehouse_id,
+    })
+    await async_client.put("/yandex/offers", json={"offer_id": "YA-1", "autopart_id": part_id})
+    assert (await async_client.post("/yandex/sync")).json()["created"] == 2
+
+    batch = (await async_client.get("/yandex/batch")).json()
+    assert [(row["total"], row["picked"]) for row in batch["items"]] == [(4, 0)]
+    assert len(batch["sheet"]) == 2
+    listed = (await async_client.get(
+        "/customer-orders/", params={"customer_group": "ozon"}
+    )).json()
+    assert "555" in str(listed) and "556" in str(listed)
+
+    result = (await async_client.post("/yandex/batch/print")).json()
+    assert (result["count"], result["problems"]) == (2, []), result
+    run = (await async_client.get(f"/yandex/batch/runs/{result['document_id']}")).json()
+    assert {row["posting_number"] for row in run["sheet"]} == {"555", "556"}
+    assert run["sheet"][0]["assembled"] is True
+    assert [call for call in calls if call[1].endswith("/status")]
+    assert (await async_client.get("/yandex/batch")).json()["items"] == []
+
+    response = await async_client.post("/yandex/batch/orders/556/not-found")
+    assert response.status_code == 200, response.text
+    lines = (await test_session.scalars(
+        select(ShipmentDocumentItem)
+        .where(ShipmentDocumentItem.document_id == result["document_id"])
+    )).all()
+    assert sum(line.quantity for line in lines) == 2
+
+    orders[:] = [{**ORDER, "status": "DELIVERY", "substatus": None}]
+    await async_client.post("/yandex/sync")
+    document = await test_session.get(ShipmentDocument, result["document_id"])
+    await test_session.refresh(document)
+    assert document.status == ShipmentDocumentStatus.POSTED

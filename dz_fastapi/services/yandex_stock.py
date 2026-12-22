@@ -54,6 +54,7 @@ async def load_offers(session) -> dict:
             session.add(offer)
         offer.name = str(data.get("name") or "")[:500]
         offer.archived = bool(data.get("archived"))
+        offer.image = next(iter(data.get("pictures") or []), "")[:1000] or None
         price = (data.get("basicPrice") or {}).get("value")
         offer.market_price = Decimal(str(price)) if price is not None else None
         if await offer_link(session, row, offer_id, brands):

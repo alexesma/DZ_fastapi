@@ -48,6 +48,7 @@ class YandexOffer(Base):
     offer_id = Column(String(255), nullable=False, unique=True, index=True)
     name = Column(String(500), nullable=True)
     archived = Column(Boolean, nullable=False, default=False)
+    image = Column(String(1000), nullable=True)
     market_price = Column(Numeric(12, 2), nullable=True)
     sent_stock = Column(Integer, nullable=True)
     sent_at = Column(DateTime(timezone=True), nullable=True)

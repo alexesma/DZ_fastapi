@@ -10,7 +10,7 @@ from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from dz_fastapi.api.deps import require_admin
+from dz_fastapi.api.deps import get_current_user, require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.inventory import Warehouse
@@ -22,8 +22,15 @@ from dz_fastapi.models.partner import (
     ProviderPriceListConfig,
     StockOrderItem,
 )
+from dz_fastapi.models.user import User
 from dz_fastapi.models.yandex import YandexOffer, YandexOrder, YandexSettings
-from dz_fastapi.services import yandex_market, yandex_money, yandex_orders, yandex_stock
+from dz_fastapi.services import (
+    yandex_batch,
+    yandex_market,
+    yandex_money,
+    yandex_orders,
+    yandex_stock,
+)
 
 router = APIRouter(prefix="/yandex", tags=["yandex"], dependencies=[Depends(require_admin)])
 
@@ -416,6 +423,7 @@ async def money(date_from: date, date_to: date, session: AsyncSession = Depends(
     for shop in row.campaigns:
         found = await reply(yandex_market.order_stats(key, shop["id"], start, end))
         rows += [yandex_money.order_money(item) for item in found if not item.get("fake")]
+    await yandex_money.add_costs(session, row, rows)
     return {"items": sorted(rows, key=lambda item: (item["date"] or "", item["order_id"]),
                             reverse=True)}
 
@@ -478,3 +486,57 @@ async def report_status(report_id: str, session: AsyncSession = Depends(get_sess
     report = await reply(yandex_market.report_info(key, row.business_id, report_id))
     return {"status": report.get("status"), "file": report.get("file"),
             "substatus": report.get("subStatus")}
+
+
+async def batch_action(request):
+    try:
+        return await reply(request)
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+
+
+@router.get("/batch")
+async def batch(session: AsyncSession = Depends(get_session)):
+    return await yandex_batch.batch_list(session)
+
+
+class Scan(BaseModel):
+    code: str | None = Field(default=None, max_length=300)
+    autopart_id: int | None = Field(default=None, gt=0)
+
+
+@router.post("/batch/scan")
+async def batch_scan(
+    data: Scan, session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    if not (data.code or data.autopart_id):
+        raise HTTPException(422, "Отсканируйте деталь")
+    result = await batch_action(yandex_batch.batch_scan(
+        session, user.id, code=data.code, autopart_id=data.autopart_id,
+    ))
+    await session.commit()
+    return result
+
+
+@router.post("/batch/print")
+async def batch_print(
+    session: AsyncSession = Depends(get_session), user: User = Depends(get_current_user),
+):
+    return await batch_action(yandex_batch.print_run(session, user.id))
+
+
+@router.get("/batch/runs")
+async def batch_runs(session: AsyncSession = Depends(get_session)):
+    return await yandex_batch.list_runs(session)
+
+
+@router.get("/batch/runs/{document_id}")
+async def batch_run(document_id: int, session: AsyncSession = Depends(get_session)):
+    return await yandex_batch.run_sheet(session, document_id)
+
+
+@router.post("/batch/orders/{order_id}/not-found")
+async def batch_not_found(order_id: int, session: AsyncSession = Depends(get_session)):
+    await batch_action(yandex_batch.report_not_found(session, order_id))
+    return {"cancelled": True}

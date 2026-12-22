@@ -15,7 +15,6 @@ from sqlalchemy.orm import selectinload
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart
-from dz_fastapi.models.inventory import CustomerOrderPickLabel, ReserveStatus, StockReserve
 from dz_fastapi.models.ozon import OzonOfferLink
 from dz_fastapi.models.partner import (
     CUSTOMER_ORDER_ITEM_STATUS,
@@ -27,7 +26,7 @@ from dz_fastapi.models.partner import (
     StockOrderItem,
 )
 from dz_fastapi.models.yandex import YandexOrder, YandexSettings
-from dz_fastapi.services import yandex_market
+from dz_fastapi.services import yandex_batch, yandex_market
 from dz_fastapi.services.diadoc_shipment_import import load_brand_index
 from dz_fastapi.services.ozon_auto_stock import allocate_stock
 from dz_fastapi.services.ozon_kits import kit_components
@@ -143,43 +142,6 @@ async def create_stock_order(session, row: YandexSettings, record: YandexOrder) 
         await cover_from_pricelist(session, item, row.warehouse_id)
 
 
-async def _close_cancelled(session, record: YandexOrder) -> None:
-    """Отменённый на Маркете заказ убираем из сборки и снимаем его резерв."""
-    order = await session.get(CustomerOrder, record.customer_order_id)
-    if order is None or order.deleted_at is not None:
-        return
-    lines = (await session.scalars(
-        select(StockOrderItem)
-        .join(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
-        .where(CustomerOrderItem.order_id == order.id)
-    )).all()
-    stock_orders = [
-        await session.get(StockOrder, stock_order_id)
-        for stock_order_id in {line.stock_order_id for line in lines}
-    ]
-    labels = (await session.scalars(
-        select(CustomerOrderPickLabel).where(
-            CustomerOrderPickLabel.stock_order_item_id.in_([line.id for line in lines]),
-            CustomerOrderPickLabel.cancelled_at.is_(None),
-        ).with_for_update()
-    )).all()
-    if any(line.picked_quantity for line in lines) or any(
-        stock_order.shipment_document_id for stock_order in stock_orders
-    ):
-        record.error = "Заказ отменён, но уже собирается: верните товар на место вручную"
-        return
-    now = now_moscow()
-    for label in labels:
-        label.cancelled_at = now
-        reserve = await session.get(StockReserve, label.reserve_id) if label.reserve_id else None
-        if reserve is not None and reserve.status == ReserveStatus.ACTIVE:
-            reserve.status = ReserveStatus.RELEASED
-            reserve.released_at = now
-    for stock_order in stock_orders:
-        stock_order.status = STOCK_ORDER_STATUS.ERROR
-    order.deleted_at = now
-
-
 def needs_stock_order(record: YandexOrder) -> bool:
     return (
         record.program_type in OUR_STOCK_MODELS
@@ -220,7 +182,10 @@ async def sync_orders(session, days: int = 14) -> dict:
                     await create_stock_order(session, row, record)
                     created += 1
                 elif record.status == "CANCELLED" and record.customer_order_id:
-                    await _close_cancelled(session, record)
+                    if not await yandex_batch.cancel_order(session, record):
+                        record.error = (
+                            "Заказ отменён, но реализация уже проведена: оформите возврат"
+                        )
         except (ValueError, LookupError, SQLAlchemyError) as error:
             logger.warning("Yandex order %s was not processed: %s", order_id, error)
             await session.refresh(record)
@@ -229,6 +194,7 @@ async def sync_orders(session, days: int = 14) -> dict:
                 else "Не удалось создать складской заказ, смотрите журнал"
             )
             failed += 1
+    await yandex_batch.post_accepted(session)
     row.synced_at = now_moscow()
     row.sync_error = None
     await session.commit()

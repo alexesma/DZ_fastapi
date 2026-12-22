@@ -2,6 +2,8 @@
 
 from decimal import Decimal
 
+from dz_fastapi.services.yandex_stock import links_of, our_price
+
 FEE_NAMES = {
     "FEE": "Размещение товара",
     "LOYALTY_PARTICIPATION_FEE": "Программа лояльности и отзывы за баллы",
@@ -58,3 +60,27 @@ def order_money(order: dict) -> dict:
         "net": float(net),
         "paid": float(paid),
     }
+
+
+async def add_costs(session, settings_row, rows: list[dict]) -> None:
+    """Наша оптовая за заказ и что остаётся после неё."""
+    offers = {item["offer_id"] for row in rows for item in row["items"]}
+    links = await links_of(session, settings_row, offers)
+    prices = {}
+    for row in rows:
+        cost = Decimal("0")
+        for item in row["items"]:
+            part_id = links.get(item["offer_id"])
+            if part_id not in prices:
+                prices[part_id] = (
+                    await our_price(session, settings_row, part_id) if part_id else None
+                )
+            if prices[part_id] is None:
+                cost = None
+                break
+            cost += prices[part_id] * int(item["count"] or 0)
+        sold = row["state"] in ("accrued", "waiting")
+        row["cost"] = float(cost) if cost is not None and sold else None
+        row["profit"] = (
+            float(Decimal(str(row["net"])) - cost) if cost is not None and sold else None
+        )

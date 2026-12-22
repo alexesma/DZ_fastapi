@@ -82,6 +82,9 @@ def _received_day(received_at: datetime | None) -> date | None:
     return local.date()
 
 
+MARKETPLACE_SOURCES = ("ozon", "yandex")
+
+
 async def list_assembly_page(
     session: AsyncSession, *, customer_id: int | None = None,
     customer_group: str | None = None, date_from: date | None = None,
@@ -766,6 +769,12 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
             .with_for_update()
         )
         ozon_warehouse_id = None
+        if order.external_source == "yandex":
+            from dz_fastapi.models.yandex import YandexSettings
+
+            ozon_warehouse_id = await session.scalar(
+                select(YandexSettings.warehouse_id).limit(1)
+            )
         if order.external_source == "ozon":
             from dz_fastapi.models.ozon import OzonFulfillment
 
@@ -959,15 +968,14 @@ async def create_realization_draft(
     )).scalars().all()
     if len(locked) != len(selected_ids) or any(row.deleted_at is not None for row in locked):
         raise ValueError("Один из заказов не найден")
-    if any(row.external_source == "ozon" for row in locked) and (
-        len(locked) != 1 or warehouse_id is None or vat_by_item is None
-    ):
-        raise ValueError("Создайте реализацию по этому отправлению в разделе Ozon Seller")
+    marketplace = any(row.external_source in MARKETPLACE_SOURCES for row in locked)
+    if marketplace and (len(locked) != 1 or warehouse_id is None or vat_by_item is None):
+        raise ValueError("Создайте реализацию по этому отправлению в сборке маркетплейса")
     customers = {row.customer_id for row in locked}
     if len(customers) != 1:
         raise ValueError("В один документ можно объединить только заказы одного клиента")
     data = await list_assembly(session, order_ids=selected_ids, limit=len(selected_ids))
-    if not any(row.external_source == "ozon" for row in locked):
+    if not marketplace:
         preview = await realization_preview(session, locked, data)
         if preview["conflicts"]:
             raise ValueError(preview["conflicts"][0])
