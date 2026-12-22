@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -49,9 +50,11 @@ async def test_all_inbound_document_types_and_no_echo(
     session.add_all([company, warehouse])
     await session.flush()
     org, wh, product, customer_ref, provider_ref = (str(uuid4()) for _ in range(5))
+    monkeypatch.setenv("ONE_C_WAREHOUSE_GUID_MAP", json.dumps({wh: warehouse.id}))
     for kind, entries in (
-        ("organization", [{"ref": org, "inn": company.inn, "kpp": company.kpp}]),
-        ("warehouse", [{"ref": wh, "name": warehouse.name}]),
+        ("organization", [{"ref": org, "inn": company.inn, "kpp": ""}]),
+        ("warehouse", [{"ref": wh, "name": warehouse.name},
+                       {"ref": str(uuid4()), "name": warehouse.name}]),
         ("product", [{"ref": product, "code": f"DZ-{created_autopart.id}",
                       "article": created_autopart.oem_number}]),
         ("counterparty", [{"ref": customer_ref, "inn": customer.inn, "kpp": customer.kpp},

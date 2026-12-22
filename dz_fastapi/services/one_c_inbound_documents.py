@@ -1,5 +1,6 @@
 """Create operational drafts and orders from complete UNF snapshots."""
 
+import json
 import os
 from decimal import Decimal, InvalidOperation
 
@@ -101,11 +102,17 @@ async def match_party(session, raw, customer):
         raise ValueError("Контрагент не найден в полном справочнике УНФ")
     model = Customer if customer else Provider
     key = _party_key(data.get("inn"), data.get("kpp"))
-    if key:
-        candidates = (await session.scalars(select(model).where(
-            model.inn == str(data["inn"]).strip(),
-        ))).all()
-        candidates = [party for party in candidates if _party_key(party.inn, party.kpp) == key]
+    inn = str(data.get("inn") or "").strip()
+    if key or (inn.isdigit() and len(inn) == 10 and not data.get("kpp")):
+        candidates = (await session.scalars(select(model).where(model.inn == inn))).all()
+        if key:
+            candidates = [party for party in candidates if _party_key(party.inn, party.kpp) == key]
+        else:
+            name = str(data.get("name") or "").strip().casefold()
+            candidates = [party for party in candidates if name in {
+                str(party.name or "").strip().casefold(),
+                str(party.legal_name or "").strip().casefold(),
+            }]
     else:
         name = str(data.get("name") or "").strip()
         candidates = (await session.scalars(select(model).where(
@@ -115,6 +122,22 @@ async def match_party(session, raw, customer):
         candidates = [party for party in candidates if _guid(
             "counterparty", f"{role}:{party.id}"
         ) == ref]
+    if not candidates:
+        role = "customer" if customer else "provider"
+        types = ("shipment", "customer_order", "customer_return") if customer else (
+            "supplier_receipt", "supplier_order", "supplier_return"
+        )
+        events = (await session.execute(select(
+            OneCExchangeEvent.payload[role]["id"].as_integer()
+        ).where(OneCExchangeEvent.entity_type.in_(types),
+                OneCExchangeEvent.ed_message_no.is_not(None),
+                OneCExchangeEvent.ed_odata_expected["party_ref"].as_string() == ref)
+            .distinct())).scalars().all()
+        ids = {value for value in events if value is not None}
+        if len(ids) == 1:
+            known = await session.get(model, next(iter(ids)))
+            if known and (not inn or not known.inn or known.inn == inn):
+                candidates = [known]
     if len(candidates) != 1:
         raise ValueError("Не удалось однозначно сопоставить контрагента по ИНН/КПП или GUID")
     return candidates[0]
@@ -125,8 +148,11 @@ async def match_organization(session, raw):
     data = (await catalogue(session, "organization", {ref})).get(ref)
     key = _party_key(data.get("inn"), data.get("kpp")) if data else None
     companies = (await session.scalars(select(CompanyProfile))).all()
+    inn = str(data.get("inn") or "").strip() if data else ""
     matched = [company for company in companies
-               if key and _party_key(company.inn, company.kpp) == key]
+               if (key and _party_key(company.inn, company.kpp) == key)
+               or (inn.isdigit() and len(inn) == 10 and not data.get("kpp")
+                   and company.inn == inn)]
     if len(matched) != 1 or matched[0].ozon_account_id:
         raise ValueError("Организация УНФ не сопоставлена с основным юридическим лицом DragonZap")
 
@@ -141,9 +167,28 @@ async def match_warehouse(session, raw, rows):
     data = (await catalogue(session, "warehouse", {ref})).get(ref)
     if not data:
         raise ValueError("Склад отсутствует в полном справочнике УНФ")
+    try:
+        mappings = json.loads(os.getenv("ONE_C_WAREHOUSE_GUID_MAP", "{}"))
+    except json.JSONDecodeError:
+        raise ValueError("Некорректная настройка ONE_C_WAREHOUSE_GUID_MAP") from None
+    if not isinstance(mappings, dict):
+        raise ValueError("ONE_C_WAREHOUSE_GUID_MAP должен содержать объект GUID → ID")
+    if ref in mappings:
+        warehouse = await session.get(Warehouse, mappings[ref])
+        if warehouse is None or not warehouse.is_active:
+            raise ValueError("Сопоставленный склад DragonZap отсутствует или отключён")
+        return warehouse
+    name = str(data.get("name") or "").strip().lower()
+    entry = OneCODataCatalogEntry
+    same_name = (await session.scalars(select(entry).join(
+        OneCODataCatalogState, (entry.kind == OneCODataCatalogState.kind)
+        & (entry.scan == OneCODataCatalogState.active_scan),
+    ).where(entry.kind == "warehouse",
+            func.lower(entry.data["name"].as_string()) == name))).all()
+    if len([row for row in same_name if not row.data.get("deleted")]) != 1:
+        raise ValueError("В УНФ несколько складов с этим названием; укажите соответствие GUID")
     warehouses = (await session.scalars(select(Warehouse).where(
-        Warehouse.is_active.is_(True),
-        func.lower(Warehouse.name) == str(data.get("name") or "").strip().lower(),
+        Warehouse.is_active.is_(True), func.lower(Warehouse.name) == name,
     ))).all()
     if len(warehouses) != 1:
         raise ValueError("Не удалось однозначно сопоставить склад УНФ")
