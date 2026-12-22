@@ -1053,6 +1053,10 @@ async def post_supplier_receipt(
         raise ValueError("Технический приход проводится автоматически и заменяется настоящим")
 
     if receipt.posted_at is None:
+        if receipt.source_one_c:
+            from dz_fastapi.services.one_c_inbound_identity import require_current_inbound
+
+            await require_current_inbound(session, "supplier_receipt", receipt.id)
         current_dt = now_moscow()
         order_item_ids = [
             int(receipt_item.supplier_order_item_id)

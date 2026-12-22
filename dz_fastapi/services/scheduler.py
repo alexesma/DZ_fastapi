@@ -694,6 +694,21 @@ async def process_one_c_enterprise_handshake_task(app: FastAPI):
         logger.exception("EnterpriseData stall check failed")
 
 
+async def process_one_c_inbound_documents_task(app: FastAPI):
+    from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+    from dz_fastapi.services.one_c_inbound_documents import import_ready_documents
+
+    try:
+        async with app.state.session_factory() as session:
+            await lock_enterprise_dispatch(session)
+            result = await import_ready_documents(session)
+            await session.commit()
+        if result.get("created"):
+            logger.info("UNF inbound operational documents: %s", result)
+    except Exception:
+        logger.exception("UNF inbound document import failed")
+
+
 def start_scheduler(app: FastAPI):
     scheduler = AsyncIOScheduler()
     scheduler.configure(
@@ -723,6 +738,18 @@ def start_scheduler(app: FastAPI):
             max_instances=1,
             coalesce=True,
         )
+
+    scheduler.add_job(
+        func=process_one_c_inbound_documents_task,
+        trigger="interval",
+        args=[app],
+        id="one_c_inbound_documents",
+        name="Create operational documents received from UNF",
+        seconds=60,
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
 
     scheduler.add_job(
         func=process_manual_customer_pricelists_task,

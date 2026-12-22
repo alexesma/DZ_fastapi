@@ -1415,6 +1415,8 @@ class CustomerOrderItem(Base):
 
 
 class SupplierOrder(Base):
+    source_one_c = Column(Boolean, nullable=False, default=False, server_default="false")
+    one_c_number = Column(String(50), nullable=True)
     provider_id = Column(Integer, ForeignKey("provider.id"), nullable=False)
     provider_config_id = Column(
         Integer,
@@ -1621,6 +1623,8 @@ class ClientContract(Base):
 
 
 class SupplierReceipt(Base):
+    source_one_c = Column(Boolean, nullable=False, default=False, server_default="false")
+    one_c_number = Column(String(50), nullable=True)
     provider_id = Column(Integer, ForeignKey("provider.id"), nullable=False)
     warehouse_id = Column(
         Integer,

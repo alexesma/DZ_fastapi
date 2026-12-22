@@ -790,6 +790,8 @@ async def enterprise_data_restore_event(
     event = await session.get(OneCExchangeEvent, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="Событие не найдено")
+    if (event.payload or {}).get("unf_origin"):
+        raise HTTPException(409, "Документ уже создан в УНФ")
     event.ed_excluded_at = None
     event.ed_exclusion_reason = None
     event.ed_last_error = None

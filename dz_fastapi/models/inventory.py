@@ -1718,6 +1718,7 @@ class StockDocument(Base):
     notes = Column(Text, nullable=True)
 
     # ── Синхронизация с 1С ──────────────────────────────────────────────────
+    source_one_c = Column(Boolean, nullable=False, default=False, server_default="false")
     external_id = Column(
         String(100), nullable=True, index=True, comment="GUID документа в 1С"
     )
@@ -2012,6 +2013,7 @@ class ShipmentDocument(Base):
     notes = Column(Text, nullable=True)
 
     # ── Синхронизация с 1С ──────────────────────────────────────────────────
+    source_one_c = Column(Boolean, nullable=False, default=False, server_default="false")
     external_id = Column(
         String(100), nullable=True, index=True, comment="GUID документа в 1С"
     )

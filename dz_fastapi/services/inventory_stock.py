@@ -1860,6 +1860,13 @@ async def post_stock_document(
     ):
         raise ValueError(f"Документ нельзя провести (текущий: {doc.status})")
 
+    if doc.source_one_c:
+        from dz_fastapi.services.marking_codes import autoparts_marked_by_category
+        from dz_fastapi.services.one_c_inbound_identity import require_current_inbound
+
+        await require_current_inbound(session, "stock_document", doc.id)
+        if await autoparts_marked_by_category(session, [item.autopart_id for item in doc.items]):
+            raise ValueError("Для складского документа УНФ с маркировкой требуется сверка кодов")
     processed = 0
     movements_created = 0
     received_part_ids = set()
@@ -1869,14 +1876,20 @@ async def post_stock_document(
         if qty <= 0:
             continue
 
+        # A UNF write-off by warehouse without a cell consumes FIFO in that warehouse.
+        warehouse_writeoff = (
+            doc.source_one_c and doc.doc_type == StockDocumentType.MANUAL_WRITEOFF
+            and doc.warehouse_id is not None and item.storage_location_id is None
+        )
         # Resolve storage_location: item → document warehouse RECEIVING
-        if item.storage_location_id is None and doc.warehouse_id is not None:
+        if (not warehouse_writeoff and item.storage_location_id is None
+                and doc.warehouse_id is not None):
             wh = await get_warehouse_by_id(session, doc.warehouse_id)
             if wh:
                 loc = await ensure_receiving_location(session, wh)
                 item.storage_location_id = loc.id
 
-        if item.storage_location_id is None:
+        if item.storage_location_id is None and not warehouse_writeoff:
             logger.warning(
                 "StockDocument item id=%s: no storage_location — skipping",
                 item.id,
@@ -1918,6 +1931,7 @@ async def post_stock_document(
                 session,
                 autopart_id=item.autopart_id,
                 storage_location_id=item.storage_location_id,
+                warehouse_id=doc.warehouse_id if warehouse_writeoff else None,
                 quantity=qty,
                 movement_type=MovementType.WRITEOFF,
                 reference_id=doc.id,
@@ -1930,7 +1944,7 @@ async def post_stock_document(
 
     doc.status = StockDocumentStatus.POSTED
     doc.posted_at = now_moscow()
-    doc.sync_status = SyncStatus.PENDING
+    doc.sync_status = SyncStatus.SYNCED if doc.source_one_c else SyncStatus.PENDING
     await session.flush()
     source_switches = []
     for autopart_id in sorted(received_part_ids):
@@ -2063,7 +2077,7 @@ async def unpost_stock_document(
         processed += 1
 
     doc.status = StockDocumentStatus.CANCELLED
-    doc.sync_status = SyncStatus.PENDING
+    doc.sync_status = SyncStatus.SYNCED if doc.source_one_c else SyncStatus.PENDING
     await session.flush()
     from dz_fastapi.services.one_c_outbox import EVENT_CANCELLED, enqueue_stock_document_event
 
@@ -2712,6 +2726,10 @@ async def post_shipment_document(
         raise ValueError(f"Накладная {doc_id} не найдена")
     if doc.status != ShipmentDocumentStatus.DRAFT:
         raise ValueError(f"Накладная уже в статусе «{doc.status}» — провести нельзя")
+    if doc.source_one_c:
+        from dz_fastapi.services.one_c_inbound_identity import require_current_inbound
+
+        await require_current_inbound(session, "shipment", doc.id)
     from dz_fastapi.services.ozon_fulfillment import assert_ozon_post_allowed
 
     is_ozon = await assert_ozon_post_allowed(session, doc)
@@ -2727,7 +2745,8 @@ async def post_shipment_document(
     movements_created = 0
     reserves_released = 0
     lot_ids: list[int] = []
-    auto_fifo_codes = not is_ozon and await shipment_codes_auto_fifo(session)
+    auto_fifo_codes = (not doc.source_one_c and not is_ozon
+                       and await shipment_codes_auto_fifo(session))
 
     for item in doc.items:
         stats = await _consume_shipment_item(
@@ -2739,7 +2758,7 @@ async def post_shipment_document(
 
     doc.status = ShipmentDocumentStatus.POSTED
     doc.posted_at = now_moscow()
-    doc.sync_status = SyncStatus.PENDING
+    doc.sync_status = SyncStatus.SYNCED if doc.source_one_c else SyncStatus.PENDING
     from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
 
     request_unf_number = (
@@ -3165,6 +3184,10 @@ async def confirm_return_from_customer(
     }:
         raise ValueError("Подтвердить приёмку можно только для APPROVED или SHIPPED")
 
+    if doc.source_one_c:
+        from dz_fastapi.services.one_c_inbound_identity import require_current_inbound
+
+        await require_current_inbound(session, "customer_return", doc.id)
     fallback_warehouse_id = (
         doc.shipment_document.warehouse_id if doc.shipment_document is not None else None
     )
@@ -3316,6 +3339,10 @@ async def ship_return_to_supplier(
         raise LookupError("Возврат поставщику не найден")
     if doc.status != ReturnDocumentStatus.APPROVED:
         raise ValueError("Отгрузить можно только возврат в статусе APPROVED")
+    if doc.source_one_c:
+        from dz_fastapi.services.one_c_inbound_identity import require_current_inbound
+
+        await require_current_inbound(session, "supplier_return", doc.id)
 
     scans = scans or {}
     if scans.keys() - {item.id for item in doc.items}:

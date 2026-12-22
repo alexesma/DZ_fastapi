@@ -7069,6 +7069,8 @@ async def send_supplier_orders(
     default_stub_email = await _supplier_order_stub_address_from_settings(session)
 
     for order in orders:
+        if order.source_one_c:
+            continue
         if not order.items:
             # Все позиции убрали (удалили в заказе поставщику или клиент
             # отказался): пустое письмо поставщику уходить не должно.

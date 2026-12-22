@@ -130,6 +130,7 @@ async def auto_draft_posted_shipments(
                 select(ShipmentDocument.id)
                 .where(
                     ShipmentDocument.status == ShipmentDocumentStatus.POSTED,
+                    ShipmentDocument.source_one_c.is_(False),
                     ShipmentDocument.posted_at >= since,
                     ShipmentDocument.customer_id.is_not(None),
                     ~_has_outgoing_document(),

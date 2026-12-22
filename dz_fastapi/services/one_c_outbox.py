@@ -738,6 +738,9 @@ async def enqueue_one_c_event(
             .with_for_update()
         )
     ).scalar_one_or_none()
+    if latest is not None and (latest.payload or {}).get("unf_origin"):
+        # Local physical handling of an imported document must not recreate it in UNF.
+        return latest
     if latest is not None and not (latest.payload or {}).get("unf_numbering"):
         payload.pop("unf_numbering", None)
     if latest is not None and (latest.payload or {}).get("unf_numbering"):

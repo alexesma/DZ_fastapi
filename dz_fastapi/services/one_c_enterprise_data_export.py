@@ -222,9 +222,9 @@ def _customer_order_key(
 ) -> None:
     """Ссылка на заказ клиента, уже переданный в УНФ."""
     node = _add(parent, "Заказ")
-    _add(node, "Ссылка", _guid("customer-order", order["document_id"]))
+    _add(node, "Ссылка", order.get("_unf_ref") or _guid("customer-order", order["document_id"]))
     _add(node, "Дата", _datetime(order.get("document_date")))
-    _add(node, "Номер", _one_c_number(order["document_id"]))
+    _add(node, "Номер", order.get("accounting_number") or _one_c_number(order["document_id"]))
     _organization(node, company)
 
 

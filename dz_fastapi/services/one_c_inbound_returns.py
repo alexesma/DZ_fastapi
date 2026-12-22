@@ -213,7 +213,11 @@ async def import_ready_returns(session, limit=10):
         else:
             try:
                 async with session.begin_nested():
-                    result = await import_unf_return(session, row.kind, row.ref, basis[0], None)
+                    from dz_fastapi.services.one_c_inbound_documents import import_unf_document
+
+                    result = await import_unf_document(
+                        session, row.kind, row.ref, basis_id=basis[0]
+                    )
                 created += int(result["created"])
             except ValueError as exc:
                 error = str(exc)

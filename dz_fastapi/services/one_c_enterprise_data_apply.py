@@ -7,7 +7,7 @@ import logging
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -57,7 +57,8 @@ async def _sent_events(session: AsyncSession, entity_type: str) -> list[OneCExch
         select(OneCExchangeEvent)
         .where(
             OneCExchangeEvent.entity_type == entity_type,
-            OneCExchangeEvent.ed_message_no.is_not(None),
+            or_(OneCExchangeEvent.ed_message_no.is_not(None),
+                OneCExchangeEvent.payload["unf_origin"].as_boolean().is_(True)),
         )
         .order_by(OneCExchangeEvent.id.desc())
     )
@@ -148,6 +149,17 @@ async def apply_inbox(
                         "number": document.get("number"),
                     }
                 )
+                continue
+            if (event.payload or {}).get("unf_origin"):
+                if (document.get("deleted") or document.get("posted") is False
+                        or document.get("number") != event.payload.get("document_number")):
+                    event.ed_last_error = "Документ изменён в УНФ после импорта; требуется сверка"
+                if document.get("posted") is not None or document.get("deleted"):
+                    event.ed_unf_posted = bool(
+                        document.get("posted") and not document.get("deleted")
+                    )
+                event.ed_unf_received_at = received
+                outcome["matched"] += 1
                 continue
             event.ed_unf_ref = document.get("ref")
             event.ed_unf_number = document.get("number")

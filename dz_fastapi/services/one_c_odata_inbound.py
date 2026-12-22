@@ -37,6 +37,20 @@ async def inbound_jobs(session):
 
 
 async def store_inbound_page(session, kind, scan, offset, rows):
+    from dz_fastapi.services.one_c_inbound_identity import source_fingerprint
+
+    if rows:
+        entry = OneCODataCatalogEntry
+        previous = (await session.scalars(select(entry).join(
+            OneCODataCatalogState, (entry.kind == OneCODataCatalogState.kind)
+            & (entry.scan == OneCODataCatalogState.active_scan),
+        ).where(entry.kind == kind, entry.ref.in_({row["ref"] for row in rows})))).all()
+        checked = {row.ref: row.data for row in previous
+                   if row.data.get("import_attempted") and not row.data.get("import_error")}
+        for row in rows:
+            old = checked.get(row["ref"])
+            if old and source_fingerprint(old) == source_fingerprint(row):
+                row["import_attempted"] = True
     return await store_catalog_page(session, kind, scan, offset, rows, page_size=INBOUND_PAGE_SIZE)
 
 

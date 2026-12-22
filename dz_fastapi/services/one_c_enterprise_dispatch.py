@@ -410,7 +410,8 @@ async def _shipment_payload(
                 OneCExchangeEvent.entity_type == ENTITY_CUSTOMER_ORDER,
                 OneCExchangeEvent.entity_id == shipment.customer_order_id,
                 OneCExchangeEvent.event_type == EVENT_POSTED,
-                OneCExchangeEvent.ed_message_no.is_not(None),
+                or_(OneCExchangeEvent.ed_message_no.is_not(None),
+                    OneCExchangeEvent.payload["unf_origin"].as_boolean().is_(True)),
             )
             .order_by(OneCExchangeEvent.id.desc())
             .limit(1)
@@ -419,6 +420,8 @@ async def _shipment_payload(
             order_payload = order_event.payload or {}
             payload["customer_order"] = {
                 "document_id": shipment.customer_order_id,
+                "_unf_ref": order_event.ed_unf_ref,
+                "accounting_number": order_event.ed_unf_number,
                 "document_date": order_payload.get("document_date")
                 or order_payload.get("created_at"),
             }
@@ -615,6 +618,8 @@ async def _build_current_payload(
 async def _current_payload(
     session: AsyncSession, event: OneCExchangeEvent, *, repair_receipt: bool = True
 ) -> dict:
+    if (event.payload or {}).get("unf_origin"):
+        raise ValueError("Документ создан в УНФ и уже зарегистрирован там")
     payload = await _build_current_payload(session, event, repair_receipt=repair_receipt)
     if (event.payload or {}).get("unf_numbering"):
         payload = {**payload, "unf_numbering": True,

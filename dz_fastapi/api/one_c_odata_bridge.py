@@ -23,7 +23,12 @@ from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
 from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
-from dz_fastapi.services.one_c_inbound_returns import import_ready_returns, import_unf_return
+from dz_fastapi.services.one_c_inbound_documents import (
+    auto_import_enabled,
+    import_ready_documents,
+    import_unf_document,
+)
+from dz_fastapi.services.one_c_inbound_returns import import_ready_returns
 from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
 from dz_fastapi.services.one_c_odata_balances import (
     balance_jobs,
@@ -426,7 +431,8 @@ async def get_inbound(
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
-    return await inbound_report(session, kind, offset, limit)
+    return {**await inbound_report(session, kind, offset, limit),
+            "auto_import_enabled": auto_import_enabled()}
 
 
 @router.get("/inbound/{kind}/{ref}")
@@ -451,7 +457,7 @@ async def create_inbound_return(
 ):
     await lock_enterprise_dispatch(session)
     try:
-        result = await import_unf_return(session, kind, str(ref), body.basis_id, user.id)
+        result = await import_unf_document(session, kind, str(ref), user.id, body.basis_id)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     await session.commit()
@@ -502,5 +508,27 @@ async def set_numbering_pilot(
 async def auto_import_unf_returns(session: AsyncSession = Depends(get_session)):
     await lock_enterprise_dispatch(session)
     result = await import_ready_returns(session)
+    await session.commit()
+    return result
+
+
+@router.post("/inbound/{kind}/{ref}/import")
+async def create_inbound_document(
+    kind: InboundKind, ref: UUID,
+    session: AsyncSession = Depends(get_session), user: User = Depends(require_admin),
+):
+    await lock_enterprise_dispatch(session)
+    try:
+        result = await import_unf_document(session, kind, str(ref), user.id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.post("/inbound-auto-documents", dependencies=[Depends(require_bridge_token)])
+async def auto_import_unf_documents(session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    result = await import_ready_documents(session)
     await session.commit()
     return result

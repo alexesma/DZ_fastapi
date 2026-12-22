@@ -247,6 +247,10 @@ try {
         }
     } catch { Write-BridgeLog "Inbound job discovery failed: $($_.Exception.Message)" }
     try {
+        $importedDocs = Invoke-BridgeRequest $api "$endpoint/inbound-auto-documents" @{}
+        if ($importedDocs.enabled) { Write-BridgeLog "Inbound drafts created: $($importedDocs.created)" }
+    } catch { Write-BridgeLog "Inbound document import failed: $($_.Exception.Message)" }
+    try {
         $imported = Invoke-BridgeRequest $api "$endpoint/inbound-auto-returns" @{}
         if ($imported.enabled) { Write-BridgeLog "Inbound returns created: $($imported.created)" }
     } catch { Write-BridgeLog "Inbound return import failed: $($_.Exception.Message)" }
