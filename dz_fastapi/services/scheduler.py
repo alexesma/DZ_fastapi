@@ -147,6 +147,7 @@ from dz_fastapi.services.supplier_order_responses import (
 from dz_fastapi.services.supplier_workflow import mark_auto_refused_supplier_items
 from dz_fastapi.services.watchlist import send_watchlist_daily_notifications
 from dz_fastapi.services.watchlist_site import check_watchlist_site
+from dz_fastapi.services.wb_orders import run_wb_orders_task
 from dz_fastapi.services.yandex_orders import run_yandex_orders_task
 from dz_fastapi.services.yandex_stock import run_yandex_stock_task
 
@@ -1598,6 +1599,11 @@ def start_scheduler(app: FastAPI):
     # без сохранённого токена задача ничего не делает
     scheduler.add_job(
         run_yandex_orders_task, "interval", args=[app], id="yandex_orders",
+        minutes=10, replace_existing=True, max_instances=1,
+    )
+
+    scheduler.add_job(
+        run_wb_orders_task, "interval", args=[app], id="wb_orders",
         minutes=10, replace_existing=True, max_instances=1,
     )
 

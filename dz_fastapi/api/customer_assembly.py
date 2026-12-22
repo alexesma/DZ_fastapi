@@ -347,7 +347,7 @@ async def preview_realization(
         raise HTTPException(status_code=404, detail="Один из заказов не найден")
     if len({order.customer_id for order in orders}) != 1:
         raise HTTPException(status_code=409, detail="Выберите заказы одного клиента")
-    if any(order.external_source in ("ozon", "yandex") for order in orders):
+    if any(order.external_source in ("ozon", "yandex", "wildberries") for order in orders):
         raise HTTPException(
             status_code=409, detail="Создайте реализацию по заказу в сборке маркетплейса"
         )

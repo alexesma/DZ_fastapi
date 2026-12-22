@@ -54,6 +54,7 @@ from dz_fastapi.api.shipment_corrections import router as shipment_corrections_r
 from dz_fastapi.api.telegram_outbox import router as telegram_outbox_router
 from dz_fastapi.api.trips import router as trips_router
 from dz_fastapi.api.watchlist import router as watchlist_router
+from dz_fastapi.api.wb import router as wb_router
 from dz_fastapi.api.webchat import router as webchat_router
 from dz_fastapi.api.yandex import router as yandex_router
 from dz_fastapi.core.config import settings
@@ -256,6 +257,7 @@ app.include_router(shipment_corrections_router)
 app.include_router(finance_router, dependencies=AUTH_REQUIRED)
 app.include_router(ozon_router)
 app.include_router(yandex_router)
+app.include_router(wb_router)
 app.include_router(tiss_router)
 app.include_router(suppliers_api_router)
 app.include_router(emex_router)

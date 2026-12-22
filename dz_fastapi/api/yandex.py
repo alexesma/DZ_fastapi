@@ -207,13 +207,20 @@ async def change_order(
     models, sources, new_status, substatus = ACTIONS[action]
     if record.program_type not in models or record.status not in sources:
         raise HTTPException(409, "Это действие сейчас недоступно для заказа")
-    if action == "ready":
-        await reply(yandex_market.set_boxes(
-            key, record.campaign_id, order_id, record.payload.get("items") or [],
+    if action == "ready" and record.customer_order_id:
+        # та же проверка маркировки, что и в «Сборке Яндекс»
+        try:
+            await reply(yandex_batch.confirm_assembled(session, record))
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+    else:
+        if action == "ready":
+            await reply(yandex_market.set_boxes(
+                key, record.campaign_id, order_id, record.payload.get("items") or [],
+            ))
+        await reply(yandex_market.set_status(
+            key, record.campaign_id, order_id, new_status, substatus,
         ))
-    await reply(yandex_market.set_status(
-        key, record.campaign_id, order_id, new_status, substatus,
-    ))
     record.status, record.substatus = new_status, substatus
     await session.commit()
     return {"status": new_status, "substatus": substatus}
@@ -540,3 +547,12 @@ async def batch_run(document_id: int, session: AsyncSession = Depends(get_sessio
 async def batch_not_found(order_id: int, session: AsyncSession = Depends(get_session)):
     await batch_action(yandex_batch.report_not_found(session, order_id))
     return {"cancelled": True}
+
+
+@router.post("/batch/orders/{order_id}/confirm")
+async def batch_confirm(order_id: int, session: AsyncSession = Depends(get_session)):
+    try:
+        await reply(yandex_batch.retry_confirm(session, order_id))
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from None
+    return {"status": "assembled"}

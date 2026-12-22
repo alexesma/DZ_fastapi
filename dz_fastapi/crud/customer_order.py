@@ -177,7 +177,7 @@ class CRUDCustomerOrder:
         if customer_id is not None:
             stmt = stmt.where(CustomerOrder.customer_id == customer_id)
         # заказы маркетплейса — отдельная группа: среди оптовых и розничных их нет
-        marketplaces = ("ozon", "yandex")
+        marketplaces = ("ozon", "yandex", "wildberries")
         not_ozon = or_(
             CustomerOrder.external_source.is_(None),
             CustomerOrder.external_source.not_in(marketplaces),

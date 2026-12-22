@@ -2710,7 +2710,7 @@ async def _stock_orders_of(session: AsyncSession, document_id: int) -> list[Stoc
         .join(ShipmentDocumentItem,
               ShipmentDocumentItem.customer_order_item_id == CustomerOrderItem.id)
         .where(ShipmentDocumentItem.document_id == document_id,
-               CustomerOrder.external_source.in_(("ozon", "yandex")))
+               CustomerOrder.external_source.in_(("ozon", "yandex", "wildberries")))
     )
     return list((await session.scalars(
         select(StockOrder).where(

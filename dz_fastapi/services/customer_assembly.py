@@ -82,7 +82,7 @@ def _received_day(received_at: datetime | None) -> date | None:
     return local.date()
 
 
-MARKETPLACE_SOURCES = ("ozon", "yandex")
+MARKETPLACE_SOURCES = ("ozon", "yandex", "wildberries")
 
 
 async def list_assembly_page(
@@ -775,6 +775,10 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
             ozon_warehouse_id = await session.scalar(
                 select(YandexSettings.warehouse_id).limit(1)
             )
+        if order.external_source == "wildberries":
+            from dz_fastapi.models.wb import WbSettings
+
+            ozon_warehouse_id = await session.scalar(select(WbSettings.warehouse_id).limit(1))
         if order.external_source == "ozon":
             from dz_fastapi.models.ozon import OzonFulfillment
 

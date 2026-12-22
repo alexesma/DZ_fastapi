@@ -82,13 +82,19 @@ async def business_orders(key: str, business_id: int, body: dict) -> list[dict]:
     return rows
 
 
-async def set_boxes(key: str, campaign_id: int, order_id: int, items: list[dict]):
-    """Все товары заказа в одной коробке."""
+async def set_boxes(
+    key: str, campaign_id: int, order_id: int, items: list[dict], marks: dict | None = None
+):
+    """Все товары заказа в одной коробке; marks: коды маркировки по id товара."""
+    lines = []
+    for item in items:
+        line = {"id": item["id"], "fullCount": item["count"]}
+        if (marks or {}).get(item["id"]):
+            line["instances"] = [{"cis": code} for code in marks[item["id"]]]
+        lines.append(line)
     await request(
         key, "PUT", f"v2/campaigns/{campaign_id}/orders/{order_id}/boxes",
-        body={"boxes": [{"items": [
-            {"id": item["id"], "fullCount": item["count"]} for item in items
-        ]}]},
+        body={"boxes": [{"items": lines}]},
     )
 
 
