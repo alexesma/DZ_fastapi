@@ -225,12 +225,40 @@ _WHOLE_ORDER_CONFIRM_RE = re.compile(
     r"\b(?:вс[её]\s+(?:ок|хорошо|есть|в\s+наличии)|отказов\s+нет)\b",
     re.I,
 )
+# Отказ или неполное количество по конкретным артикулам. Артикул здесь может
+# быть и чисто цифровым: рядом со словом «отказ» это не количество.
+_LINE_ARTICLE = (
+    r"(?:(?=[A-Za-z0-9._/-]*[0-9])[A-Za-z0-9][A-Za-z0-9._/-]{3,}[A-Za-z0-9])"
+)
+_LINE_REJECT = (
+    r"(?:отказ(?!ов\s+нет)\w*|нет(?:\s+в\s+наличии)?\b|отсутству\w+|не\s+будет\b"
+    r"|не\s+(?:с)?можем(?:\s+поставить)?|снят\w*(?:\s+с\s+производства)?)"
+)
+_LINE_NOUN = r"(?:(?:позици\w*|поз\.|артикул\w*|арт\.|товар\w*|номер\w*)\s*[№#:]?\s*)?"
+_LINE_LIST = rf"{_LINE_ARTICLE}(?:\s*(?:,|;|\bи\b)\s*{_LINE_ARTICLE})*"
 _REJECT_BEFORE_ARTICLE_RE = re.compile(
-    r"\b(?:отказ|нет|отсутствует)\s+(?:по\s+)?"
-    r"(?:позици\w*|артикул\w*|товар\w*)\s+"
-    r"(?P<article>[A-Za-z0-9._/-]+)",
+    rf"\b(?:{_LINE_REJECT}|кроме)[ \t]*[:—–-]?[ \t]*(?:по[ \t]+)?{_LINE_NOUN}"
+    rf"(?P<articles>{_LINE_LIST})",
     re.I,
 )
+_REJECT_AFTER_ARTICLE_RE = re.compile(
+    rf"(?P<article>{_LINE_ARTICLE})[ \t]*[:—–-]?[ \t]*{_LINE_REJECT}", re.I
+)
+_PARTIAL_AFTER_ARTICLE_RE = re.compile(
+    rf"(?P<article>{_LINE_ARTICLE})[ \t]*[:—–-]?[ \t]*"
+    r"(?:(?:есть|в\s+наличии)\s+)?только\s+(?P<qty>[0-9]{1,4})\b",
+    re.I,
+)
+# Артикул или «отказ» перед словом отказа: он относится к тому, что слева.
+_ENDS_WITH_ARTICLE_RE = re.compile(rf"(?:{_LINE_ARTICLE}|отказ\w*)[ \t]*[:—–-]?[ \t]*$", re.I)
+# Речь о части заказа: такой ответ нельзя применить ко всему заказу.
+_PART_OF_ORDER_RE = re.compile(
+    r"\bкроме\b|\bчастичн\w*|\bпо\s+(?:одн\w+|двум|тр[её]м|нескольк\w+|част\w+)\b"
+    r"|\bпо\s+(?:позици|артикул)\w*",
+    re.I,
+)
+# Добавляются к словам из настроек поставщика.
+_ALWAYS_REJECT_KEYWORDS = ["отсутству", "не будет", "снят с производства"]
 _MAX_INT32 = 2_147_483_647
 _AUTO_CONFIRM_MISSING_COMMENT = (
     "Автоподтверждено: позиция отсутствует в ответе " "(режим исключений)"
@@ -1462,7 +1490,13 @@ def _normalize_keywords(values: object, defaults: list[str]) -> set[str]:
         if not normalized:
             continue
         result.add(normalized)
-        result.add(normalized.split(" ")[0])
+        # ответ разбирается по словам: «в резерве» должно находиться и по
+        # «резерве», а предлоги и «не» сами по себе ничего не значат
+        first, *rest = normalized.split(" ")
+        if first == "в" and rest:
+            result.add(rest[0])
+        elif len(first) >= 3:
+            result.add(first)
     return result
 
 
@@ -1499,12 +1533,38 @@ def _parse_text_value_after_article(
         if normalized_text in confirm_keywords:
             return "confirm", None
         for keyword in reject_keywords:
-            if keyword and keyword in normalized_text:
+            if keyword and _keyword_in_text(keyword, normalized_text):
                 return "reject", 0
         for keyword in confirm_keywords:
-            if keyword and keyword in normalized_text:
+            if keyword and _keyword_in_text(keyword, normalized_text):
                 return "confirm", None
     return None, None
+
+
+def _keyword_in_text(marker: str, text: str) -> bool:
+    """Слово или фраза целиком; у длинных слов допускаем окончания."""
+    ending = r"\w*" if len(marker) >= 4 else r"(?!\w)"
+    return re.search(rf"(?<!\w){re.escape(marker)}{ending}", text) is not None
+
+
+def _is_line_article(value: str) -> bool:
+    return bool(_ARTICLE_TOKEN_RE.fullmatch(value) or re.fullmatch(r"[0-9]{7,}", value))
+
+
+def _explicit_line_decisions(text: str) -> list[tuple[str, str, int, str]]:
+    """(артикул, reject|confirm, количество, что написано)."""
+    found = []
+    for match in _PARTIAL_AFTER_ARTICLE_RE.finditer(text):
+        qty = int(match.group("qty"))
+        found.append((match.group("article"), "confirm" if qty else "reject", qty, "только"))
+    for match in _REJECT_AFTER_ARTICLE_RE.finditer(text):
+        found.append((match.group("article"), "reject", 0, "отказ"))
+    for match in _REJECT_BEFORE_ARTICLE_RE.finditer(text):
+        if _ENDS_WITH_ARTICLE_RE.search(text[: match.start()]):
+            continue
+        for article in re.findall(_LINE_ARTICLE, match.group("articles")):
+            found.append((article, "reject", 0, "отказ"))
+    return [row for row in found if _is_line_article(row[0].rstrip(".,;:"))]
 
 
 def _keyword_matches_text_token(
@@ -1518,11 +1578,7 @@ def _keyword_matches_text_token(
         marker = str(keyword or "").strip()
         if not marker:
             continue
-        if len(marker) == 1:
-            if normalized == marker:
-                return True
-            continue
-        if normalized == marker or marker in normalized:
+        if normalized == marker or _keyword_in_text(marker, normalized):
             return True
     return False
 
@@ -1679,27 +1735,30 @@ def _parse_supplier_text_response(
         if existing_is_numeric and not parsed_is_numeric:
             result.rows[existing_index] = parsed_row
     if value_mode in {"text", "both"}:
-        for match in _REJECT_BEFORE_ARTICLE_RE.finditer(text or ""):
-            article = match.group("article").rstrip(".,;:")
+        for article, decision, qty, raw in _explicit_line_decisions(text or ""):
+            article = article.rstrip(".,;:")
             oem_key = _normalize_oem_key(article)
-            if not _ARTICLE_TOKEN_RE.fullmatch(article) or not oem_key:
+            if not oem_key:
                 continue
-            reject_row = ParsedSupplierResponseRow(
+            line_row = ParsedSupplierResponseRow(
                 oem_number=article,
                 brand_name=None,
-                confirmed_quantity=0,
+                confirmed_quantity=qty,
                 response_price=None,
                 response_comment=None,
-                response_status_raw="отказ",
-                text_decision="reject",
+                response_status_raw=raw,
+                text_decision=decision,
             )
             existing_index = rows_by_oem.get(oem_key)
             if existing_index is None:
                 rows_by_oem[oem_key] = len(result.rows)
-                result.rows.append(reject_row)
+                result.rows.append(line_row)
                 result.parsed_positions += 1
-            else:
-                result.rows[existing_index] = reject_row
+            elif not (decision == result.rows[existing_index].text_decision == "reject"):
+                result.rows[existing_index] = line_row
+            result.unresolved = [
+                note for note in result.unresolved if not note.startswith(f"{article}:")
+            ]
     return result
 
 
@@ -1712,17 +1771,19 @@ def _detect_global_text_decision(
     normalized_text = normalize_external_status_text(text)
     if not normalized_text:
         return None, None
+    if _PART_OF_ORDER_RE.search(text):
+        return None, None
     if _WHOLE_ORDER_CONFIRM_RE.search(text):
         return "confirm", "всё подтверждено"
     reject_set = _normalize_keywords(
         reject_keywords,
         _DEFAULT_REJECT_KEYWORDS,
-    )
+    ) | _normalize_keywords(_ALWAYS_REJECT_KEYWORDS, [])
     for keyword in sorted(reject_set, key=len, reverse=True):
         marker = str(keyword or "").strip()
         if not marker:
             continue
-        if marker in normalized_text:
+        if _keyword_in_text(marker, normalized_text):
             return "reject", marker
     confirm_set = _normalize_keywords(
         confirm_keywords,
@@ -1732,7 +1793,7 @@ def _detect_global_text_decision(
         marker = str(keyword or "").strip()
         if not marker:
             continue
-        if marker in normalized_text:
+        if _keyword_in_text(marker, normalized_text):
             return "confirm", marker
     return None, None
 
@@ -6140,7 +6201,10 @@ async def process_supplier_response_messages(
                 if not parsed_text_rows and not parsed_response_file:
                     if (
                         (parsed_text.rows or parsed_text.unresolved)
-                        and not _WHOLE_ORDER_CONFIRM_RE.search(response_text_with_subject)
+                        and (
+                            not _WHOLE_ORDER_CONFIRM_RE.search(response_text_with_subject)
+                            or _PART_OF_ORDER_RE.search(response_text_with_subject)
+                        )
                     ):
                         # A line-level reply that failed to match must not
                         # become a rejection of the entire supplier order.
