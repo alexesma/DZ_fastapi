@@ -13,8 +13,10 @@ from dz_fastapi.services.supplier_soap import SupplierApiError, call, number, wh
 TITLE = "All4car"
 SEARCH_URL = "http://pr.all4car.ru/partnersWS_35/service.asmx"
 BASKET_URL = "http://pr.all4car.ru/a4c/WS/Basket2017.asmx"
-CONFIRMED = ("куплено", "обработано складом", "готово к выдаче", "выдано")
-REFUSED = ("нет в наличии", "снято")
+# коды состояний: 2 куплено, 3 на складе, 4 готово, 5 выдано, 6 нет в наличии, 7 снято
+CONFIRMED = (2, 3, 4, 5)
+REFUSED = (6, 7)
+FINAL = (5, 6, 7)
 
 
 def _raise_errors(result) -> None:
@@ -128,24 +130,25 @@ async def place(creds: dict, lines: list) -> dict:
 
 
 def _order_row(order, reference: str | None) -> dict:
-    status = (order.findtext("status") or "").strip()
-    quantity = whole(order.findtext("qty")) or 0
+    # имена полей — из живого ответа сервиса, описание на сайте от них отличается
+    state = whole(order.findtext("state"))
+    quantity = whole(order.findtext("amount")) or 0
     confirmed = None
-    if status.lower() in CONFIRMED:
+    if state in CONFIRMED:
         confirmed = quantity
-    elif status.lower() in REFUSED:
+    elif state in REFUSED:
         confirmed = 0
     currency = order.findtext("currency")
     return {
         "reference": reference,
-        "number": order.get("id"),
+        "number": order.findtext("ordrNo"),
         "date": (order.findtext("dt") or "")[:10],
         "brand": order.findtext("make"),
-        "oem": order.findtext("code"),
+        "oem": order.findtext("partCode"),
         "quantity": quantity,
         "price": number(order.findtext("price")) if currency in (None, "RUR", "RURB") else None,
-        "status": status,
-        "final": status.lower() in REFUSED or status.lower() == "выдано",
+        "status": (order.findtext("stateName") or "").strip(),
+        "final": state in FINAL,
         "confirmed": confirmed,
     }
 

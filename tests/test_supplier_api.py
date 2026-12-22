@@ -159,3 +159,22 @@ async def test_froza_access_is_confirmed_by_own_orders(soap):
         "<ClientOrderDetails><global_id>1</global_id></ClientOrderDetails>"
     )
     await froza.check(CREDS)
+
+
+async def test_all4car_order_history_is_read(soap):
+    answers, _ = soap
+    # поля, как в живом ответе All4car
+    answers["SearchOrders"] = (
+        '<ordersResult records="2" xmlns=""><order><dt>2026-12-22T00:00:00</dt>'
+        "<partCode>90109W0006</partCode><amount>8</amount><currency>RUR</currency>"
+        '<price plogo="">150</price><stateName>Новый заказ</stateName><state>0</state>'
+        "<ordrNo>1699225</ordrNo><make>TOYOTA</make></order>"
+        '<order><amount only="true">20</amount><stateName>Нет в наличии</stateName>'
+        "<state>6</state></order></ordersResult>"
+    )
+    first, second = await all4car.orders(CREDS, 30)
+    assert (first["oem"], first["quantity"], first["number"], first["status"]) == (
+        "90109W0006", 8, "1699225", "Новый заказ",
+    )
+    assert first["confirmed"] is None and not first["final"]
+    assert second["confirmed"] == 0 and second["final"]
