@@ -806,6 +806,7 @@ async def list_tracking_history(
             SupplierOrder.created_at.label("created_at"),
             SupplierOrderItem.received_at.label("received_at"),
             SupplierOrder.status.label("order_status"),
+            SupplierOrderItem.response_status_raw.label("response_status_raw"),
         )
         .join(
             SupplierOrderItem,
@@ -934,7 +935,8 @@ async def list_tracking_history(
                 "order_status": current_status,
                 "item_status": None,
                 "external_status_source": None,
-                "external_status_raw": None,
+                # что ответил поставщик (по почте или по API)
+                "external_status_raw": row.response_status_raw,
                 "needs_status_mapping": False,
                 "actual_lead_days": _actual_lead_days(
                     row.created_at, row.received_at

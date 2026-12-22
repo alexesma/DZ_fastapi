@@ -79,6 +79,22 @@ class PrintFormTemplate(Base):
     )
 
 
+class ApiServiceSetting(Base):
+    """Ключ внешнего сервиса, введённый в «API сервисы». Хранится зашифрованным."""
+
+    service = Column(String(32), unique=True, nullable=False, index=True)
+    secret = Column(String(1024), nullable=False)
+    # Чем заказывать и на какого нашего поставщика записывать заказы.
+    contract_id = Column(String(64), nullable=True)
+    outlet_id = Column(String(64), nullable=True)
+    phone = Column(String(30), nullable=True)
+    provider_id = Column(Integer, ForeignKey("provider.id", ondelete="SET NULL"), nullable=True)
+    updated_at = Column(
+        DateTime(timezone=True), default=now_moscow,
+        onupdate=now_moscow, nullable=False,
+    )
+
+
 class CustomerOrderInboxSettings(Base):
     lookback_days = Column(Integer, default=1)
     mark_seen = Column(Boolean, default=False)

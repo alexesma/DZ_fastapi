@@ -180,6 +180,7 @@ from dz_fastapi.models.process_architecture import ProcessArchitectureAnnotation
 from dz_fastapi.models.relay import RelayHeartbeat  # noqa
 from dz_fastapi.models.settings import CompanyProfile  # noqa
 from dz_fastapi.models.settings import (
+    ApiServiceSetting,
     CustomerOrderInboxSettings,
     DiadocIntegrationSettings,
     ExecutionTrace,
@@ -283,6 +284,7 @@ __all__ = [
     "ExternalStatusUnmapped",
     "PriceCheckSchedule",
     "PrintFormTemplate",
+    "ApiServiceSetting",
     "PriceCheckLog",
     "ProductionSettings",
     "SchedulerSetting",

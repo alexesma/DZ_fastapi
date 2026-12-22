@@ -47,6 +47,7 @@ from dz_fastapi.api.reclamation import router as reclamation_router
 from dz_fastapi.api.regulatory import router as regulatory_router
 from dz_fastapi.api.resend_webhook import router as resend_webhook_router
 from dz_fastapi.api.scan import router as scan_router
+from dz_fastapi.api.services_tiss import router as tiss_router
 from dz_fastapi.api.settings import router as settings_router
 from dz_fastapi.api.shipment_corrections import router as shipment_corrections_router
 from dz_fastapi.api.telegram_outbox import router as telegram_outbox_router
@@ -252,4 +253,5 @@ app.include_router(inventory_router)
 app.include_router(shipment_corrections_router)
 app.include_router(finance_router, dependencies=AUTH_REQUIRED)
 app.include_router(ozon_router)
+app.include_router(tiss_router)
 app.include_router(emex_router)

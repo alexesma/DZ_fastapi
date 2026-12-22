@@ -65,6 +65,7 @@ from dz_fastapi.schemas.partner import (
     ProviderCreate,
     ProviderPriceListConfigCreate,
 )
+from dz_fastapi.services import tiss_orders
 from dz_fastapi.services.autopurchase import create_autopurchase_run, execute_next_autopurchase_run
 from dz_fastapi.services.crosses import sync_automatic_oem_crosses
 from dz_fastapi.services.customer_orders import (
@@ -1342,6 +1343,20 @@ def start_scheduler(app: FastAPI):
         replace_existing=True,
     )
 
+    scheduler.add_job(
+        func=sync_tiss_orders_task,
+        trigger="cron",
+        args=[app],
+        id="sync_tiss_orders",
+        name="Sync TISS order statuses",
+        hour="7-21",
+        minute="*/20",
+        second=40,
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+
     # ── 16. Получение писем в inbox ───────────────────────────────────────
     # Рабочий день 08–18 МСК, каждые N мин
     scheduler.add_job(
@@ -2238,6 +2253,22 @@ async def sync_diadoc_inbound_task(app: FastAPI):
                         f"входящих документов Диадок.\nТекст ошибки: {e}"
                     ),
                 )
+
+
+async def sync_tiss_orders_task(app: FastAPI):
+    async with tracked_execution(
+        app,
+        trace_type="scheduler_job",
+        job_key="sync_tiss_orders",
+        job_name="Sync TISS order statuses",
+    ) as trace:
+        async with app.state.session_factory() as session:
+            try:
+                trace.details["summary"] = await tiss_orders.sync_statuses(session)
+            except Exception as error:
+                logger.error("Error syncing TISS orders: %s", error, exc_info=True)
+                trace.details["error"] = str(error)[:2000]
+                trace.details["__trace_status"] = "error"
 
 
 async def sync_reclamations_task(app: FastAPI):
