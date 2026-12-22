@@ -1,13 +1,14 @@
 """Остаток Ozon берётся у кросса с наибольшим свободным количеством."""
 
 from datetime import date
+from types import SimpleNamespace
 
 from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.cross import AutoPartCross
 from dz_fastapi.models.inventory import StockByLocation, Warehouse
 from dz_fastapi.models.partner import PriceList, PriceListAutoPartAssociation
 from dz_fastapi.services import ozon_auto_stock
-from dz_fastapi.services.ozon_order_money import order_money
+from dz_fastapi.services.ozon_order_money import order_money, typical_logistics
 from dz_fastapi.services.ozon_seller import finance_entries
 
 
@@ -150,3 +151,38 @@ def test_order_money_joins_accruals_to_posting_lines():
             date(2026, 12, 1), date(2026, 12, 31), date(2026, 12, 22),
         )
         assert (rows[0]["state"], rows[0]["total"]) == (state, -5.0)
+
+
+async def test_wholesale_price_falls_back_to_a_priced_cross(monkeypatch):
+    class Session:
+        part = None
+
+        async def execute(self, statement):
+            part_id = next(iter(statement.compile().params.values()))
+            row = SimpleNamespace(oem_number=f"OEM{part_id}", wholesale_price=0)
+            return SimpleNamespace(one=lambda: row)
+
+    async def group(session, autopart_id):
+        return [1, 2, 3]
+
+    async def price(session, part_id):
+        return {3: 70}.get(part_id)
+
+    monkeypatch.setattr(ozon_auto_stock, "cross_group", group)
+    monkeypatch.setattr(ozon_auto_stock, "own_price", price)
+
+    assert await ozon_auto_stock.wholesale_price(Session(), 1, None) == (70, "OEM3")
+
+
+def test_typical_logistics_is_the_middle_of_past_sales():
+    rows = [
+        {"offer_id": "A", "state": "accrued", "quantity": 1,
+         "lines": [{"label": "Логистика", "amount": -cost},
+                   {"label": "Эквайринг", "amount": -3}]}
+        for cost in (40, 100, 110, 190)
+    ]
+
+    assert typical_logistics(rows, "A") == {
+        "usual_count": 4, "usual_min": 100, "usual_max": 110,
+    }
+    assert typical_logistics(rows, "B")["usual_count"] == 0

@@ -2848,3 +2848,34 @@ async def test_ozon_import_receives_from_pricelist_what_cells_lack(
     assert await test_session.scalar(select(func.count(StockDocument.id))) == 2
     detail = (await async_client.get(f"/autoparts/{part_id}/detail/")).json()
     assert detail["wholesale_price_pricelist"] == 100
+
+
+async def test_posting_money_opens_with_card_and_history(
+    async_client, ozon_mock, test_session,
+):
+    posting = {
+        "posting_number": "M-1", "status": "awaiting_deliver",
+        "shipment_date": "2026-12-25T10:00:00Z",
+        "products": [{"offer_id": "P", "sku": 99, "quantity": 1, "price": "675",
+                      "currency_code": "RUB"}],
+    }
+
+    def handler(path, payload):
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(200, json={"postings": [posting], "has_next": False})
+        assert path == "/v5/product/info/prices", path
+        return httpx.Response(200, json={"items": [{
+            "offer_id": "P", "acquiring": 6.75,
+            "commissions": {"sales_percent_fbs": 47, "fbs_deliv_to_customer_amount": 25,
+                            "fbs_first_mile_min_amount": 10, "fbs_first_mile_max_amount": 10,
+                            "fbs_direct_flow_trans_min_amount": 30,
+                            "fbs_direct_flow_trans_max_amount": 282},
+        }]})
+
+    ozon_mock(handler)
+    assert (await async_client.post("/ozon/sync/fbs", json={})).status_code == 200
+    response = await async_client.get("/ozon/fbs/M-1/money")
+
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert (item["logistics_min"], item["logistics_max"], item["usual_count"]) == (65, 317, 0)

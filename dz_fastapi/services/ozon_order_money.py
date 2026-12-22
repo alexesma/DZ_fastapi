@@ -7,6 +7,11 @@ from dz_fastapi.services.ozon_seller import MOSCOW, _amount
 
 # Три строки Ozon про саму продажу: вместе это цена минус комиссия
 SALE = ("Стоимость товара", "Баллы за скидки Ozon", "Комиссия за продажу")
+# То же, что в тарифе Ozon: последняя и первая миля, магистраль
+LOGISTICS = (
+    "Логистика", "Доставка до места выдачи", "Доставка до места выдачи силами Ozon",
+    "Обработка отправления Drop-off партнёрами", "Доставка отправления до СЦ партнёрами",
+)
 
 
 def _day(value) -> date | None:
@@ -78,3 +83,22 @@ def order_money(postings, days, start: date, end: date, today: date) -> list[dic
                 ],
             })
     return rows
+
+
+def typical_logistics(rows, offer_id) -> dict:
+    """Сколько обычно стоила доставка этого товара: средняя половина продаж за штуку."""
+    costs = sorted(
+        -sum(line["amount"] for line in row["lines"] if line["label"] in LOGISTICS)
+        / row["quantity"]
+        for row in rows
+        if row["offer_id"] == offer_id and row["state"] == "accrued" and row["quantity"]
+    )
+    costs = [cost for cost in costs if cost > 0]
+    if not costs:
+        return {"usual_count": 0, "usual_min": None, "usual_max": None}
+    edge = len(costs) // 4
+    return {
+        "usual_count": len(costs),
+        "usual_min": round(costs[edge], 2),
+        "usual_max": round(costs[-1 - edge], 2),
+    }

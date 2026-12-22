@@ -60,6 +60,7 @@ from dz_fastapi.services.ozon_auto_stock import (
     own_price,
     stock_donor,
     stock_source,
+    wholesale_price,
 )
 from dz_fastapi.services.ozon_automation import auto_fbs_ready
 from dz_fastapi.services.ozon_catalog import build_item, draft, find_types
@@ -85,7 +86,7 @@ from dz_fastapi.services.ozon_operations import (
     refresh_split_fbs,
     workflow_data,
 )
-from dz_fastapi.services.ozon_order_money import order_money
+from dz_fastapi.services.ozon_order_money import order_money, typical_logistics
 from dz_fastapi.services.ozon_payout import bank_exchange, payout_amount, payout_plan
 from dz_fastapi.services.ozon_price_workbook import (
     MAX_FILE_BYTES,
@@ -546,14 +547,8 @@ async def finance(day: date, session: AsyncSession = Depends(get_session)):
     return {"items": record.payload["accruals"], **daily_accruals(record.payload["accruals"])}
 
 
-@router.get("/money/orders")
-async def money_by_order(
-    date_from: date, date_to: date, session: AsyncSession = Depends(get_session)
-):
-    """Начисления Ozon по позициям отправлений, оформленных за период."""
-    if not date_from <= date_to <= date_from + timedelta(days=92):
-        raise HTTPException(422, "Выберите период не длиннее трёх месяцев.")
-    account = account_id()
+async def _money_sources(session, account):
+    """Начисления по дням и все отправления, по которым их можно разложить."""
     days = [
         (row.external_id, row.payload.get("accruals") or [])
         for row in await session.scalars(
@@ -565,6 +560,17 @@ async def money_by_order(
         postings += (await session.execute(
             select(OzonRecord.external_id, OzonRecord.payload).where(*scope(account, dataset))
         )).all()
+    return days, postings
+
+
+@router.get("/money/orders")
+async def money_by_order(
+    date_from: date, date_to: date, session: AsyncSession = Depends(get_session)
+):
+    """Начисления Ozon по позициям отправлений, оформленных за период."""
+    if not date_from <= date_to <= date_from + timedelta(days=92):
+        raise HTTPException(422, "Выберите период не длиннее трёх месяцев.")
+    days, postings = await _money_sources(session, account_id())
     loaded = sorted(day for day, _ in days)
     return {
         "items": order_money(postings, days, date_from, date_to, datetime.now(MOSCOW).date()),
@@ -1242,6 +1248,9 @@ async def posting_money(number: str, session: AsyncSession = Depends(get_session
             OzonOfferLink.account_id == account, OzonOfferLink.offer_id.in_(offers),
         )
     )).all())
+    today = datetime.now(MOSCOW).date()
+    days, postings = await _money_sources(session, account)
+    history = order_money(postings, days, date.min, today, today)
     items = []
     for product in products:
         offer = product.get("offer_id")
@@ -1249,7 +1258,16 @@ async def posting_money(number: str, session: AsyncSession = Depends(get_session
         currency = product.get("currency_code")
         if isinstance(price, dict):
             price, currency = price.get("amount"), price.get("currency") or currency
-        our = await own_price(session, links[offer]) if offer in links else None
+        our, our_oem = None, None
+        if offer in links:
+            kit = await kit_components(session, links[offer])
+            found = [
+                (*await wholesale_price(session, part_id, settings.ozon_fbs_warehouse_id), count)
+                for part_id, count in kit or [(links[offer], 1)]
+            ]
+            if all(value for value, _, _ in found):
+                our = sum(value * count for value, _, count in found)
+                our_oem = " + ".join(oem for _, oem, _ in found)
         items.append({
             "offer_id": offer,
             "name": product.get("name"),
@@ -1257,9 +1275,21 @@ async def posting_money(number: str, session: AsyncSession = Depends(get_session
             "price": price,
             "currency_code": currency,
             "our_price": our,
-            **ozon_deductions(price, tariffs.get(offer)),
+            "our_price_oem": our_oem,
+            **usual_payout(ozon_deductions(price, tariffs.get(offer)),
+                           typical_logistics(history, offer)),
         })
     return {"items": items}
+
+
+def usual_payout(estimate: dict, usual: dict) -> dict:
+    """К вилке по тарифу добавляем, сколько получим при обычной доставке."""
+    result = {**estimate, **usual, "usual_payout_min": None, "usual_payout_max": None}
+    if usual["usual_count"] and estimate.get("payout_min") is not None:
+        base = estimate["payout_max"] + estimate["logistics_min"]
+        result["usual_payout_min"] = round(base - usual["usual_max"], 2)
+        result["usual_payout_max"] = round(base - usual["usual_min"], 2)
+    return result
 
 
 def ozon_deductions(price, tariff: dict | None) -> dict:

@@ -258,6 +258,25 @@ async def own_price(session, autopart_id: int):
     )
 
 
+async def wholesale_price(session, autopart_id: int, warehouse_id: int | None):
+    """Наша оптовая за карточку и артикул, чья это цена.
+
+    Цена есть не у каждой карточки: в прайсе деталь часто стоит под кроссом.
+    Сначала берём тот кросс, чей остаток и предлагаем, потом остальные.
+    """
+    donor_id = autopart_id
+    if warehouse_id:
+        donor_id, _ = await stock_donor(session, autopart_id, warehouse_id)
+    for part_id in dict.fromkeys([donor_id, *await cross_group(session, autopart_id)]):
+        part = (await session.execute(
+            select(AutoPart.oem_number, AutoPart.wholesale_price).where(AutoPart.id == part_id)
+        )).one()
+        price = part.wholesale_price or await own_price(session, part_id)
+        if price:
+            return price, part.oem_number
+    return None, None
+
+
 async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand_aliases, kit=()):
     from dz_fastapi.services.process import (
         _apply_provider_mailing_brand_whitelist,
