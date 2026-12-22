@@ -159,6 +159,7 @@ _QUOTED_REPLY_INLINE_DASH_RE = re.compile(
     r"\s[-_]{8,}\s",
     re.IGNORECASE,
 )
+_SIGNATURE_RE = re.compile(r"(?:^|\n)[ \t]*(?:С уважением\b|--[ \t]*(?:\r?\n|$))", re.I)
 _CELL_REF_RE = re.compile(r"^\s*([A-Za-z]+)\s*([0-9]+)\s*$")
 _RC_CELL_REF_RE = re.compile(r"^\s*R\s*([0-9]+)\s*C\s*([0-9]+)\s*$", re.I)
 _DIGIT_PAIR_CELL_REF_RE = re.compile(r"^\s*([0-9]+)\s*[,;:xX]\s*([0-9]+)\s*$")
@@ -232,7 +233,8 @@ _LINE_ARTICLE = (
 )
 _LINE_REJECT = (
     r"(?:отказ(?!ов\s+нет)\w*|нет(?:\s+в\s+наличии)?\b|отсутству\w+|не\s+будет\b"
-    r"|не\s+(?:с)?можем(?:\s+поставить)?|снят\w*(?:\s+с\s+производства)?)"
+    r"|не\s+(?:с)?можем(?:\s+поставить)?|снят\w*(?:\s+с\s+производства)?"
+    r"|не\s+нашл\w+|прода(?:ли|но|н)\b)"
 )
 _LINE_NOUN = r"(?:(?:позици\w*|поз\.|артикул\w*|арт\.|товар\w*|номер\w*)\s*[№#:]?\s*)?"
 _LINE_LIST = rf"{_LINE_ARTICLE}(?:\s*(?:,|;|\bи\b)\s*{_LINE_ARTICLE})*"
@@ -258,7 +260,12 @@ _PART_OF_ORDER_RE = re.compile(
     re.I,
 )
 # Добавляются к словам из настроек поставщика.
-_ALWAYS_REJECT_KEYWORDS = ["отсутству", "не будет", "снят с производства"]
+_ALWAYS_REJECT_KEYWORDS = [
+    "отсутству", "не будет", "снят с производства", "не нашли", "продали", "продано",
+]
+_ALWAYS_CONFIRM_KEYWORDS = ["резерв", "реззерв"]
+# «4 штуки» без артикула: непонятно, к какой строке и весь ли это объём.
+_BARE_QUANTITY_RE = re.compile(r"\b[0-9]+\s*шт", re.I)
 _MAX_INT32 = 2_147_483_647
 _AUTO_CONFIRM_MISSING_COMMENT = (
     "Автоподтверждено: позиция отсутствует в ответе " "(режим исключений)"
@@ -660,6 +667,7 @@ async def _fetch_supplier_response_messages(
                             account,
                             date_from,
                             cursor_attribute=resend_cursor_attribute,
+                            body_senders=sender_filter_set,
                         ),
                         timeout=_SUPPLIER_RESPONSE_FETCH_TIMEOUT_SEC,
                     )
@@ -1482,7 +1490,9 @@ def _select_best_supplier_response_config(
 
 def _normalize_keywords(values: object, defaults: list[str]) -> set[str]:
     raw_values = (
-        list(values) if isinstance(values, (list, tuple, set)) else defaults
+        list(values)
+        if isinstance(values, (list, tuple, set)) and values
+        else defaults
     )
     result: set[str] = set()
     for raw in raw_values or []:
@@ -1775,6 +1785,8 @@ def _detect_global_text_decision(
         return None, None
     if _WHOLE_ORDER_CONFIRM_RE.search(text):
         return "confirm", "всё подтверждено"
+    if _BARE_QUANTITY_RE.search(text) and not re.search(_LINE_ARTICLE, text):
+        return None, None
     reject_set = _normalize_keywords(
         reject_keywords,
         _DEFAULT_REJECT_KEYWORDS,
@@ -1788,7 +1800,7 @@ def _detect_global_text_decision(
     confirm_set = _normalize_keywords(
         confirm_keywords,
         _DEFAULT_CONFIRM_KEYWORDS,
-    )
+    ) | _normalize_keywords(_ALWAYS_CONFIRM_KEYWORDS, [])
     for keyword in sorted(confirm_set, key=len, reverse=True):
         marker = str(keyword or "").strip()
         if not marker:
@@ -1941,6 +1953,14 @@ def _strip_quoted_reply_content(text: str) -> str:
     """
     if not text:
         return text
+    # Цитата строками с «>» (mail.ru и др.) и подпись: в них артикулы,
+    # суммы и телефоны, которые не являются ответом поставщика.
+    text = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(">")
+    ).strip()
+    signature = _SIGNATURE_RE.search(text)
+    if signature:
+        text = text[: signature.start()].strip()
     match = _QUOTED_REPLY_SEPARATOR_RE.search(text)
     if match:
         return text[: match.start()].strip()
@@ -5117,7 +5137,19 @@ async def process_supplier_response_messages(
                 account=account,
                 subject=subject,
             )
-            if opposite_match is not None:
+            # Настройка без адресов отправителей подходит под любое письмо
+            # и не должна забирать его у настройки с адресом этого
+            # поставщика: иначе ответ пропускается и теряется.
+            if opposite_match is not None and (
+                _normalize_sender_emails(opposite_match.sender_emails)
+                or _select_best_supplier_response_config(
+                    response_configs,
+                    sender_email=sender_email,
+                    account=account,
+                    subject=subject,
+                )
+                is None
+            ):
                 logger.info(
                     (
                         "Supplier response message skipped by payload mode: "
@@ -5146,7 +5178,9 @@ async def process_supplier_response_messages(
         )
         body_preview = _get_message_body_preview(msg)
         message_text = _get_message_text_content(msg)
-        raw_status = _detect_supplier_status(subject, body_preview)
+        raw_status = _detect_supplier_status(
+            subject, _strip_quoted_reply_content(body_preview or "")
+        )
         normalized_status = normalize_external_status_text(raw_status)
         recognized_before = stats.recognized_positions
         order = None
@@ -6301,6 +6335,21 @@ async def process_supplier_response_messages(
                                 if matched_count > 0:
                                     stats.parsed_text_positions += 1
                                     parsed_text_rows = True
+            if allow_text_status and provider is not None:
+                if not parsed_text_rows and not parsed_response_file:
+                    own_text = _strip_quoted_reply_content(message_text)
+                    await _notify_admins(
+                        session,
+                        title="Ответ поставщика не разобран — проверьте вручную",
+                        message=(
+                            f"Поставщик: {provider.name}\n"
+                            f"Заказ: {order.id if order is not None else 'не определён'}\n"
+                            f"Тема: {subject or 'без темы'}\n"
+                            f"Ответ: {own_text[:300] or '(пусто)'}"
+                        ),
+                        level=AppNotificationLevel.WARNING,
+                    )
+
             if (
                 expects_text_payload
                 and not parsed_text_rows

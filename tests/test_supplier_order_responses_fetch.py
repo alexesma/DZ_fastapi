@@ -411,8 +411,9 @@ async def test_resend_supplier_fetch_uses_its_own_cursor(monkeypatch):
         allowed_senders=None,
         limit=None,
         cursor_attribute="resend_last_received_at",
+        body_senders=None,
     ):
-        del date_from, allowed_senders, limit
+        del date_from, allowed_senders, limit, body_senders
         captured["cursor_attribute"] = cursor_attribute
         captured["cursor_value"] = getattr(
             fetched_account,

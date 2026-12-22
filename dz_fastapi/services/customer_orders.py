@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from email import message_from_bytes
 from email.header import decode_header
+from email.utils import parseaddr
 from html import escape
 from io import BytesIO
 from typing import Dict, List, Optional, Tuple
@@ -117,7 +118,10 @@ from dz_fastapi.services.process import (
     apply_provider_filters_to_dataframe,
     load_provider_filter_brand_aliases,
 )
-from dz_fastapi.services.resend_api import fetch_received_emails_for_address
+from dz_fastapi.services.resend_api import (
+    fetch_received_email_by_id,
+    fetch_received_emails_for_address,
+)
 
 logger = logging.getLogger("dz_fastapi")
 
@@ -647,6 +651,7 @@ async def _fetch_resend_messages(
     allowed_senders: Optional[set[str]] = None,
     limit: Optional[int] = None,
     cursor_attribute: Optional[str] = "resend_last_received_at",
+    body_senders: Optional[set[str]] = None,
 ) -> List[SimpleMessage]:
     if not account.resend_api_key:
         return []
@@ -671,6 +676,23 @@ async def _fetch_resend_messages(
         sender = _extract_email(item.get("from"))
         if normalized_allowed and sender.lower() not in normalized_allowed:
             continue
+        # Список писем Resend не содержит текста — его отдаёт только запрос
+        # одного письма. Пустой body_senders — значит, нужен текст всех.
+        if (
+            body_senders is not None
+            and (
+                not body_senders
+                or parseaddr(str(item.get("from") or ""))[1].lower() in body_senders
+            )
+            and not (item.get("text") or item.get("html"))
+        ):
+            full = await fetch_received_email_by_id(
+                api_key=account.resend_api_key,
+                email_id=str(item.get("id")),
+                timeout=getattr(account, "resend_timeout", None),
+                include_attachments=False,
+            )
+            item = {**item, "text": full.get("text"), "html": full.get("html")}
         messages.append(
             SimpleMessage(
                 uid=None,

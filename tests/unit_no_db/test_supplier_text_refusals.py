@@ -1,8 +1,13 @@
+from types import SimpleNamespace
+
 import pytest
 
 from dz_fastapi.services.supplier_order_responses import (
     _detect_global_text_decision,
+    _extract_supplier_order_id,
+    _get_message_text_content,
     _parse_supplier_text_response,
+    _strip_quoted_reply_content,
 )
 
 
@@ -24,6 +29,10 @@ def whole(text):
 ])
 def test_one_line_refusal(text):
     assert parse(text)["UH7168615"] == ("reject", 0)
+
+
+def test_not_found_line():
+    assert parse("15193-31020 не нашли") == {"15193-31020": ("reject", 0)}
 
 
 def test_several_and_numeric_articles():
@@ -51,6 +60,7 @@ def test_partial_quantity():
 @pytest.mark.parametrize("text", [
     "всё есть кроме одной позиции", "отказ по одной позиции", "частично отказ",
     "Принято в работу", "Подорожало, теперь 500р", "Счёт выставим завтра",
+    "отказ, будет 4 штуки", "4 штуки в наличии",
 ])
 def test_unclear_reply_does_not_decide_the_whole_order(text):
     assert whole(text) is None
@@ -58,7 +68,53 @@ def test_unclear_reply_does_not_decide_the_whole_order(text):
 
 @pytest.mark.parametrize("text,decision", [
     ("отказ", "reject"), ("Нет в наличии", "reject"), ("снят с производства", "reject"),
-    ("есть", "confirm"), ("Зарезервировано", "confirm"), ("отказов нет", "confirm"),
+    ("есть", "confirm"), ("не нашли", "reject"), ("продали", "reject"),
+    ("в резерв", "confirm"), ("в реззерве", "confirm"), ("Зарезервировано", "confirm"), ("отказов нет", "confirm"),
 ])
 def test_whole_order_replies(text, decision):
     assert whole(text) == decision
+
+
+_MAZDA_REPLY = """ОТКАЗ
+
+С уважением ООО "Автэк-Мазда"
+ТЦ "АвтоМолл" Пав. 2/7
+Москва, МКАД, 55 км, пересечение с ул. Горбунова.
+Ежедневно с 9:00 - до 19:00
+
+✉ mazda.club@mail.ru
+☎ +7(495)940-69-31
+📱 https://t.me/avtekmazda
+
+>
+> Понедельник, 21 декабря 2026, 10:10 +03:00 от order@dragonzap.online:
+>
+> *Заказ поставщику № 1523*
+> Сумма Прайс 1 MAZDA UH7168615 52410 ГАЙКА М8 UH7168615 1 150 150
+"""
+
+_TOYOTA_REPLY = """В РЕЗЕРВЕ
+
+
+
+----------------
+Кому: avtek3915@yandex.ru (avtek3915@yandex.ru);
+
+Тема: Заказ от DRAGONZAP;
+
+21.12.2026, 19:15, "order@dragonzap.online" <order@dragonzap.online>:
+
+> Заказ поставщику № 1542
+> №ПроизводительНомер 1TOYOTA901711401152666Гайка 90171-14011
+"""
+
+
+@pytest.mark.parametrize(
+    "text,decision", [(_MAZDA_REPLY, "reject"), (_TOYOTA_REPLY, "confirm")]
+)
+def test_real_reply_with_signature_and_quote(text, decision):
+    message = SimpleNamespace(text=text, html=None)
+    own_text = _strip_quoted_reply_content(_get_message_text_content(message))
+    assert parse(own_text) == {}
+    assert whole(own_text) == decision
+    assert _extract_supplier_order_id("Re: Заказ от DRAGONZAP", text[:2000]) in (1523, 1542)
