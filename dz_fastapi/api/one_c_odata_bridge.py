@@ -21,6 +21,11 @@ from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
 from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+from dz_fastapi.services.one_c_odata_balances import (
+    balance_jobs,
+    balance_report,
+    store_balance_page,
+)
 from dz_fastapi.services.one_c_odata_reconcile import (
     CATALOG_PAGE_SIZE,
     catalog_jobs,
@@ -231,7 +236,7 @@ async def apply_observations(body: Observations, session: AsyncSession = Depends
     return {"applied": applied, "skipped": len(body.items) - applied}
 
 
-CatalogKind = Literal["organization", "counterparty", "contract", "product"]
+CatalogKind = Literal["organization", "counterparty", "contract", "product", "warehouse"]
 
 
 class CatalogRow(BaseModel):
@@ -303,3 +308,58 @@ async def reconciliation_report(
                        "checked_at": row.ed_odata_checked_at, "audit": row.ed_odata_audit}
                       for row in rows],
             "next_after_id": rows[-1].id if len(rows) == limit else 0}
+
+
+BalanceKind = Literal["warehouse_balance", "accounting_balance"]
+
+
+class BalanceRow(BaseModel):
+    product: UUID
+    organization: UUID
+    warehouse: UUID
+    warehouse_type: str = Field(max_length=100)
+    quantity: Decimal
+    amount: Decimal | None = None
+    net_amount: Decimal | None = None
+
+
+class BalancePage(BaseModel):
+    kind: BalanceKind
+    scan: UUID
+    offset: int = Field(ge=0)
+    rows: list[BalanceRow] = Field(max_length=CATALOG_PAGE_SIZE)
+
+
+@router.get("/balance-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_balance_jobs(session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    result = await balance_jobs(session)
+    await session.commit()
+    return {"items": result}
+
+
+@router.post("/balance-page", dependencies=[Depends(require_bridge_token)])
+async def receive_balance_page(body: BalancePage, session: AsyncSession = Depends(get_session)):
+    if body.kind == "accounting_balance" and any(
+        row.amount is None or row.net_amount is None for row in body.rows
+    ):
+        raise HTTPException(422, "Missing accounting balance amounts")
+    await lock_enterprise_dispatch(session)
+    try:
+        result = await store_balance_page(session, body.kind, str(body.scan), body.offset,
+                                          [row.model_dump(mode="json") for row in body.rows])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.get("/balances")
+async def get_balances(
+    kind: BalanceKind = "warehouse_balance",
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=300),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await balance_report(session, kind, offset, limit)

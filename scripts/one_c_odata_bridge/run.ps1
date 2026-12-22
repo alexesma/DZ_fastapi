@@ -118,12 +118,14 @@ try {
         organization = 'Catalog_Организации'
         counterparty = 'Catalog_Контрагенты'; contract = 'Catalog_ДоговорыКонтрагентов'
         product = 'Catalog_Номенклатура'
+        warehouse = 'Catalog_СтруктурныеЕдиницы'
     }
     $catalogFields = @{
         organization = 'Ref_Key,DeletionMark,Code,Description,ИНН,КПП'
         counterparty = 'Ref_Key,DeletionMark,Code,Description,ИНН,КПП'
         contract = 'Ref_Key,DeletionMark,Code,Description,Owner,Owner_Type,Организация_Key,ВидДоговора,НомерДоговора,ДатаДоговора'
         product = 'Ref_Key,DeletionMark,IsFolder,Code,Description,Артикул'
+        warehouse = 'Ref_Key,DeletionMark,Code,Description'
     }
     try {
         $catalogJobs = Invoke-BridgeRequest $api "$endpoint/catalog-jobs"
@@ -161,6 +163,58 @@ try {
             }
         }
     } catch { Write-BridgeLog "Catalogue job discovery failed: $($_.Exception.Message)" }
+    # Register balances are grouped at a fixed UNF time for every page.
+    try {
+        $balanceJobs = Invoke-BridgeRequest $api "$endpoint/balance-jobs"
+        foreach ($job in @($balanceJobs.items)) {
+            try {
+                if ($job.period -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$' -or
+                    $job.offset -lt 0 -or $job.limit -ne 300) { throw 'Invalid balance cursor.' }
+                switch ($job.kind) {
+                    warehouse_balance {
+                        $register = 'AccumulationRegister_ЗапасыНаСкладах'
+                        $order = 'Номенклатура_Key,Организация_Key,СтруктурнаяЕдиница_Key'
+                    }
+                    accounting_balance {
+                        $register = 'AccumulationRegister_Запасы'
+                        $order = 'Номенклатура_Key,Организация_Key,СтруктурнаяЕдиница,СтруктурнаяЕдиница_Type'
+                    }
+                    default { throw 'Unknown balance register.' }
+                }
+                $dimensions = [uri]::EscapeDataString('Номенклатура,Организация,СтруктурнаяЕдиница')
+                $url = $root + [uri]::EscapeDataString($register) +
+                    "/Balance(Period=datetime'$($job.period)',Dimensions='$dimensions')" +
+                    '?$orderby=' + [uri]::EscapeDataString($order) +
+                    '&$top=' + $job.limit + '&$skip=' + $job.offset + '&$format=json'
+                $data = Invoke-BridgeRequest $odata $url
+                if ($null -eq $data.PSObject.Properties['value'] -or
+                    $data.'odata.nextLink' -or $data.'@odata.nextLink') {
+                    throw 'Unexpected balance response.'
+                }
+                $balanceRows = @($data.value | ForEach-Object {
+                    $warehouse = if ($job.kind -eq 'warehouse_balance') { $_.СтруктурнаяЕдиница_Key }
+                        else { $_.СтруктурнаяЕдиница }
+                    $warehouseType = if ($job.kind -eq 'warehouse_balance') {
+                        'StandardODATA.Catalog_СтруктурныеЕдиницы'
+                    } else { $_.СтруктурнаяЕдиница_Type }
+                    if (-not $_.Номенклатура_Key -or -not $_.Организация_Key -or
+                        -not $warehouse -or -not $warehouseType -or $null -eq $_.КоличествоBalance) {
+                        throw 'Incomplete balance row.'
+                    }
+                    @{
+                        product = $_.Номенклатура_Key; organization = $_.Организация_Key
+                        warehouse = $warehouse; warehouse_type = $warehouseType
+                        quantity = $_.КоличествоBalance
+                        amount = $_.СуммаBalance; net_amount = $_.СуммаБезНДСBalance
+                    }
+                })
+                $saved = Invoke-BridgeRequest $api "$endpoint/balance-page" @{
+                    kind = $job.kind; scan = $job.scan; offset = $job.offset; rows = $balanceRows
+                }
+                Write-BridgeLog "Balance $($job.kind): $($balanceRows.Count) rows; complete $($saved.complete)."
+            } catch { Write-BridgeLog "Balance $($job.kind) failed: $($_.Exception.Message)" }
+        }
+    } catch { Write-BridgeLog "Balance job discovery failed: $($_.Exception.Message)" }
     $results = [System.Collections.Generic.List[object]]::new()
     $missing = [System.Collections.Generic.List[object]]::new()
     $failedGroups = 0

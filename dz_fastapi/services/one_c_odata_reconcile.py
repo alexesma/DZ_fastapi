@@ -21,6 +21,7 @@ CATALOGS = {
     "counterparty": "Catalog_Контрагенты",
     "contract": "Catalog_ДоговорыКонтрагентов",
     "product": "Catalog_Номенклатура",
+    "warehouse": "Catalog_СтруктурныеЕдиницы",
 }
 CATALOG_PAGE_SIZE = 300
 ZERO_GUID = str(UUID(int=0))

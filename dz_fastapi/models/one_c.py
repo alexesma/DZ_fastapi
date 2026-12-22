@@ -236,6 +236,8 @@ class OneCODataCatalogState(Base):
     pending_scan = Column(String(36), nullable=True)
     next_offset = Column(Integer, nullable=False, default=0)
     completed_at = Column(DateTime(timezone=True), nullable=True)
+    pending_snapshot_at = Column(DateTime(timezone=True), nullable=True)
+    snapshot_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class OneCODataCatalogEntry(Base):

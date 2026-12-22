@@ -32,6 +32,7 @@ async def test_catalog_match_uses_complete_scan_and_detects_ambiguity(test_sessi
                       "number": "001", "date": "2026-01-15T00:00:00",
                       "organization": organization}),
         ("product", {"ref": product, "code": "DZ-90", "article": "AB01"}),
+        ("warehouse", {"ref": str(uuid4()), "name": "Основной склад"}),
     ):
         await store_catalog_page(test_session, kind, str(uuid4()), 0, [row])
     matched = await resolve_payload_catalogs(test_session, payload, company)
@@ -129,3 +130,28 @@ async def test_catalog_page_and_audit_api(async_client, test_session, monkeypatc
     assert response.json()["counts"] == {"different": 1}
     assert response.json()["unchecked"] == 0
     assert response.json()["items"][0]["event_id"] == event.id
+
+
+@pytest.mark.asyncio
+async def test_balance_snapshot_completes_and_preserves_cost(async_client, monkeypatch):
+    monkeypatch.setenv("ONE_C_ODATA_BRIDGE_TOKEN", "test-token-" * 4)
+    headers = {"X-One-C-Bridge-Token": "test-token-" * 4}
+    prefix = "/1c/odata-bridge"
+    response = await async_client.get(f"{prefix}/balance-jobs", headers=headers)
+    assert response.status_code == 200, response.text
+    job = next(item for item in response.json()["items"] if item["kind"] == "accounting_balance")
+    body = {"kind": job["kind"], "scan": job["scan"], "offset": 0, "rows": [{
+        "product": str(uuid4()), "organization": str(uuid4()), "warehouse": str(uuid4()),
+        "warehouse_type": "StandardODATA.Catalog_СтруктурныеЕдиницы",
+        "quantity": "2", "amount": "18.50", "net_amount": "15.00",
+    }]}
+    response = await async_client.post(f"{prefix}/balance-page", headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["complete"]
+    response = await async_client.get(f"{prefix}/balances?kind=accounting_balance")
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["snapshot_at"]
+    assert data["total"] == 1
+    assert data["items"][0]["unit_cost"] == "9.25"
+    assert data["items"][0]["autopart_id"] is None
