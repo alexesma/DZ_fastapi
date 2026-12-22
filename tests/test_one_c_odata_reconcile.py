@@ -199,8 +199,10 @@ async def test_inbound_document_full_snapshot(async_client, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("from_customer", [True, False])
+@pytest.mark.parametrize("historical", [True, False])
 async def test_import_return_matches_original_and_prevents_duplicates(
-    test_session, created_autopart, created_providers, created_customers, from_customer, monkeypatch
+    test_session, created_autopart, created_providers, created_customers,
+    from_customer, historical, monkeypatch
 ):
     from datetime import date
     from decimal import Decimal
@@ -216,6 +218,7 @@ async def test_import_return_matches_original_and_prevents_duplicates(
     )
     from dz_fastapi.models.one_c import OneCExchangeEvent
     from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
+    from dz_fastapi.services.one_c_enterprise_data_export import _guid
     from dz_fastapi.services.one_c_inbound_returns import import_ready_returns, import_unf_return
     from dz_fastapi.services.one_c_odata_inbound import store_inbound_page
 
@@ -239,10 +242,28 @@ async def test_import_return_matches_original_and_prevents_duplicates(
                                           received_quantity=2, price=Decimal("10"))
         kind, operation, entity_type = "inbound_sales", "ВозвратПоставщику", "supplier_receipt"
     test_session.add(source_item)
+    if historical:
+        local_party = created_customers[0] if from_customer else created_providers[0]
+        role = "customer" if from_customer else "provider"
+        party_ref = _guid("counterparty", f"{role}:{local_party.id}")
+        await store_catalog_page(test_session, "counterparty", str(uuid4()), 0, [{
+            "ref": party_ref, "name": local_party.name if from_customer else "Поставщик УНФ",
+        }])
+        source_kind = "inbound_sales" if from_customer else "inbound_receipts"
+        await store_inbound_page(test_session, source_kind, str(uuid4()), 0, [{
+            "ref": basis_ref, "number": "DZ-001", "date": "2026-01-14T10:00:00",
+            "posted": True, "deleted": False,
+            "operation": "ПродажаПокупателю" if from_customer else "ПоступлениеОтПоставщика",
+            "data": {"Контрагент_Key": party_ref},
+        }])
+    payload = {"document_id": basis.id}
+    if historical and not from_customer:
+        payload[role] = {"id": local_party.id, "name": local_party.name}
     event = OneCExchangeEvent(
         entity_type=entity_type, entity_id=basis.id, event_type="posted",
-        idempotency_key=f"test-return:{basis_ref}", payload={"document_id": basis.id},
-        ed_unf_ref=basis_ref, ed_unf_posted=True, ed_odata_expected={"party_ref": party_ref},
+        idempotency_key=f"test-return:{basis_ref}", payload=payload,
+        ed_unf_ref=basis_ref, ed_unf_posted=True,
+        ed_odata_expected=None if historical else {"party_ref": party_ref},
     )
     test_session.add(event)
     await test_session.flush()

@@ -21,7 +21,7 @@ from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
 from dz_fastapi.services.one_c_enterprise_data_apply import _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
 from dz_fastapi.services.one_c_odata_inbound import inbound_document
-from dz_fastapi.services.one_c_odata_reconcile import _article, _catalog_lookup
+from dz_fastapi.services.one_c_odata_reconcile import _article, _catalog_lookup, _party_request
 
 CUSTOMER_RETURN_OPERATIONS = {"ВозвратОтПокупателя", "ВозвратОтКлиента"}
 SUPPLIER_RETURN_OPERATIONS = {"ВозвратПоставщику"}
@@ -79,9 +79,40 @@ async def import_unf_return(session, kind, ref, basis_id, user_id):
         raise ValueError("Сначала сопоставьте исходный документ с УНФ")
     expected = sent.ed_odata_expected or {}
     party = raw.get("Контрагент_Key")
-    if not party or party != expected.get("party_ref"):
-        raise ValueError("Контрагент возврата не совпадает с исходным документом")
     organization = raw.get("Организация_Key")
+    if not party:
+        raise ValueError("Контрагент возврата не указан")
+    if party != expected.get("party_ref"):
+        # Historical documents and existing UNF cards may have no saved XML
+        # or use a different counterparty GUID. Verify the actual original and
+        # independently match the local customer/provider before importing.
+        from dz_fastapi.services.one_c_inbound_documents import catalogue, match_party
+
+        source_kind = "inbound_sales" if customer_return else "inbound_receipts"
+        original = await inbound_document(session, source_kind, sent.ed_unf_ref)
+        if (original is None or not original.data.get("posted")
+                or original.data.get("deleted")):
+            raise ValueError("Исходный документ отсутствует в полном снимке УНФ")
+        source_raw = original.data["data"]
+        if party != source_raw.get("Контрагент_Key"):
+            raise ValueError("Контрагент возврата не совпадает с исходным документом")
+        basis_party_id = basis.customer_id if customer_return else basis.provider_id
+        role = "customer" if customer_return else "provider"
+        original_party = (sent.payload or {}).get(role) or {}
+        if (original_party.get("id") == basis_party_id
+                and _party_request(original_party, role)[0] == party):
+            catalogue_party = (await catalogue(session, "counterparty", {party})).get(party)
+            if not catalogue_party:
+                raise ValueError("Контрагент не найден в полном справочнике УНФ")
+            original_inn = str(original_party.get("inn") or "").strip()
+            actual_inn = str(catalogue_party.get("inn") or "").strip()
+            if original_inn and actual_inn and original_inn != actual_inn:
+                raise ValueError("ИНН контрагента возврата не совпадает с исходным документом")
+        else:
+            local_party = await match_party(session, raw, customer_return)
+            if local_party.id != basis_party_id:
+                raise ValueError("Контрагент возврата не совпадает с документом DragonZap")
+        expected = {**expected, "organization_ref": source_raw.get("Организация_Key")}
     if (organization and expected.get("organization_ref")
             and organization != expected["organization_ref"]):
         raise ValueError("Организация возврата не совпадает с исходным документом")
