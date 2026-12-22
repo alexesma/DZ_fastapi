@@ -29,13 +29,14 @@ from dz_fastapi.models.partner import (
     Provider,
     StockOrderItem,
 )
+from dz_fastapi.models.yandex import YandexOrder
 from dz_fastapi.services.inventory_stock import post_stock_document
 from dz_fastapi.services.marking_codes import autoparts_marked_by_category
 from dz_fastapi.services.ozon_auto_stock import cross_group
 from dz_fastapi.services.ozon_fulfillment import AWAITING_STATUSES
 
 LOCATION_CODE = "PRICE_STOCK"
-REASON = "Приход по прайсу для Ozon"
+REASON = "Приход по прайсу для маркетплейсов"
 
 
 async def price_quantity(session, autopart_id: int) -> int:
@@ -81,24 +82,33 @@ async def _on_hand(session, autopart_id: int, warehouse_id: int) -> int:
 
 
 async def _demand(session, autopart_id: int, warehouse_id: int) -> int:
-    """Сколько этой детали ещё не отобрано по всем открытым отправлениям."""
-    return int(await session.scalar(
-        select(func.sum(StockOrderItem.quantity
-                        - func.coalesce(StockOrderItem.picked_quantity, 0)))
+    """Сколько этой детали ещё не отобрано по открытым заказам Ozon и Яндекса."""
+    left = func.sum(StockOrderItem.quantity - func.coalesce(StockOrderItem.picked_quantity, 0))
+    lines = (
+        select(left)
         .join(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
         .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
-        .join(OzonFulfillment, OzonFulfillment.order_id == CustomerOrder.id)
-        .join(OzonRecord, OzonRecord.id == OzonFulfillment.record_id)
         .where(
             StockOrderItem.autopart_id == autopart_id,
             StockOrderItem.supplier_receipt_item_id.is_(None),
+            CustomerOrder.deleted_at.is_(None),
+        )
+    )
+    ozon = await session.scalar(
+        lines.join(OzonFulfillment, OzonFulfillment.order_id == CustomerOrder.id)
+        .join(OzonRecord, OzonRecord.id == OzonFulfillment.record_id)
+        .where(
             OzonFulfillment.warehouse_id == warehouse_id,
             OzonFulfillment.assembly_state == "new",
             OzonFulfillment.shipment_id.is_(None),
             OzonRecord.status.in_(AWAITING_STATUSES),
-            CustomerOrder.deleted_at.is_(None),
         )
-    ) or 0)
+    )
+    yandex = await session.scalar(
+        lines.join(YandexOrder, YandexOrder.customer_order_id == CustomerOrder.id)
+        .where(YandexOrder.status == "PROCESSING")
+    )
+    return int(ozon or 0) + int(yandex or 0)
 
 
 async def _price_location(session, warehouse_id: int) -> StorageLocation:
