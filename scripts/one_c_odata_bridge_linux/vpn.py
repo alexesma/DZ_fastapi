@@ -15,6 +15,8 @@ from bridge import AuthenticationError, Bridge
 
 TARGET = "172.22.37.40"
 HOST = "rca.1c-hosting.com"
+# The Rarus IKE responder advertises this private identity behind its public NAT.
+GATEWAYS = {"94.79.29.241": "10.65.5.11"}
 SECRET_PATH = Path("/credentials/credentials.json")
 STATE = Path("/state")
 RUN = Path("/run/rarus")
@@ -62,7 +64,11 @@ def configure(secret):
     Path("/run/xl2tpd").mkdir(exist_ok=True)
     Path("/etc/ppp/ip-up.d").mkdir(exist_ok=True)
     addresses = socket.getaddrinfo(HOST, None, family=socket.AF_INET, type=socket.SOCK_DGRAM)
-    remote = str(ipaddress.IPv4Address(addresses[0][4][0]))
+    resolved = {str(ipaddress.IPv4Address(address[4][0])) for address in addresses}
+    remote = next((address for address in GATEWAYS if address in resolved), None)
+    if remote is None:
+        raise ValueError("Rarus DNS no longer includes the verified IKE gateway")
+    peer_id = GATEWAYS[remote]
     ipsec_conf = f"""config setup
     uniqueids=no
 conn rarus
@@ -72,9 +78,10 @@ conn rarus
     left=%defaultroute
     leftprotoport=17/1701
     right={remote}
+    rightid={peer_id}
     rightprotoport=17/1701
-    ike=aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024!
-    esp=aes256-sha256,aes256-sha1,aes128-sha1!
+    ike=aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1536,aes128-sha1-modp1536,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp2048,3des-sha1-modp1024!
+    esp=aes256-sha256,aes256-sha1,aes128-sha1,3des-sha1!
     forceencaps=yes
     dpdaction=clear
     dpddelay=30s
@@ -83,7 +90,7 @@ conn rarus
 """
     Path("/etc/ipsec.conf").write_text(ipsec_conf)
     # The PSK and PPP password live only in the container's temporary /run.
-    write_secret(RUN / "ipsec.secrets", f'%any {remote} : PSK {quoted(secret["vpn_psk"])}\n')
+    write_secret(RUN / "ipsec.secrets", f'%any {peer_id} : PSK {quoted(secret["vpn_psk"])}\n')
     path = Path("/etc/ipsec.secrets")
     path.unlink(missing_ok=True)
     path.symlink_to(RUN / "ipsec.secrets")
@@ -133,6 +140,10 @@ def connect():
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         run("ipsec", "up", "rarus", timeout=60)
+        status = run("ipsec", "status", "rarus", capture_output=True, text=True, timeout=5)
+        if "ESTABLISHED" not in status.stdout or "INSTALLED" not in status.stdout:
+            LOG.warning("IPsec did not establish a transport security association")
+            return False
         run("xl2tpd-control", "connect-lac", "rarus", timeout=10)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         LOG.warning("VPN negotiation failed; next connection attempt is delayed")
