@@ -267,13 +267,41 @@ try {
             $filters = @($refs | ForEach-Object { "Ref_Key eq guid'$([guid]$_)'" })
             $filter = [uri]::EscapeDataString(($filters -join ' or '))
             try {
-                $data = Invoke-BridgeRequest $odata ($root + $entity +
-                    '?$filter=' + $filter + '&$format=json')
-                if ($data.'odata.nextLink' -or $data.'@odata.nextLink') {
-                    throw 'Unexpected paginated OData result.'
+                $failedRefs = [System.Collections.Generic.HashSet[string]]::new()
+                try {
+                    $data = Invoke-BridgeRequest $odata ($root + $entity +
+                        '?$filter=' + $filter + '&$format=json')
+                    if ($data.'odata.nextLink' -or $data.'@odata.nextLink') {
+                        throw 'Unexpected paginated OData result.'
+                    }
+                    $rows = @($data.value)
+                } catch {
+                    if ($_.Exception.Message -ne 'HTTP 500') { throw }
+                    # Some UNF document collections reject Ref_Key filters. Read
+                    # each document by its entity key and preserve unknown results.
+                    Write-BridgeLog "OData $($group.Name): falling back to individual GUIDs."
+                    $rows = [System.Collections.Generic.List[object]]::new()
+                    foreach ($ref in $refs) {
+                        try {
+                            $key = "(guid'$([guid]$ref)')"
+                            $row = Invoke-BridgeRequest $odata ($root + $entity + $key + '?$format=json')
+                            if ($row.Ref_Key -ne [string]$ref) { throw 'Unexpected document GUID.' }
+                            $rows.Add($row)
+                        } catch {
+                            if ($_.Exception.Message -in @('HTTP 401', 'HTTP 402', 'HTTP 403')) { throw }
+                            if ($_.Exception.Message -ne 'HTTP 404') {
+                                [void]$failedRefs.Add([string]$ref)
+                                $failedGroups++
+                                Write-BridgeLog "OData key lookup failed for $($group.Name): $($_.Exception.Message)"
+                            }
+                        }
+                    }
                 }
                 foreach ($job in $slice) {
-                    $matches = @($data.value | Where-Object { $_.Ref_Key -in $job.refs })
+                    if (@($job.refs | Where-Object { $failedRefs.Contains([string]$_) }).Count -gt 0) {
+                        continue
+                    }
+                    $matches = @($rows | Where-Object { $_.Ref_Key -in $job.refs })
                     if ($matches.Count -ne 1) {
                         $missing.Add(@{
                             event_id = $job.event_id; message_no = $job.message_no
@@ -312,6 +340,7 @@ try {
                     })
                 }
             } catch {
+                if ($_.Exception.Message -in @('HTTP 401', 'HTTP 402', 'HTTP 403')) { throw }
                 $failedGroups++
                 Write-BridgeLog "OData request failed for $($group.Name): $($_.Exception.Message)"
             }
