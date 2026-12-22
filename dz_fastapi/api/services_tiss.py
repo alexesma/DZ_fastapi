@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dz_fastapi.api.autopart import _effective_vat_rate, _enum_text
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
@@ -106,11 +107,20 @@ async def search(
         await session.get(Provider, row.provider_id) if row.provider_id else None
     )
     items = await reply(tiss.search_rows(key, row.contract_id, row.outlet_id, oem.strip()))
-    return {
+    result = {
         "items": items,
         "provider_id": provider.id if provider else None,
         "provider_name": provider.name if provider else None,
     }
+    if provider:
+        # НДС и доставка считаются в таблице так же, как для прайсов поставщика.
+        type_prices = _enum_text(provider.type_prices)
+        result["provider_vat_rate"] = _effective_vat_rate(
+            provider.vat_rate, provider.is_vat_payer or type_prices == "Wholesale",
+        )
+        result["provider_type_prices"] = type_prices
+        result["provider_delivery_method"] = _enum_text(provider.default_delivery_method)
+    return result
 
 
 class ApiKey(BaseModel):

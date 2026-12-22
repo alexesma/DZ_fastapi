@@ -107,3 +107,22 @@ async def test_supplier_order_goes_to_tiss_and_statuses_come_back(
     assert (item.confirmed_quantity, item.response_status_raw) == (2, "TISS: отгружен")
     # отгруженный заказ больше не опрашивается
     assert (await tiss_orders.sync_statuses(test_session))["checked"] == 0
+
+
+async def test_search_keeps_provider_vat(
+    async_client, test_session, created_providers, monkeypatch,
+):
+    provider = created_providers[0]
+    provider.is_vat_payer, provider.vat_rate = True, 22
+    test_session.add(ApiServiceSetting(
+        service="tiss", secret=tiss._cipher().encrypt(b"test-key-1234").decode(),
+        contract_id="c", outlet_id="o", provider_id=provider.id,
+    ))
+    await test_session.commit()
+
+    async def offers(*args):
+        return []
+
+    monkeypatch.setattr(tiss, "search_rows", offers)
+    response = await async_client.get("/services/tiss/search", params={"oem": "BP1234"})
+    assert response.json()["provider_vat_rate"] == 22
