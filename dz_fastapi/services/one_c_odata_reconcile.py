@@ -89,6 +89,7 @@ async def catalog_jobs(session: AsyncSession) -> list[dict]:
 
 async def store_catalog_page(
     session: AsyncSession, kind: str, scan: str, offset: int, rows: list[dict],
+    *, page_size: int = CATALOG_PAGE_SIZE,
 ) -> dict:
     # The caller serializes access with the existing exchange advisory lock.
     state = await session.scalar(select(OneCODataCatalogState).where(
@@ -127,7 +128,7 @@ async def store_catalog_page(
             for row in rows
         ]))
     state.next_offset += len(rows)
-    if len(rows) < CATALOG_PAGE_SIZE:
+    if len(rows) < page_size:
         state.active_scan = scan
         state.pending_scan = None
         state.next_offset = 0
@@ -145,6 +146,7 @@ async def catalog_status(session: AsyncSession) -> list[dict]:
         OneCODataCatalogEntry.kind, func.count(OneCODataCatalogEntry.id),
     ).join(OneCODataCatalogState, (OneCODataCatalogEntry.kind == OneCODataCatalogState.kind)
            & (OneCODataCatalogEntry.scan == OneCODataCatalogState.active_scan))
+        .where(OneCODataCatalogEntry.kind.in_(CATALOGS))
         .group_by(OneCODataCatalogEntry.kind))).all())
     return [{"kind": kind, "count": counts.get(kind, 0),
              "completed_at": states[kind].completed_at if kind in states else None,
@@ -266,6 +268,7 @@ def expected_from_objects(objects: list[ET.Element]) -> dict | None:
     if contract_ref is None:
         contract_ref = _find(document, ".//Договор/Ссылка")
     return {
+        "ref": _find(document, "КлючевыеСвойства/Ссылка"),
         "number": _find(document, "КлючевыеСвойства/Номер"),
         "date": _find(document, "КлючевыеСвойства/Дата"),
         "posted": _find(document, "Проведен") == "true",
@@ -358,11 +361,13 @@ def reconcile_document(expected: dict | None, actual: dict, source: str) -> dict
     compare("posted", expected["posted"], actual.get("posted"))
     if actual.get("deleted"):
         issues.append({"field": "deleted", "expected": "false", "actual": "true"})
-    for field in ("party_ref", "contract_ref", "organization_ref"):
+    for field in ("party_ref", "contract_ref", "organization_ref", "basis_ref"):
         if expected.get(field):
             compare(field, expected[field], actual.get(field))
     if expected.get("organization_key") and not expected.get("organization_ref"):
         incomplete.append("organization_ref")
+    if expected.get("basis_required") and not expected.get("basis_ref"):
+        incomplete.append("basis_ref")
     try:
         if abs(_decimal(expected.get("total")) - _decimal(actual.get("total"))) > Decimal("0.01"):
             issues.append({"field": "total", "expected": str(expected["total"]),

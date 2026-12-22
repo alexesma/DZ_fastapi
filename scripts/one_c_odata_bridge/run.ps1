@@ -27,7 +27,7 @@ function Invoke-BridgeRequest($Client, [string]$Url, $Body = $null) {
     if ($null -eq $Body) {
         $response = $Client.GetAsync($Url).GetAwaiter().GetResult()
     } else {
-        $json = ConvertTo-Json -InputObject $Body -Depth 8 -Compress
+        $json = ConvertTo-Json -InputObject $Body -Depth 30 -Compress
         $content = [System.Net.Http.StringContent]::new(
             $json, [Text.Encoding]::UTF8, 'application/json')
         try { $response = $Client.PostAsync($Url, $content).GetAwaiter().GetResult() }
@@ -215,6 +215,41 @@ try {
             } catch { Write-BridgeLog "Balance $($job.kind) failed: $($_.Exception.Message)" }
         }
     } catch { Write-BridgeLog "Balance job discovery failed: $($_.Exception.Message)" }
+    # Full paged snapshots include documents made directly in UNF and return operations.
+    try {
+        $inboundJobs = Invoke-BridgeRequest $api "$endpoint/inbound-jobs"
+        foreach ($job in @($inboundJobs.items)) {
+            try {
+                if ($job.collection -notin $allowed -or $job.limit -ne 50 -or $job.offset -lt 0) {
+                    throw 'Unexpected inbound document job.'
+                }
+                $scan = if ($job.scan) { $job.scan } else { [guid]::NewGuid().ToString() }
+                $data = Invoke-BridgeRequest $odata ($root + [uri]::EscapeDataString($job.collection) +
+                    '?$orderby=Ref_Key&$top=' + $job.limit + '&$skip=' + $job.offset + '&$format=json')
+                if ($null -eq $data.PSObject.Properties['value'] -or
+                    $data.'odata.nextLink' -or $data.'@odata.nextLink') {
+                    throw 'Unexpected inbound document response.'
+                }
+                $inboundRows = @($data.value | ForEach-Object {
+                    if (-not $_.Ref_Key -or -not $_.Date -or $_.Posted -isnot [bool] -or
+                        $_.DeletionMark -isnot [bool]) { throw 'Incomplete inbound document.' }
+                    @{
+                        ref = $_.Ref_Key; number = [string]$_.Number; date = $_.Date
+                        posted = $_.Posted; deleted = $_.DeletionMark
+                        operation = $_.ВидОперации; data = $_
+                    }
+                })
+                $saved = Invoke-BridgeRequest $api "$endpoint/inbound-page" @{
+                    kind = $job.kind; scan = $scan; offset = $job.offset; rows = $inboundRows
+                }
+                Write-BridgeLog "Inbound $($job.kind): $($inboundRows.Count) rows; complete $($saved.complete)."
+            } catch { Write-BridgeLog "Inbound $($job.kind) failed: $($_.Exception.Message)" }
+        }
+    } catch { Write-BridgeLog "Inbound job discovery failed: $($_.Exception.Message)" }
+    try {
+        $imported = Invoke-BridgeRequest $api "$endpoint/inbound-auto-returns" @{}
+        if ($imported.enabled) { Write-BridgeLog "Inbound returns created: $($imported.created)" }
+    } catch { Write-BridgeLog "Inbound return import failed: $($_.Exception.Message)" }
     $results = [System.Collections.Generic.List[object]]::new()
     $missing = [System.Collections.Generic.List[object]]::new()
     $failedGroups = 0
@@ -264,6 +299,10 @@ try {
                         audit = @{
                             party_ref = $row.Контрагент_Key; contract_ref = $row.Договор_Key
                             organization_ref = $row.Организация_Key
+                            basis_ref = if ($row.ДокументОснование_Key) { $row.ДокументОснование_Key }
+                                elseif ($row.ДокументОснование_Type -like 'StandardODATA.Document_*') {
+                                    $row.ДокументОснование
+                                } else { $null }
                             total = $row.СуммаДокумента; lines = $lines
                         }
                     })

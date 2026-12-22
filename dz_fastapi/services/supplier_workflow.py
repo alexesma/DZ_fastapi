@@ -1135,9 +1135,12 @@ async def post_supplier_receipt(
                 receipt_id=receipt.id,
                 user_id=user.id,
             )
+        from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
         from dz_fastapi.services.one_c_outbox import enqueue_receipt_event
 
-        await enqueue_receipt_event(session, receipt.id)
+        await enqueue_receipt_event(
+            session, receipt.id, request_unf_number=unf_numbering_enabled()
+        )
         if not from_technical:
             await _reconcile_technical_receipts(session, receipt)
         await session.commit()
@@ -1260,6 +1263,9 @@ async def unpost_supplier_receipt(
         raise LookupError("Документ поступления не найден")
 
     if receipt.posted_at is not None:
+        from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+        await require_unf_number(session, "supplier_receipt", receipt.id)
         posted_correction = (
             await session.execute(
                 select(SupplierReceiptCorrection.id).where(

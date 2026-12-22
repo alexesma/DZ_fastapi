@@ -74,7 +74,7 @@ class OneCExchangeEvent(Base):
     ed_exclusion_reason = Column(Text, nullable=True)
     # Что УНФ прислала обратно о нашем документе: её номер, дата и признак
     # проведения (None — в сообщении этого признака не было).
-    ed_unf_ref = Column(String(36), nullable=True)
+    ed_unf_ref = Column(String(36), nullable=True, index=True)
     ed_unf_number = Column(String(50), nullable=True, index=True)
     ed_unf_date = Column(DateTime(timezone=True), nullable=True)
     ed_unf_posted = Column(Boolean, nullable=True)
@@ -152,6 +152,7 @@ class OneCForeignDocument(Base):
     deleted = Column(Boolean, nullable=True)
     comment = Column(Text, nullable=True)
     archive_file = Column(String(255), nullable=True)
+    source_xml = Column(Text, nullable=True)
     received_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
     reviewed_at = Column(DateTime(timezone=True), nullable=True, index=True)
     reviewed_by_user_id = Column(

@@ -389,7 +389,12 @@ async def _shipment_payload(
         # Старые pending-события не содержат фактических кодов из складских списаний.
         if event_can_be_rebuilt(event):
             payload = await build_shipment_snapshot(session, shipment.id)
-    if shipment.number_assigned_at is not None:
+    if (event.payload or {}).get("unf_numbering"):
+        payload["unf_numbering"] = True
+        payload["accounting_number"] = event.payload.get("accounting_number")
+        if event.ed_unf_ref:
+            payload["_unf_ref"] = event.ed_unf_ref
+    elif shipment.number_assigned_at is not None:
         payload["accounting_number"] = shipment.doc_number
     party = dict(payload.get("customer") or {})
     customer = await session.get(Customer, party.get("id")) if party.get("id") else None
@@ -420,7 +425,7 @@ async def _shipment_payload(
     return payload
 
 
-async def _current_payload(
+async def _build_current_payload(
     session: AsyncSession,
     event: OneCExchangeEvent,
     *,
@@ -568,6 +573,8 @@ async def _current_payload(
             ReturnFromCustomer if event.entity_type == ENTITY_CUSTOMER_RETURN else ReturnToSupplier
         )
         document = await session.get(model, event.entity_id)
+        if document is not None and document.source_one_c:
+            raise ValueError("Возврат создан в УНФ и уже зарегистрирован там")
         if document is None or document.status not in {
             ReturnDocumentStatus.SHIPPED,
             ReturnDocumentStatus.CONFIRMED,
@@ -577,7 +584,24 @@ async def _current_payload(
                 and document.source_kind == "ozon_fbs"
                 and document.status != ReturnDocumentStatus.CONFIRMED):
             raise ValueError("Возврат Ozon ещё не принят на склад")
-        return event.payload
+        payload = dict(event.payload)
+        if event.entity_type == ENTITY_CUSTOMER_RETURN:
+            customer = await session.get(Customer, document.customer_id)
+            if customer is not None:
+                payload["customer"] = {**payload.get("customer", {}),
+                                       "one_c_contract": await customer_contract_data(
+                                           session, customer
+                                       )}
+        else:
+            provider = await session.get(Provider, document.provider_id)
+            if provider is not None:
+                if ensure_provider_contract(provider):
+                    await session.flush()
+                payload["provider"] = {**payload.get("provider", {}), "one_c_contract": {
+                    "name": provider.one_c_contract_name, "number": provider.one_c_contract_number,
+                    "date": provider.one_c_contract_date, "guid": provider.one_c_contract_guid,
+                }}
+        return payload
     if event.entity_type == ENTITY_STOCK_DOCUMENT:
         document = await session.get(StockDocument, event.entity_id)
         if document is None:
@@ -588,14 +612,27 @@ async def _current_payload(
     raise ValueError("Тип документа не поддерживается EnterpriseData")
 
 
+async def _current_payload(
+    session: AsyncSession, event: OneCExchangeEvent, *, repair_receipt: bool = True
+) -> dict:
+    payload = await _build_current_payload(session, event, repair_receipt=repair_receipt)
+    if (event.payload or {}).get("unf_numbering"):
+        payload = {**payload, "unf_numbering": True,
+                   "accounting_number": event.payload.get("accounting_number"),
+                   "_unf_ref": event.payload.get("_unf_ref")}
+        if event.event_type == EVENT_CANCELLED and not payload["accounting_number"]:
+            raise ValueError("Для отмены сначала требуется номер документа из УНФ")
+    return payload
+
+
 def _ready_customer_return():
-    return or_(
+    return and_(ReturnFromCustomer.source_one_c.is_(False), or_(
         ReturnFromCustomer.status == ReturnDocumentStatus.CONFIRMED,
         and_(
             ReturnFromCustomer.status == ReturnDocumentStatus.SHIPPED,
             ReturnFromCustomer.source_kind.is_distinct_from("ozon_fbs"),
         ),
-    )
+    ))
 
 
 async def current_event_payload(
@@ -745,7 +782,8 @@ async def _ensure_configured_events(
                     ReturnToSupplier,
                     ENTITY_SUPPLIER_RETURN,
                     ReturnToSupplier.doc_date,
-                    ReturnToSupplier.status.in_(ready_return),
+                    and_(ReturnToSupplier.source_one_c.is_(False),
+                         ReturnToSupplier.status.in_(ready_return)),
                     lambda current_session, document_id: build_return_snapshot(
                         current_session, return_id=document_id, to_supplier=True
                     ),
@@ -1067,7 +1105,17 @@ async def dispatch_next(
             if blocking:
                 raise ValueError(blocking)
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
-            expected_by_event[event.id] = expected_from_objects(body_objects)
+            expected = expected_from_objects(body_objects)
+            if expected is not None and payload.get("basis_entity_id"):
+                basis = await session.scalar(select(OneCExchangeEvent.ed_unf_ref).where(
+                    OneCExchangeEvent.entity_type == payload.get("basis_entity_type"),
+                    OneCExchangeEvent.entity_id == payload["basis_entity_id"],
+                    OneCExchangeEvent.ed_unf_posted.is_(True),
+                    OneCExchangeEvent.ed_unf_ref.is_not(None),
+                ).order_by(OneCExchangeEvent.id.desc()).limit(1))
+                expected["basis_ref"] = basis
+                expected["basis_required"] = True
+            expected_by_event[event.id] = expected
         except FullyRejectedOrder as exc:
             event.ed_excluded_at = now_moscow()
             event.ed_exclusion_reason = str(exc)
@@ -1645,12 +1693,9 @@ async def backfill_history_step(session: AsyncSession, *, limit: int = 100) -> d
             ReturnToSupplier,
             ENTITY_SUPPLIER_RETURN,
             ReturnToSupplier.doc_date,
-            ReturnToSupplier.status.in_(
-                (
-                    ReturnDocumentStatus.SHIPPED,
-                    ReturnDocumentStatus.CONFIRMED,
-                )
-            ),
+            and_(ReturnToSupplier.source_one_c.is_(False), ReturnToSupplier.status.in_(
+                (ReturnDocumentStatus.SHIPPED, ReturnDocumentStatus.CONFIRMED)
+            )),
             lambda current_session, document_id: build_return_snapshot(
                 current_session, return_id=document_id, to_supplier=True
             ),

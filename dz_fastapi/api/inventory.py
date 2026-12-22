@@ -3850,7 +3850,10 @@ async def print_shipment_document(
     if doc is None:
         raise HTTPException(status_code=404, detail="Реализация не найдена")
     if kind == "upd":
-        html = await render_upd(session, doc, status=upd_status)
+        try:
+            html = await render_upd(session, doc, status=upd_status)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     elif kind == "packing_list":
         html = await render_packing_list(session, doc)
     else:

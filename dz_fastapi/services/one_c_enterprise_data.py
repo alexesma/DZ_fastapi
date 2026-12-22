@@ -85,7 +85,9 @@ DEFAULT_SENDING: tuple[str, ...] = (
     "Справочник.Договоры",
     "Справочник.Номенклатура",
 )
-DEFAULT_RECEIVING: tuple[str, ...] = ()
+DEFAULT_RECEIVING: tuple[str, ...] = tuple(
+    name for name in DEFAULT_SENDING if name.startswith("Документ.")
+)
 
 
 def _types_from_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:

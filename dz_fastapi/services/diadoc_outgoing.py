@@ -532,6 +532,11 @@ async def build_shipment_formalized_readiness(
     missing_required_fields: list[str] = []
     warnings: list[str] = []
     recommended_actions: list[str] = []
+    from dz_fastapi.services.one_c_number_authority import unf_number_blocker
+
+    numbering_blocker = await unf_number_blocker(session, "shipment", shipment_id)
+    if numbering_blocker:
+        missing_required_fields.append(numbering_blocker)
 
     has_counteragent_binding = False
     if customer is not None and getattr(customer, "id", None) is not None:
@@ -832,6 +837,12 @@ async def build_customer_return_formalized_readiness(
     missing_required_fields: list[str] = []
     warnings: list[str] = []
     recommended_actions: list[str] = []
+    from dz_fastapi.services.one_c_number_authority import unf_number_blocker
+
+    numbering_blocker = await unf_number_blocker(session, "customer_return", return_id)
+    if numbering_blocker:
+        missing_required_fields.append(numbering_blocker)
+
     draft_status = await build_customer_return_draft_status(
         session,
         return_id=return_id,
@@ -992,6 +1003,11 @@ async def build_supplier_return_formalized_readiness(
     missing_required_fields: list[str] = []
     warnings: list[str] = []
     recommended_actions: list[str] = []
+    from dz_fastapi.services.one_c_number_authority import unf_number_blocker
+
+    numbering_blocker = await unf_number_blocker(session, "supplier_return", return_id)
+    if numbering_blocker:
+        missing_required_fields.append(numbering_blocker)
 
     marking_blocker = supplier_return_marking_blocker(document)
     if marking_blocker:
@@ -1665,6 +1681,9 @@ async def build_diadoc_payload_from_shipment(
     shipment_id: int,
     customer_id: int | None = None,
 ) -> dict[str, Any]:
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "shipment", shipment_id)
     document = await _load_shipment_document(session, shipment_id=shipment_id)
     if document is None:
         raise ValueError("Shipment document not found")
@@ -1879,6 +1898,9 @@ async def build_formalized_diadoc_payload_from_shipment(
     customer_id: int | None = None,
     to_box_id_guid: str | None = None,
 ) -> dict[str, Any]:
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "shipment", shipment_id)
     document = await _load_shipment_document(session, shipment_id=shipment_id)
     if document is None:
         raise ValueError("Shipment document not found")
@@ -2128,6 +2150,9 @@ async def build_formalized_diadoc_payload_from_customer_return(
     customer_id: int | None = None,
     to_box_id_guid: str | None = None,
 ) -> dict[str, Any]:
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "customer_return", return_id)
     document = await _load_customer_return_document(
         session,
         return_id=return_id,
@@ -2274,6 +2299,9 @@ async def build_formalized_diadoc_payload_from_supplier_return(
     provider_id: int | None = None,
     to_box_id_guid: str | None = None,
 ) -> dict[str, Any]:
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "supplier_return", return_id)
     document = await _load_supplier_return_document(
         session,
         return_id=return_id,

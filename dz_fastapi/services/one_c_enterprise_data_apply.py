@@ -79,7 +79,10 @@ def _key_maps(
                 event_document_ref(entity_type, document_id, event.payload or {}),
                 event,
             )
-            by_number.setdefault(event_document_number(document_id), event)
+            if event.ed_unf_ref:
+                by_ref.setdefault(event.ed_unf_ref, event)
+            if not (event.payload or {}).get("unf_numbering"):
+                by_number.setdefault(event_document_number(document_id), event)
         except ValueError:
             continue
     return by_ref, by_number
@@ -127,9 +130,12 @@ async def apply_inbox(
             if entity_type is None:
                 continue
             by_ref, by_number = maps[entity_type]
-            event = by_ref.get(document.get("ref") or "") or by_number.get(
-                document.get("number") or ""
-            )
+            ref = document.get("ref")
+            event = by_ref.get(ref) if ref else None
+            if event is None:
+                legacy = by_number.get(document.get("number") or "")
+                if legacy is not None and (not legacy.ed_unf_ref or legacy.ed_unf_ref == ref):
+                    event = legacy
             if event is None:
                 outcome["foreign"] += await _journal_foreign(
                     session, entry, document, "not_ours"
@@ -206,10 +212,11 @@ async def _journal_foreign(
             deleted=document.get("deleted"),
             comment=document.get("comment"),
             archive_file=entry.get("archive_file"),
+            source_xml=document.get("xml"),
         )
     )
     await session.flush()
-    logger.warning("UNF document without DragonZap event journaled: %s", document)
+    logger.warning("UNF document without DragonZap event journaled: %s", document.get("ref"))
     return 1
 
 
@@ -229,6 +236,12 @@ async def _apply_source_result(
     expected_posted = event.event_type == "posted"
     synced = posted is expected_posted if posted is not None else False
     source_error: str | None = None
+    if expected_posted and (event.payload or {}).get("unf_numbering") and posted is True:
+        number = str(document.get("number") or "").strip()
+        if not number or number == event_document_number(event.entity_id) or len(number) > 11:
+            synced = False
+            posted = False
+            source_error = "УНФ не присвоила собственный номер; требуется проверка правил загрузки"
 
     if event.entity_type == "shipment":
         source = await session.get(ShipmentDocument, event.entity_id)
@@ -262,6 +275,8 @@ async def _apply_source_result(
                 )
             else:
                 source.doc_number = unf_number
+                if (event.payload or {}).get("unf_numbering"):
+                    source.number_assigned_at = received_at
         session.add(source)
     elif event.entity_type == "supplier_receipt":
         # SupplierReceipt.document_number — номер накладной поставщика. Он не
@@ -298,7 +313,12 @@ async def _apply_source_result(
                         )
                         .limit(1)
                     )
-                if existing_diadoc is not None:
+                if ((event.payload or {}).get("unf_numbering")
+                        and event.payload.get("accounting_number")
+                        and event.payload["accounting_number"] != unf_number):
+                    source.sync_status = SyncStatus.ERROR
+                    source_error = "УНФ изменила ранее подтверждённый номер возврата"
+                elif existing_diadoc is not None:
                     source.sync_status = SyncStatus.ERROR
                     source_error = (
                         "УНФ вернула номер после формирования документа Диадока с другим "
@@ -310,6 +330,10 @@ async def _apply_source_result(
                     source.doc_number = unf_number
             session.add(source)
 
+    if ((event.payload or {}).get("unf_numbering") and expected_posted
+            and synced and not source_error):
+        event.payload = {**event.payload, "accounting_number": str(document["number"]).strip(),
+                         "_unf_ref": document.get("ref")}
     if source_error:
         event.ed_last_error = source_error
     elif posted is not None and not synced:

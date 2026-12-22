@@ -1938,9 +1938,12 @@ async def post_stock_document(
             session, autopart_id=autopart_id,
             source_type="stock_document", document_id=doc.id,
         ))
+    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
     from dz_fastapi.services.one_c_outbox import enqueue_stock_document_event
 
-    await enqueue_stock_document_event(session, doc.id)
+    await enqueue_stock_document_event(
+        session, doc.id, request_unf_number=unf_numbering_enabled()
+    )
 
     return {
         "source_switches": source_switches,
@@ -1972,6 +1975,9 @@ async def unpost_stock_document(
         raise LookupError("Документ не найден")
     if doc.status != StockDocumentStatus.POSTED:
         raise ValueError(f"Документ не проведён (текущий статус: {doc.status})")
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "stock_document", doc.id)
 
     if doc.source_production_wave_id is not None or (
         (doc.document_number or "").startswith("DZ-PROD-")
@@ -2734,8 +2740,25 @@ async def post_shipment_document(
     doc.status = ShipmentDocumentStatus.POSTED
     doc.posted_at = now_moscow()
     doc.sync_status = SyncStatus.PENDING
-    if doc.number_assigned_at is None:
-        # Порядковый номер выдаём мы: УНФ документы по обмену не нумерует.
+    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
+
+    request_unf_number = (
+        (unf_numbering_enabled() or doc.unf_numbering_requested)
+        and doc.number_assigned_at is None and not doc.external_id
+        and not doc.source_diadoc_document_id
+        and doc.upd_emailed_at is None
+    )
+    if request_unf_number:
+        from dz_fastapi.models.one_c import OneCExchangeEvent
+
+        previous = await session.scalar(select(OneCExchangeEvent.id).where(
+            OneCExchangeEvent.entity_type == "shipment",
+            OneCExchangeEvent.entity_id == doc.id,
+        ).limit(1))
+        request_unf_number = previous is None
+    if request_unf_number:
+        doc.doc_number = None
+    elif doc.number_assigned_at is None:
         from dz_fastapi.services.document_numbering import KIND_SHIPMENT, next_document_number
 
         own_number = await next_document_number(session, KIND_SHIPMENT)
@@ -2750,7 +2773,7 @@ async def post_shipment_document(
     await session.flush()
     from dz_fastapi.services.one_c_outbox import enqueue_shipment_event
 
-    await enqueue_shipment_event(session, doc.id)
+    await enqueue_shipment_event(session, doc.id, request_unf_number=request_unf_number)
     from dz_fastapi.services.emex_stickers import enqueue_stickers
 
     emex_stickers = await enqueue_stickers(session, doc, user_id)
@@ -2870,6 +2893,9 @@ async def unpost_shipment_document(
         raise ValueError(f"Накладная {doc_id} не найдена")
     if doc.status != ShipmentDocumentStatus.POSTED:
         raise ValueError(f"Накладная в статусе «{doc.status}» — отменить нельзя")
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "shipment", doc.id)
 
     from dz_fastapi.models.ozon import OzonFulfillment
     from dz_fastapi.services.emex_stickers import cancel_unstarted_stickers
@@ -3231,6 +3257,17 @@ async def confirm_return_from_customer(
         doc.approved_at = now_moscow()
     doc.confirmed_at = now_moscow()
     await session.flush()
+    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
+    from dz_fastapi.services.one_c_outbox import enqueue_return_event
+
+    if not doc.source_one_c:
+        await enqueue_return_event(
+            session, return_id=doc.id, to_supplier=False,
+            request_unf_number=(
+                unf_numbering_enabled() and not doc.doc_number and not doc.external_id
+                and not doc.diadoc_outgoing_document_id
+            ),
+        )
     return doc
 
 
@@ -3391,6 +3428,17 @@ async def ship_return_to_supplier(
     doc.status = ReturnDocumentStatus.SHIPPED
     doc.shipped_at = now_moscow()
     await session.flush()
+    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
+    from dz_fastapi.services.one_c_outbox import enqueue_return_event
+
+    if not doc.source_one_c:
+        await enqueue_return_event(
+            session, return_id=doc.id, to_supplier=True,
+            request_unf_number=(
+                unf_numbering_enabled() and not doc.doc_number and not doc.external_id
+                and not doc.diadoc_outgoing_document_id
+            ),
+        )
     return doc
 
 

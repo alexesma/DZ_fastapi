@@ -551,7 +551,7 @@ async def build_return_snapshot(
         "inn": getattr(party, "inn", None),
         "kpp": getattr(party, "kpp", None),
     }
-    if to_supplier:
+    if party is not None:
         party_payload["one_c_contract"] = {
             "name": getattr(party, "one_c_contract_name", None),
             "number": getattr(party, "one_c_contract_number", None),
@@ -561,6 +561,9 @@ async def build_return_snapshot(
     return {
         "document_id": document.id,
         "document_number": document.doc_number or f"DZ-RET-{document.id}",
+        "basis_entity_type": "supplier_receipt" if to_supplier else "shipment",
+        "basis_entity_id": (document.supplier_receipt_id if to_supplier
+                            else document.shipment_document_id),
         "document_date": _value(document.doc_date),
         "status": _value(document.status),
         party_key: party_payload,
@@ -735,6 +738,14 @@ async def enqueue_one_c_event(
             .with_for_update()
         )
     ).scalar_one_or_none()
+    if latest is not None and not (latest.payload or {}).get("unf_numbering"):
+        payload.pop("unf_numbering", None)
+    if latest is not None and (latest.payload or {}).get("unf_numbering"):
+        payload = {**payload, "unf_numbering": True}
+        if (latest.payload or {}).get("accounting_number"):
+            payload["accounting_number"] = latest.payload["accounting_number"]
+        if latest.ed_unf_ref:
+            payload["_unf_ref"] = latest.ed_unf_ref
     if latest is not None and latest.event_type == event_type:
         if refresh_pending and not event_can_be_rebuilt(latest):
             raise ValueError("Событие уже передавалось в 1С")
@@ -802,9 +813,11 @@ def event_can_be_rebuilt(event: OneCExchangeEvent) -> bool:
 
 async def enqueue_shipment_event(
     session: AsyncSession, shipment_id: int, event_type: str = EVENT_POSTED,
-    *, refresh_pending: bool = False,
+    *, refresh_pending: bool = False, request_unf_number: bool = False,
 ) -> OneCExchangeEvent:
     payload = await build_shipment_snapshot(session, shipment_id)
+    if request_unf_number:
+        payload["unf_numbering"] = True
     return await enqueue_one_c_event(
         session,
         entity_type=ENTITY_SHIPMENT,
@@ -830,9 +843,12 @@ async def enqueue_shipment_correction_event(
 
 
 async def enqueue_receipt_event(
-    session: AsyncSession, receipt_id: int, event_type: str = EVENT_POSTED
+    session: AsyncSession, receipt_id: int, event_type: str = EVENT_POSTED,
+    *, request_unf_number: bool = False,
 ) -> OneCExchangeEvent:
     payload = await build_receipt_snapshot(session, receipt_id)
+    if request_unf_number:
+        payload["unf_numbering"] = True
     return await enqueue_one_c_event(
         session,
         entity_type=ENTITY_RECEIPT,
@@ -843,9 +859,12 @@ async def enqueue_receipt_event(
 
 
 async def enqueue_stock_document_event(
-    session: AsyncSession, document_id: int, event_type: str = EVENT_POSTED
+    session: AsyncSession, document_id: int, event_type: str = EVENT_POSTED,
+    *, request_unf_number: bool = False,
 ) -> OneCExchangeEvent:
     payload = await build_stock_document_snapshot(session, document_id)
+    if request_unf_number:
+        payload["unf_numbering"] = True
     return await enqueue_one_c_event(
         session,
         entity_type=ENTITY_STOCK_DOCUMENT,
@@ -898,13 +917,18 @@ async def enqueue_return_event(
     return_id: int,
     to_supplier: bool,
     event_type: str = EVENT_POSTED,
+    request_unf_number: bool = False,
 ) -> OneCExchangeEvent:
+    payload = await build_return_snapshot(session, return_id=return_id, to_supplier=to_supplier)
+    if request_unf_number:
+        payload["unf_numbering"] = True
     return await enqueue_one_c_event(
         session,
         entity_type=(ENTITY_SUPPLIER_RETURN if to_supplier else ENTITY_CUSTOMER_RETURN),
         entity_id=return_id,
         event_type=event_type,
-        payload=await build_return_snapshot(session, return_id=return_id, to_supplier=to_supplier),
+        payload=payload,
+        ed_only=True,
     )
 
 

@@ -155,3 +155,107 @@ async def test_balance_snapshot_completes_and_preserves_cost(async_client, monke
     assert data["total"] == 1
     assert data["items"][0]["unit_cost"] == "9.25"
     assert data["items"][0]["autopart_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_inbound_document_full_snapshot(async_client, monkeypatch):
+    monkeypatch.setenv("ONE_C_ODATA_BRIDGE_TOKEN", "test-token-" * 4)
+    headers = {"X-One-C-Bridge-Token": "test-token-" * 4}
+    prefix = "/1c/odata-bridge"
+    ref = str(uuid4())
+    response = await async_client.get(f"{prefix}/inbound-jobs", headers=headers)
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 6
+    row = {
+        "ref": ref, "number": "НФ-001", "date": "2026-01-15T10:00:00",
+        "posted": True, "deleted": False, "operation": "ВозвратОтПокупателя",
+        "data": {"Ref_Key": ref, "Запасы": [{"Количество": 1, "Цена": 20}]},
+    }
+    response = await async_client.post(f"{prefix}/inbound-page", headers=headers, json={
+        "kind": "inbound_receipts", "scan": str(uuid4()), "offset": 0, "rows": [row],
+    })
+    assert response.status_code == 200, response.text
+    report = await async_client.get(f"{prefix}/inbound?kind=inbound_receipts")
+    assert report.json()["items"][0]["number"] == row["number"]
+    assert "data" not in report.json()["items"][0]
+    details = await async_client.get(f"{prefix}/inbound/inbound_receipts/{ref}")
+    assert details.json()["data"]["Запасы"][0]["Количество"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_customer", [True, False])
+async def test_import_return_matches_original_and_prevents_duplicates(
+    test_session, created_autopart, created_providers, created_customers, from_customer, monkeypatch
+):
+    from datetime import date
+    from decimal import Decimal
+
+    from dz_fastapi.core.time import now_moscow
+    from dz_fastapi.models.inventory import (
+        ReturnFromCustomer,
+        ReturnItem,
+        ReturnToSupplier,
+        ShipmentDocument,
+        ShipmentDocumentItem,
+        ShipmentDocumentStatus,
+    )
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
+    from dz_fastapi.services.one_c_inbound_returns import import_ready_returns, import_unf_return
+    from dz_fastapi.services.one_c_odata_inbound import store_inbound_page
+
+    product_ref, party_ref, basis_ref, return_ref = (str(uuid4()) for _ in range(4))
+    if from_customer:
+        basis = ShipmentDocument(customer_id=created_customers[0].id,
+                                 status=ShipmentDocumentStatus.POSTED)
+        test_session.add(basis)
+        await test_session.flush()
+        source_item = ShipmentDocumentItem(document_id=basis.id,
+                                           autopart_id=created_autopart.id,
+                                           quantity=2, price=Decimal("10"))
+        kind, operation, entity_type = "inbound_receipts", "ВозвратОтПокупателя", "shipment"
+    else:
+        basis = SupplierReceipt(provider_id=created_providers[0].id,
+                                document_number="SUP-1", document_date=date.today(),
+                                posted_at=now_moscow())
+        test_session.add(basis)
+        await test_session.flush()
+        source_item = SupplierReceiptItem(receipt_id=basis.id, autopart_id=created_autopart.id,
+                                          received_quantity=2, price=Decimal("10"))
+        kind, operation, entity_type = "inbound_sales", "ВозвратПоставщику", "supplier_receipt"
+    test_session.add(source_item)
+    event = OneCExchangeEvent(
+        entity_type=entity_type, entity_id=basis.id, event_type="posted",
+        idempotency_key=f"test-return:{basis_ref}", payload={"document_id": basis.id},
+        ed_unf_ref=basis_ref, ed_unf_posted=True, ed_odata_expected={"party_ref": party_ref},
+    )
+    test_session.add(event)
+    await test_session.flush()
+    await store_catalog_page(test_session, "product", str(uuid4()), 0, [{
+        "ref": product_ref, "code": f"DZ-{created_autopart.id}",
+        "article": created_autopart.oem_number,
+    }])
+    await store_inbound_page(test_session, kind, str(uuid4()), 0, [{
+        "ref": return_ref, "number": "НФ-001", "date": "2026-01-15T10:00:00",
+        "posted": True, "deleted": False, "operation": operation,
+        "data": {"Контрагент_Key": party_ref, "ДокументОснование_Key": basis_ref,
+                 "Запасы": [{"Номенклатура_Key": product_ref, "Количество": 1, "Цена": 10}]},
+    }])
+    if from_customer:
+        monkeypatch.setenv("ONE_C_AUTO_IMPORT_RETURNS", "true")
+        assert (await import_ready_returns(test_session))["created"] == 1
+        result = await import_unf_return(test_session, kind, return_ref, basis.id, None)
+        assert not result["created"]
+        assert (await import_ready_returns(test_session))["created"] == 0
+    else:
+        result = await import_unf_return(test_session, kind, return_ref, basis.id, None)
+        assert result["created"] is True
+    model = ReturnFromCustomer if from_customer else ReturnToSupplier
+    doc = await test_session.get(model, result["id"])
+    assert doc.source_one_c and doc.external_id == return_ref
+    fk = ReturnItem.return_from_customer_id if from_customer else ReturnItem.return_to_supplier_id
+    imported = await test_session.scalar(select(ReturnItem).where(fk == doc.id))
+    assert imported.quantity == 1
+    assert (await import_unf_return(test_session, kind, return_ref, basis.id, None)) == {
+        "id": doc.id, "created": False,
+    }

@@ -51,6 +51,7 @@ class IncomingDocument:
     posted: Optional[bool]
     deleted: Optional[bool]
     comment: Optional[str]
+    xml: Optional[str] = None
 
     def dragonzap_id(self) -> Optional[int]:
         """ID нашего документа из номера ``DZ000000009``, если он сохранился."""
@@ -100,6 +101,7 @@ def _document(node: ET.Element) -> IncomingDocument:
         posted=_flag(node, "Проведен", "Проведён"),
         deleted=_flag(node, "ПометкаУдаления"),
         comment=_text(_child(common, "Комментарий")) if common is not None else None,
+        xml=ET.tostring(node, encoding="unicode"),
     )
 
 

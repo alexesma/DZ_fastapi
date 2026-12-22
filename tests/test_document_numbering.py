@@ -146,3 +146,60 @@ async def test_without_own_numbering_the_document_keeps_its_number(
     assert document.find(
         f"{{{DATA_NS}}}КлючевыеСвойства/{{{DATA_NS}}}Номер"
     ).text == f"DZ{shipment_id:09d}"
+
+
+@pytest.mark.asyncio
+async def test_unf_numbering_waits_for_actual_number(
+    test_session, created_autopart, created_providers, created_customers, monkeypatch
+):
+    from dz_fastapi.core.time import now_moscow
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result
+    from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
+    from dz_fastapi.services.one_c_number_authority import unf_number_blocker
+
+    monkeypatch.setenv("ONE_C_ED_UNF_NUMBERING", "true")
+    shipment_id = await _posted_shipment(
+        test_session, created_providers[0], created_autopart, created_customers[0]
+    )
+    await post_shipment_document(test_session, shipment_id)
+    event = await test_session.scalar(select(OneCExchangeEvent).where(
+        OneCExchangeEvent.entity_type == "shipment", OneCExchangeEvent.entity_id == shipment_id
+    ))
+    assert event.payload["unf_numbering"]
+    document = event_body_objects("shipment", "posted", event.payload, COMPANY)[-1]
+    assert not document.find(f"{{{DATA_NS}}}КлючевыеСвойства/{{{DATA_NS}}}Номер").text
+    assert await unf_number_blocker(test_session, "shipment", shipment_id)
+    observation = {"ref": event_document_ref("shipment", shipment_id),
+                   "number": f"DZ{shipment_id:09d}", "posted": True, "deleted": False}
+    await _apply_source_result(test_session, event, observation, now_moscow())
+    assert event.ed_last_error
+    observation["number"] = "НФ-000001"
+    event.ed_unf_number = observation["number"]
+    event.ed_unf_posted = True
+    await _apply_source_result(test_session, event, observation, now_moscow())
+    await test_session.flush()
+    shipment = await test_session.get(ShipmentDocument, shipment_id)
+    assert shipment.doc_number == "НФ-000001"
+    assert shipment.number_assigned_at
+    assert event.payload["accounting_number"] == "НФ-000001"
+    assert not await unf_number_blocker(test_session, "shipment", shipment_id)
+
+
+@pytest.mark.asyncio
+async def test_numbering_pilot_only_applies_to_new_draft(
+    async_client, test_session, created_customers
+):
+    doc = ShipmentDocument(customer_id=created_customers[0].id,
+                           status=ShipmentDocumentStatus.DRAFT)
+    test_session.add(doc)
+    await test_session.commit()
+    url = f"/1c/odata-bridge/numbering/pilot/{doc.id}"
+    response = await async_client.patch(url, json={"enabled": True})
+    assert response.status_code == 200, response.text
+    await test_session.refresh(doc)
+    assert doc.unf_numbering_requested
+    doc.status = ShipmentDocumentStatus.POSTED
+    await test_session.commit()
+    response = await async_client.patch(url, json={"enabled": False})
+    assert response.status_code == 409

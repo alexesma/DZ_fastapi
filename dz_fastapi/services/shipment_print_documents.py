@@ -254,6 +254,9 @@ async def _base_context(
 async def render_upd(
     session: AsyncSession, doc: ShipmentDocument, *, status: int = 1
 ) -> str:
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "shipment", doc.id)
     context = await _base_context(session, doc)
     rows, totals = build_upd_rows(doc)
     context.update({

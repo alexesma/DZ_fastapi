@@ -15,16 +15,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.diadoc import DiadocOutgoingDocument
+from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
 from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.user import User
 from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
 from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+from dz_fastapi.services.one_c_inbound_returns import import_ready_returns, import_unf_return
+from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
 from dz_fastapi.services.one_c_odata_balances import (
     balance_jobs,
     balance_report,
     store_balance_page,
+)
+from dz_fastapi.services.one_c_odata_inbound import (
+    INBOUND_PAGE_SIZE,
+    inbound_directory,
+    inbound_document,
+    inbound_jobs,
+    inbound_report,
+    store_inbound_page,
 )
 from dz_fastapi.services.one_c_odata_reconcile import (
     CATALOG_PAGE_SIZE,
@@ -145,6 +157,7 @@ class AuditDetails(BaseModel):
     party_ref: UUID | None = None
     contract_ref: UUID | None = None
     organization_ref: UUID | None = None
+    basis_ref: UUID | None = None
     total: Decimal | None = None
     lines: list[AuditLine] | None = Field(default=None, max_length=10000)
 
@@ -363,3 +376,131 @@ async def get_balances(
     _: User = Depends(require_admin),
 ):
     return await balance_report(session, kind, offset, limit)
+
+
+InboundKind = Literal[
+    "inbound_sales", "inbound_receipts", "inbound_customer_order", "inbound_supplier_order",
+    "inbound_stock_receipt", "inbound_stock_writeoff",
+]
+
+
+class InboundRow(BaseModel):
+    ref: UUID
+    number: str = Field(max_length=100)
+    date: datetime
+    posted: StrictBool
+    deleted: StrictBool
+    operation: str | None = Field(default=None, max_length=150)
+    data: dict
+
+
+class InboundPage(BaseModel):
+    kind: InboundKind
+    scan: UUID
+    offset: int = Field(ge=0)
+    rows: list[InboundRow] = Field(max_length=INBOUND_PAGE_SIZE)
+
+
+@router.get("/inbound-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_inbound_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await inbound_jobs(session)}
+
+
+@router.post("/inbound-page", dependencies=[Depends(require_bridge_token)])
+async def receive_inbound_page(body: InboundPage, session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    try:
+        result = await store_inbound_page(session, body.kind, str(body.scan), body.offset,
+                                          [row.model_dump(mode="json") for row in body.rows])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.get("/inbound")
+async def get_inbound(
+    kind: InboundKind = "inbound_sales",
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=30, ge=1, le=100),
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    return await inbound_report(session, kind, offset, limit)
+
+
+@router.get("/inbound/{kind}/{ref}")
+async def get_inbound_document(
+    kind: InboundKind, ref: UUID, session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    row = await inbound_document(session, kind, str(ref))
+    if row is None:
+        raise HTTPException(404, "Документ УНФ не найден")
+    return {**row.data, "directory": await inbound_directory(session, row.data["data"])}
+
+
+class ImportInboundReturn(BaseModel):
+    basis_id: int = Field(gt=0)
+
+
+@router.post("/inbound/{kind}/{ref}/return")
+async def create_inbound_return(
+    kind: InboundKind, ref: UUID, body: ImportInboundReturn,
+    session: AsyncSession = Depends(get_session), user: User = Depends(require_admin),
+):
+    await lock_enterprise_dispatch(session)
+    try:
+        result = await import_unf_return(session, kind, str(ref), body.basis_id, user.id)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.get("/numbering")
+async def get_unf_numbering(_: User = Depends(require_admin)):
+    return {"enabled": unf_numbering_enabled()}
+
+
+class NumberingPilot(BaseModel):
+    enabled: StrictBool
+
+
+@router.patch("/numbering/pilot/{shipment_id}")
+async def set_numbering_pilot(
+    shipment_id: int,
+    body: NumberingPilot,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    shipment = await session.scalar(select(ShipmentDocument).where(
+        ShipmentDocument.id == shipment_id
+    ).with_for_update(of=ShipmentDocument))
+    if shipment is None:
+        raise HTTPException(404, "Реализация не найдена")
+    if (shipment.status != ShipmentDocumentStatus.DRAFT or shipment.number_assigned_at
+            or shipment.external_id or shipment.source_diadoc_document_id
+            or shipment.upd_emailed_at):
+        raise HTTPException(409, "Выберите новую реализацию без присвоенного учётного номера")
+    existing = await session.scalar(select(OneCExchangeEvent.id).where(
+        OneCExchangeEvent.entity_type == "shipment",
+        OneCExchangeEvent.entity_id == shipment_id,
+    ).limit(1))
+    diadoc = await session.scalar(select(DiadocOutgoingDocument.id).where(
+        DiadocOutgoingDocument.source_type == "shipment_document",
+        DiadocOutgoingDocument.source_id == shipment_id,
+    ).limit(1))
+    if existing is not None or diadoc is not None:
+        raise HTTPException(409, "Реализация уже зарегистрирована в обмене или Диадоке")
+    shipment.unf_numbering_requested = body.enabled
+    await session.commit()
+    return {"shipment_id": shipment_id, "enabled": body.enabled}
+
+
+@router.post("/inbound-auto-returns", dependencies=[Depends(require_bridge_token)])
+async def auto_import_unf_returns(session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    result = await import_ready_returns(session)
+    await session.commit()
+    return result

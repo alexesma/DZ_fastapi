@@ -2044,6 +2044,7 @@ class ShipmentDocument(Base):
     # Когда документу присвоен порядковый номер собственной серии. После
     # этого номер не меняется ни при повторном проведении, ни ответом УНФ.
     number_assigned_at = Column(DateTime(timezone=True), nullable=True)
+    unf_numbering_requested = Column(Boolean, nullable=False, default=False, server_default="false")
     # Конвейер УПД: почему черновик по этой реализации не создался.
     edo_auto_error = Column(String(1000), nullable=True)
     edo_auto_checked_at = Column(DateTime(timezone=True), nullable=True)
@@ -2328,6 +2329,7 @@ class ReturnFromCustomer(Base):
 
     __tablename__ = "returnfromcustomer"
 
+    source_one_c = Column(Boolean, nullable=False, default=False, server_default="false")
     doc_number = Column(String(100), nullable=True, index=True)
     doc_date = Column(
         DateTime(timezone=True),
@@ -2446,6 +2448,7 @@ class ReturnToSupplier(Base):
 
     __tablename__ = "returntosupplier"
 
+    source_one_c = Column(Boolean, nullable=False, default=False, server_default="false")
     doc_number = Column(String(100), nullable=True, index=True)
     doc_date = Column(
         DateTime(timezone=True),

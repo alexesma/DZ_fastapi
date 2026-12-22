@@ -352,11 +352,26 @@ async def enterprise_data_foreign_documents(
             "deleted": row.deleted,
             "comment": row.comment,
             "archive_file": row.archive_file,
+            "has_source_xml": bool(row.source_xml),
             "received_at": row.received_at,
             "reviewed_at": row.reviewed_at,
         }
         for row in rows
     ]
+
+
+@router.get("/enterprise-data/foreign-documents/{document_id}/source")
+async def enterprise_data_foreign_source(
+    document_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.models.one_c import OneCForeignDocument
+
+    document = await session.get(OneCForeignDocument, document_id)
+    if document is None or document.source_xml is None:
+        raise HTTPException(404, "Исходный XML не сохранён")
+    return {"xml": document.source_xml}
 
 
 @router.post(

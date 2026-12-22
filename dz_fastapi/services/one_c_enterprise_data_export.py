@@ -336,7 +336,7 @@ def _document_key(
     kind: str,
 ) -> None:
     key = _add(parent, "КлючевыеСвойства")
-    _optional(key, "Ссылка", _guid(kind, payload["document_id"]))
+    _optional(key, "Ссылка", payload.get("_unf_ref") or _guid(kind, payload["document_id"]))
     _add(key, "Дата", _datetime(payload.get("document_date") or payload.get("created_at")))
     # УНФ хранит номер, который мы передали, и свой не присваивает. Если у
     # документа есть собственный порядковый номер, передаём его; иначе номер
@@ -346,7 +346,8 @@ def _document_key(
     _add(
         key,
         "Номер",
-        own_number if 0 < len(own_number) <= 11 else _one_c_number(payload["document_id"]),
+        (own_number if 0 < len(own_number) <= 11 else
+         "" if payload.get("unf_numbering") else _one_c_number(payload["document_id"])),
     )
     _organization(key, company)
 
@@ -548,6 +549,8 @@ def serialize_object(
         _add(node, "СуммаВключаетНДС", "true")
         _warehouse(node, payload.get("warehouse"))
         _counterparty_key(_add(node, "Контрагент"), payload["customer"], "customer")
+        if _customer_contract(payload["customer"]) is not None:
+            _customer_settlements(node, payload["customer"], company)
         _marked_goods_rows(node, payload.get("items") or [], document_identity)
     elif object_type == "Документ.ВозвратТоваровПоставщику":
         key = node.find(_tag("КлючевыеСвойства"))
@@ -633,7 +636,7 @@ def event_document_ref(
             else "stock-writeoff"
         ),
     }[entity_type]
-    return _guid(kind, document_id)
+    return (payload or {}).get("_unf_ref") or _guid(kind, document_id)
 
 
 def event_document_number(document_id: Any) -> str:

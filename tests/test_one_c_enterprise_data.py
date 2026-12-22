@@ -425,9 +425,10 @@ def test_declared_types_are_not_empty():
     from dz_fastapi.services.one_c_enterprise_data import SUPPORTED_RECEIVING, SUPPORTED_SENDING
 
     assert SUPPORTED_SENDING, "без списка на отправку мастер 1С не пройти"
-    # Приём объявлять нельзя, пока нет разбора данных: 1С пометит
-    # отправленное доставленным, и объекты потеряются
-    assert SUPPORTED_RECEIVING == ()
+    # Full incoming XML is journaled before acknowledging unmatched documents.
+    assert SUPPORTED_RECEIVING == tuple(
+        name for name in SUPPORTED_SENDING if name.startswith("Документ.")
+    )
 
 
 def test_regenerate_reuses_message_no_by_default(tmp_path):

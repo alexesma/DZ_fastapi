@@ -195,6 +195,9 @@ def build_upd_xlsx(context: dict[str, Any], rows: list[dict], totals: dict) -> b
 
 
 async def render_upd_xlsx(session: AsyncSession, doc: ShipmentDocument) -> bytes:
+    from dz_fastapi.services.one_c_number_authority import require_unf_number
+
+    await require_unf_number(session, "shipment", doc.id)
     context = await _base_context(session, doc)
     rows, totals = build_upd_rows(doc)
     return build_upd_xlsx(context, rows, totals)
