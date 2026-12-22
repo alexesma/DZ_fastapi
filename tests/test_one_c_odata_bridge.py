@@ -55,3 +55,27 @@ async def test_bridge_only_accepts_current_delivered_exact_guid(
     assert health["odata_bridge"]["last_seen_at"]
     email_health = await get_email_relay_health_state(test_session)
     assert email_health["last_seen_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_recent_pending_prioritizes_latest_delivered_document(
+    async_client, test_session, monkeypatch
+):
+    monkeypatch.setenv("ONE_C_ODATA_BRIDGE_TOKEN", "test-token-" * 4)
+    headers = {"X-One-C-Bridge-Token": "test-token-" * 4}
+    now = now_moscow()
+    events = [OneCExchangeEvent(
+        entity_type="shipment", entity_id=1000 + n, event_type="posted",
+        idempotency_key=f"odata:recent:{n}", payload={"document_id": 1000 + n},
+        ed_message_no=81, ed_sent_at=now - timedelta(minutes=10 - n),
+        ed_transport_confirmed_at=now,
+    ) for n in range(2)]
+    test_session.add_all(events)
+    await test_session.commit()
+    path = "/1c/odata-bridge/pending"
+    recent = await async_client.get(path, headers=headers, params={"recent": True, "limit": 1})
+    assert recent.json()["items"][0]["event_id"] == events[1].id
+    assert recent.json()["next_after_id"] == 0
+    historical = await async_client.get(path, headers=headers, params={"limit": 1})
+    assert historical.json()["items"][0]["event_id"] == events[0].id
+    assert historical.json()["next_after_id"] == events[0].id

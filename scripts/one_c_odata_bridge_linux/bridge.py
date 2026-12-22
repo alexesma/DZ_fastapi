@@ -1,0 +1,250 @@
+"""Read UNF OData over the isolated VPN and relay verified observations."""
+
+import base64
+import json
+import logging
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import UUID, uuid4
+
+API = "https://dragonzap.online/api/1c/odata-bridge/"
+UNF = "http://172.22.37.40/1R104480/1R104480_UNF30_qwfnkms98e/odata/standard.odata/"
+CATALOGS = {
+    "organization": ("Catalog_Организации", "Ref_Key,DeletionMark,Code,Description,ИНН,КПП"),
+    "counterparty": ("Catalog_Контрагенты", "Ref_Key,DeletionMark,Code,Description,ИНН,КПП"),
+    "contract": (
+        "Catalog_ДоговорыКонтрагентов",
+        "Ref_Key,DeletionMark,Code,Description,Owner,Owner_Type,Организация_Key,"
+        "ВидДоговора,НомерДоговора,ДатаДоговора",
+    ),
+    "product": ("Catalog_Номенклатура", "Ref_Key,DeletionMark,IsFolder,Code,Description,Артикул"),
+    "warehouse": ("Catalog_СтруктурныеЕдиницы", "Ref_Key,DeletionMark,Code,Description"),
+}
+COLLECTIONS = {
+    "Document_РасходнаяНакладная", "Document_ПриходнаяНакладная",
+    "Document_ОприходованиеЗапасов", "Document_СписаниеЗапасов",
+    "Document_ЗаказПокупателя", "Document_ЗаказПоставщику",
+}
+LOG = logging.getLogger("one-c-bridge")
+AUTH_FAILURES = {401, 402, 403}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class AuthenticationError(RuntimeError):
+    """Stop a cycle immediately to avoid locking an integration account."""
+
+
+class Bridge:
+    def __init__(self, credentials, state_dir, vpn_ready):
+        self.state_dir = Path(state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.vpn_ready = vpn_ready
+        self.api_headers = {"X-One-C-Bridge-Token": credentials["bridge_token"]}
+        auth = base64.b64encode(("dz_integration:" + credentials["odata_password"]).encode())
+        self.odata_headers = {"Authorization": "Basic " + auth.decode("ascii")}
+        self.opener = build_opener(NoRedirect(), ProxyHandler({}))
+
+    def request(self, base, path, headers, params=None, body=None):
+        if base == UNF and not self.vpn_ready():
+            raise ConnectionError("Rarus VPN route is unavailable")
+        url = base + path
+        if params:
+            url += "?" + urlencode(params)
+        payload = None if body is None else json.dumps(body, ensure_ascii=False).encode()
+        req = Request(url, data=payload, headers={
+            **headers, "Content-Type": "application/json", "Accept": "application/json",
+        })
+        try:
+            with self.opener.open(req, timeout=25) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if exc.code in AUTH_FAILURES:
+                service = "UNF OData" if base == UNF else "DragonZap"
+                message = f"{service} rejected authorization ({exc.code})"
+                raise AuthenticationError(message) from None
+            raise
+
+    def api(self, path, params=None, body=None):
+        return self.request(API, path, self.api_headers, params, body)
+
+    def odata(self, collection, params=None):
+        result = self.request(UNF, quote(collection, safe="/(),'"), self.odata_headers,
+                              {**(params or {}), "$format": "json"})
+        if not isinstance(result.get("value"), list) or result.get("odata.nextLink") \
+                or result.get("@odata.nextLink"):
+            raise ValueError("Unexpected/paginated OData result")
+        return result["value"]
+
+    def document(self, collection, ref):
+        # UNF 8.5 rejects multi-GUID Ref_Key filters (sourceAlias.Ref); use its
+        # supported entity-key URL. An actual 404 is distinct from a failed read.
+        ref = str(UUID(ref))
+        path = quote(f"{collection}(guid'{ref}')", safe="/(),'")
+        try:
+            row = self.request(UNF, path, self.odata_headers, {"$format": "json"})
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        if str(UUID(row["Ref_Key"])) != ref:
+            raise ValueError("Unexpected document GUID")
+        return row
+
+    def catalog_page(self, job):
+        collection, fields = CATALOGS[job["kind"]]
+        if collection != job["collection"]:
+            raise ValueError("Unexpected catalogue collection")
+        rows = self.odata(collection, {"$orderby": "Ref_Key", "$top": job["limit"],
+                                       "$skip": job["offset"], "$select": fields})
+        normalized = [{
+            "ref": row["Ref_Key"], "code": row.get("Code"), "name": row.get("Description"),
+            "inn": row.get("ИНН"), "kpp": row.get("КПП"), "article": row.get("Артикул"),
+            "owner": row.get("Owner") if row.get("Owner_Type") ==
+            "StandardODATA.Catalog_Контрагенты" else None,
+            "organization": row.get("Организация_Key"), "role": row.get("ВидДоговора"),
+            "number": row.get("НомерДоговора"), "date": row.get("ДатаДоговора"),
+            "deleted": row["DeletionMark"], "folder": row.get("IsFolder", False),
+        } for row in rows]
+        return self.api("catalog-page", body={"kind": job["kind"],
+                        "scan": job["scan"] or str(uuid4()), "offset": job["offset"],
+                        "rows": normalized})
+
+    def inbound_page(self, job):
+        collection = job["collection"]
+        if collection not in COLLECTIONS:
+            raise ValueError("Unexpected inbound document collection")
+        rows = self.odata(collection, {"$orderby": "Ref_Key", "$top": job["limit"],
+                                       "$skip": job["offset"]})
+        normalized = [{
+            "ref": row["Ref_Key"], "number": row["Number"], "date": row["Date"],
+            "posted": row["Posted"], "deleted": row["DeletionMark"],
+            "operation": row.get("ВидОперации"), "data": row,
+        } for row in rows]
+        return self.api("inbound-page", body={"kind": job["kind"],
+                        "scan": job["scan"] or str(uuid4()), "offset": job["offset"],
+                        "rows": normalized})
+
+    def balance_page(self, job):
+        warehouse = job["kind"] == "warehouse_balance"
+        if not warehouse and job["kind"] != "accounting_balance":
+            raise ValueError("Unexpected balance kind")
+        register = "AccumulationRegister_ЗапасыНаСкладах" if warehouse else \
+            "AccumulationRegister_Запасы"
+        dimension = "СтруктурнаяЕдиница_Key" if warehouse else \
+            "СтруктурнаяЕдиница,СтруктурнаяЕдиница_Type"
+        path = (register + f"/Balance(Period=datetime'{job['period']}',"
+                "Dimensions='Номенклатура,Организация,СтруктурнаяЕдиница')")
+        rows = self.odata(path, {"$orderby": "Номенклатура_Key,Организация_Key," + dimension,
+                                 "$top": job["limit"], "$skip": job["offset"]})
+        normalized = [{
+            "product": row["Номенклатура_Key"], "organization": row["Организация_Key"],
+            "warehouse": row["СтруктурнаяЕдиница_Key"] if warehouse else row["СтруктурнаяЕдиница"],
+            "warehouse_type": "StandardODATA.Catalog_СтруктурныеЕдиницы" if warehouse else
+            row["СтруктурнаяЕдиница_Type"],
+            "quantity": row["КоличествоBalance"], "amount": row.get("СуммаBalance"),
+            "net_amount": row.get("СуммаБезНДСBalance"),
+        } for row in rows]
+        return self.api("balance-page", body={"kind": job["kind"], "scan": job["scan"],
+                        "offset": job["offset"], "rows": normalized})
+
+    @staticmethod
+    def observation(job, row):
+        version = {key: job[key] for key in (
+            "event_id", "message_no", "sent_at", "previous_received_at",
+        )}
+        lines = None
+        if "Запасы" in row:
+            lines = [{
+                "ref": line.get("Номенклатура_Key") or (
+                    line.get("Номенклатура") if line.get("Номенклатура_Type") ==
+                    "StandardODATA.Catalog_Номенклатура" else None
+                ),
+                "quantity": line.get("Количество"), "price": line.get("Цена"),
+                "amount": line.get("Всего", line.get("Сумма")),
+            } for line in row["Запасы"]]
+        return {**version, "ref": row["Ref_Key"], "number": row["Number"],
+                "date": row["Date"], "posted": row["Posted"], "deleted": row["DeletionMark"],
+                "audit": {
+                    "party_ref": row.get("Контрагент_Key"), "contract_ref": row.get("Договор_Key"),
+                    "organization_ref": row.get("Организация_Key"),
+                    "basis_ref": row.get("ДокументОснование_Key") or (
+                        row.get("ДокументОснование") if str(row.get("ДокументОснование_Type", ""))
+                        .startswith("StandardODATA.Document_") else None
+                    ),
+                    "total": row.get("СуммаДокумента"), "lines": lines,
+                }}
+
+    def reconcile(self, jobs, seen):
+        observed, missing = [], []
+        for job in jobs:
+            if job["event_id"] in seen:
+                continue
+            seen.add(job["event_id"])
+            if job["collection"] not in COLLECTIONS:
+                continue
+            try:
+                rows = [self.document(job["collection"], ref) for ref in set(job["refs"])]
+                actual = [row for row in rows if row is not None]
+                if len(actual) == 1:
+                    observed.append(self.observation(job, actual[0]))
+                else:
+                    missing.append({key: job[key] for key in (
+                        "event_id", "message_no", "sent_at", "previous_received_at",
+                    )} | {"reason": "ambiguous" if actual else "missing"})
+            except (HTTPError, URLError, TimeoutError, ConnectionError,
+                    ValueError, KeyError) as exc:
+                LOG.warning("Document %s check deferred: %s %s", job["event_id"],
+                            type(exc).__name__, getattr(exc, "code", ""))
+        return self.api("observations", body={"items": observed, "missing": missing})
+
+    def reconcile_pages(self):
+        cursor_path = self.state_dir / "cursor.txt"
+        cursor = int(cursor_path.read_text().strip() or "0") if cursor_path.exists() else 0
+        seen = set()
+        # Recent delivered documents get confirmation promptly, while the
+        # historical cursor sweeps older failures and already verified records.
+        recent = self.api("pending", {"recent": "true", "limit": 12})
+        result = self.reconcile(recent["items"], seen)
+        page = self.api("pending", {
+            "after_id": cursor, "limit": 18, "include_reconciled": "true",
+        })
+        historical = self.reconcile(page["items"], seen)
+        temporary = cursor_path.with_suffix(".tmp")
+        temporary.write_text(str(page["next_after_id"]))
+        temporary.replace(cursor_path)
+        LOG.info("Observations accepted: recent=%s historical=%s", result["applied"],
+                 historical["applied"])
+
+    def cycle(self, deadline):
+        self.odata("Document_РасходнаяНакладная", {"$top": 1, "$select": "Ref_Key,Number,Posted"})
+        self.reconcile_pages()
+        # Round-robin pages with a time budget; one transient source failure must
+        # not starve other collections. No concurrent OData requests.
+        for _ in range(3):
+            progress = False
+            for endpoint, handler in (("catalog-jobs", self.catalog_page),
+                                      ("inbound-jobs", self.inbound_page),
+                                      ("balance-jobs", self.balance_page)):
+                if time.monotonic() >= deadline:
+                    break
+                for job in self.api(endpoint)["items"]:
+                    try:
+                        result = handler(job)
+                        LOG.info("%s page complete=%s next=%s", job["kind"],
+                                 result.get("complete"), result.get("next_offset"))
+                        progress = True
+                    except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError) as exc:
+                        LOG.warning("%s page deferred: %s %s", job["kind"], type(exc).__name__,
+                                    getattr(exc, "code", ""))
+            if not progress or time.monotonic() >= deadline:
+                break
+        result = self.api("inbound-auto-documents", body={})
+        LOG.info("Incoming documents: %s", result)
+        (self.state_dir / "last-success").touch()

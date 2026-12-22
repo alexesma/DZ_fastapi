@@ -214,7 +214,7 @@ async def exchange_health(
             RelayHeartbeat.worker_id == ODATA_BRIDGE_WORKER
         ))
         if bridge_seen is None or bridge_seen < now - timedelta(minutes=15):
-            warnings.append("Нет успешной связи с OData через Windows более 15 минут")
+            warnings.append("Нет успешной связи с OData более 15 минут")
     return {
         "enabled": enabled,
         "odata_bridge": {

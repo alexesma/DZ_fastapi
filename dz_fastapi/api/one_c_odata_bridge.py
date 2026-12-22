@@ -1,4 +1,4 @@
-"""Read-only UNF observations from a Windows agent inside the Rarus VPN."""
+"""Read-only UNF observations from an agent inside the Rarus VPN."""
 
 import hmac
 import os
@@ -118,9 +118,11 @@ async def pending_observations(
     after_id: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=500),
     include_reconciled: bool = False,
+    recent: bool = False,
     session: AsyncSession = Depends(get_session),
 ):
     event = OneCExchangeEvent
+    order = (event.ed_sent_at.desc(), event.id.desc()) if recent else (event.id,)
     rows = (await session.scalars(
         select(event).where(
             event.id.in_(_latest_events()),
@@ -136,11 +138,11 @@ async def pending_observations(
                 (event.event_type == "posted") & event.ed_unf_posted.is_(False),
                 (event.event_type == "cancelled") & event.ed_unf_posted.is_(True),
             ),
-        ).order_by(event.id).limit(limit)
+        ).order_by(*order).limit(limit)
     )).all()
     return {
         "items": [item for row in rows if (item := _candidate(row)) is not None],
-        "next_after_id": rows[-1].id if len(rows) == limit else 0,
+        "next_after_id": rows[-1].id if not recent and len(rows) == limit else 0,
     }
 
 

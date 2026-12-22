@@ -1,0 +1,30 @@
+services:
+  odata:
+    build: .
+    container_name: dz_onec_odata
+    init: true
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/ppp:/dev/ppp
+    volumes:
+      - /root/DZ_fastapi/var/one_c_odata_bridge:/credentials:ro
+      - bridge_state:/state
+    tmpfs:
+      - /run:mode=0755,size=16m
+    mem_limit: 256m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import time; from pathlib import Path; from vpn import vpn_ready; p=Path('/state/last-success'); raise SystemExit(0 if vpn_ready() and p.exists() and time.time()-p.stat().st_mtime<180 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: '3'
+volumes:
+  bridge_state:
