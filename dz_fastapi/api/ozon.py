@@ -85,6 +85,7 @@ from dz_fastapi.services.ozon_operations import (
     refresh_split_fbs,
     workflow_data,
 )
+from dz_fastapi.services.ozon_order_money import order_money
 from dz_fastapi.services.ozon_payout import bank_exchange, payout_amount, payout_plan
 from dz_fastapi.services.ozon_price_workbook import (
     MAX_FILE_BYTES,
@@ -543,6 +544,39 @@ async def finance(day: date, session: AsyncSession = Depends(get_session)):
     if record is None:
         raise HTTPException(404, "Начисления за выбранный день ещё не загружены.")
     return {"items": record.payload["accruals"], **daily_accruals(record.payload["accruals"])}
+
+
+@router.get("/money/orders")
+async def money_by_order(
+    date_from: date, date_to: date, session: AsyncSession = Depends(get_session)
+):
+    """Начисления Ozon по позициям отправлений, оформленных за период."""
+    if not date_from <= date_to <= date_from + timedelta(days=92):
+        raise HTTPException(422, "Выберите период не длиннее трёх месяцев.")
+    account = account_id()
+    days = [
+        (row.external_id, row.payload.get("accruals") or [])
+        for row in await session.scalars(
+            select(OzonRecord).where(*scope(account, Dataset.FINANCE))
+        )
+    ]
+    postings = []
+    for dataset in (Dataset.FBS, Dataset.FBO):
+        postings += (await session.execute(
+            select(OzonRecord.external_id, OzonRecord.payload).where(*scope(account, dataset))
+        )).all()
+    loaded = sorted(day for day, _ in days)
+    return {
+        "items": order_money(postings, days, date_from, date_to, datetime.now(MOSCOW).date()),
+        "loaded_from": loaded[0] if loaded else None,
+        "loaded_to": loaded[-1] if loaded else None,
+        "missing_days": [
+            str(date_from + timedelta(days=offset))
+            for offset in range((min(date_to, datetime.now(MOSCOW).date() - timedelta(days=1))
+                                 - date_from).days + 1)
+            if str(date_from + timedelta(days=offset)) not in loaded
+        ],
+    }
 
 
 @router.post("/sync/{dataset}")

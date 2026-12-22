@@ -1,6 +1,7 @@
 import base64
 import binascii
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -826,6 +827,15 @@ class OzonSeller:
             raise OzonError("Ozon не подтвердил обновление остатка.")
 
 
+def _amount(value) -> Decimal:
+    if isinstance(value, dict):
+        value = value.get("amount")
+    try:
+        return Decimal(str(value or 0))
+    except InvalidOperation:
+        return Decimal(0)
+
+
 def finance_entries(accruals: list[dict], names: dict) -> list[dict]:
     entries = []
 
@@ -847,19 +857,34 @@ def finance_entries(accruals: list[dict], names: dict) -> list[dict]:
 
     for accrual in accruals:
         posting = accrual.get("posting") or {}
-        posting_number = posting.get("posting_number") or posting.get("number")
-        for product in posting.get("products") or []:
+        # unit_number: у отправления — его номер, у платы за товар — номер заказа
+        number = (accrual.get("unit_number") or posting.get("posting_number")
+                  or posting.get("number"))
+        first = len(entries)
+        products = posting.get("products") or []
+        for product in products:
             sku = product.get("sku")
             commission = product.get("commission") or {}
-            add(commission.get("seller_price"), "Стоимость товара", posting_number, sku)
-            add(commission.get("sale_commission"), "Комиссия за продажу", posting_number, sku)
+            # sale_amount — то, что Ozon начисляет; seller_price — цена до его скидки
+            add(commission.get("sale_amount") or commission.get("seller_price"),
+                "Стоимость товара", number, sku)
+            add(commission.get("commission") or commission.get("sale_commission"),
+                "Комиссия за продажу", number, sku)
+            if _amount(commission.get("bonus")):
+                add(commission.get("bonus"), "Баллы за скидки Ozon", number, sku)
             for service in (product.get("delivery") or {}).get("services") or []:
-                add_fee(service, posting_number, sku)
+                add_fee(service, number, sku)
         for group in (accrual.get("item_fees") or {}).get("fees") or []:
             for fee in group.get("fees") or []:
-                add_fee(fee, sku=group.get("sku"))
+                add_fee(fee, number, group.get("sku"))
         if accrual.get("non_item_fee"):
-            add_fee(accrual["non_item_fee"])
+            add_fee(accrual["non_item_fee"], number)
+        # Итог Ozon главнее: всё, что не разобрали по статьям, показываем отдельно.
+        total = accrual.get("total_amount")
+        rest = _amount(total) - sum(_amount(row["amount"]) for row in entries[first:])
+        if total is not None and abs(rest) >= Decimal("0.01"):
+            add({"amount": str(rest), "currency": "RUB"}, "Прочие начисления", number,
+                products[0].get("sku") if len(products) == 1 else None)
     return entries
 
 

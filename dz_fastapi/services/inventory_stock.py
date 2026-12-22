@@ -1839,6 +1839,7 @@ async def post_stock_document(
     session: AsyncSession,
     *,
     document_id: int,
+    export: bool = True,
 ) -> dict:
     """Post a draft or unposted StockDocument, updating stock and lots.
 
@@ -1956,9 +1957,10 @@ async def post_stock_document(
     from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
     from dz_fastapi.services.one_c_outbox import enqueue_stock_document_event
 
-    await enqueue_stock_document_event(
-        session, doc.id, request_unf_number=unf_numbering_enabled()
-    )
+    if export:
+        await enqueue_stock_document_event(
+            session, doc.id, request_unf_number=unf_numbering_enabled()
+        )
 
     return {
         "source_switches": source_switches,

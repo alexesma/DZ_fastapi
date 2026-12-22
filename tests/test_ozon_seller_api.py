@@ -23,8 +23,10 @@ from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentStatus,
     StockByLocation,
+    StockDocument,
     StockLot,
     StockReserve,
+    SyncStatus,
     Warehouse,
 )
 from dz_fastapi.models.ozon import OzonFulfillment, OzonOfferLink, OzonRecord
@@ -2779,3 +2781,70 @@ async def test_ozon_sheet_asks_ozon_for_missing_photos(monkeypatch):
     sheet = [{"offer_id": "A", "image": None}, {"offer_id": "B", "image": "old"}]
     await ozon_batch.add_images("1", sheet)
     assert [row["image"] for row in sheet] == ["https://example.test/1.jpg", "old"]
+
+
+async def test_ozon_import_receives_from_pricelist_what_cells_lack(
+    async_client, ozon_mock, test_session, created_customers, created_autopart,
+    created_storage, created_providers,
+):
+    test_session.add(User(id=1, email="ozon-price@example.com", password_hash="test"))
+    warehouse = Warehouse(name="FBS price")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    provider = created_providers[0]
+    provider.is_own_price = True
+    pricelist = PriceList(provider_id=provider.id, date=date(2026, 1, 1))
+    test_session.add(pricelist)
+    await test_session.flush()
+    test_session.add(PriceListAutoPartAssociation(
+        pricelist_id=pricelist.id, autopart_id=created_autopart.id, quantity=36, price=100,
+    ))
+    await test_session.commit()
+    postings = [
+        {
+            "posting_number": number, "status": "awaiting_deliver",
+            "shipment_date": "2026-12-25T10:00:00Z",
+            "products": [{"offer_id": "P", "sku": 99, "quantity": 1, "price": "120",
+                          "currency_code": "RUB"}],
+        }
+        for number in ("A", "B")
+    ]
+
+    def handler(path, payload):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        assert path == "/v4/posting/fbs/list"
+        return httpx.Response(200, json={"postings": postings, "has_next": False})
+
+    ozon_mock(handler)
+    for dataset in ("fbs", "products"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (await async_client.put(
+        "/ozon/offers/P", json={"autopart_id": created_autopart.id, "vat_rate": "22.00"},
+    )).status_code == 200
+    params = {"customer_id": created_customers[0].id, "warehouse_id": warehouse.id}
+    part_id = created_autopart.id
+    for number in ("A", "B"):
+        response = await async_client.post(f"/ozon/fbs/{number}/import", json=params)
+        assert response.status_code == 200, response.text
+
+    async def on_shelf():
+        return await test_session.scalar(select(func.sum(StockByLocation.quantity)).where(
+            StockByLocation.autopart_id == part_id
+        ))
+
+    assert await on_shelf() == 2
+    documents = (await test_session.scalars(select(StockDocument))).all()
+    assert [row.sync_status for row in documents] == [SyncStatus.SYNCED] * 2
+
+    root = "/customer-orders/assembly/ozon-batch"
+    batch = (await async_client.get(root)).json()
+    assert {row["place"] for row in batch["sheet"]} == {"PRICE"}
+    for _ in range(2):
+        response = await async_client.post(f"{root}/scan", json={"autopart_id": part_id})
+        assert response.status_code == 200, response.text
+        assert response.json()["packed"] is True
+    assert await test_session.scalar(select(func.count(StockDocument.id))) == 2
+    detail = (await async_client.get(f"/autoparts/{part_id}/detail/")).json()
+    assert detail["wholesale_price_pricelist"] == 100

@@ -135,6 +135,7 @@ from dz_fastapi.services.crosses import (
 )
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
 from dz_fastapi.services.lykmc import merge_offers, with_prefixed_oems
+from dz_fastapi.services.ozon_auto_stock import own_price
 from dz_fastapi.services.process import (
     assign_brand,
     check_start_and_finish_date,
@@ -2823,6 +2824,10 @@ async def get_autopart_detail(
         purchase_price=float(ap.purchase_price) if ap.purchase_price else None,
         retail_price=float(ap.retail_price) if ap.retail_price else None,
         wholesale_price=(float(ap.wholesale_price) if ap.wholesale_price else None),
+        # в карточке цену не ведут — показываем из нашего прайса
+        wholesale_price_pricelist=(
+            None if ap.wholesale_price else await own_price(session, ap.id)
+        ),
         multiplicity=ap.multiplicity,
         minimum_balance=ap.minimum_balance,
         min_balance_auto=ap.min_balance_auto,

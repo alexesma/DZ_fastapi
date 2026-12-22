@@ -7,6 +7,8 @@ from dz_fastapi.models.cross import AutoPartCross
 from dz_fastapi.models.inventory import StockByLocation, Warehouse
 from dz_fastapi.models.partner import PriceList, PriceListAutoPartAssociation
 from dz_fastapi.services import ozon_auto_stock
+from dz_fastapi.services.ozon_order_money import order_money
+from dz_fastapi.services.ozon_seller import finance_entries
 
 
 async def test_stock_donor_picks_the_cross_with_most_stock(monkeypatch):
@@ -98,3 +100,41 @@ async def test_order_is_split_between_crosses_when_one_is_not_enough(monkeypatch
     assert await ozon_auto_stock.allocate_stock(None, 1, 4, 1) == [(2, 4)]
     assert await ozon_auto_stock.allocate_stock(None, 1, 7, 1) == [(2, 5), (1, 2)]
     assert await ozon_auto_stock.allocate_stock(None, 1, 10, 1) == [(2, 5), (1, 5)]
+
+
+def test_order_money_joins_accruals_to_posting_lines():
+    entries = finance_entries([
+        {
+            "unit_number": "11-22-1", "total_amount": {"amount": "566.55", "currency": "RUB"},
+            "posting": {"products": [{
+                "sku": 7,
+                "commission": {
+                    "seller_price": {"amount": "1282"}, "sale_amount": {"amount": "900"},
+                    "commission": {"amount": "-220.54"},
+                },
+                "delivery": {"services": [{"type_id": 32, "accrued": {"amount": "-112.91"}}]},
+            }]},
+        },
+        {
+            "unit_number": "11-22", "total_amount": {"amount": "-12.55"},
+            "item_fees": {"fees": [
+                {"sku": 7, "fees": [{"type_id": 1, "accrued": {"amount": "-12.55"}}]},
+            ]},
+        },
+    ], {})
+    product = {"sku": 7, "offer_id": "A", "quantity": 1, "price": "900"}
+    postings = [
+        (number, {"in_process_at": "2026-12-20T10:00:00Z", "order_number": order,
+                  "products": [product]})
+        for number, order in (("11-22-1", "11-22"), ("33-44-1", "33-44"))
+    ]
+
+    rows = order_money(
+        postings, [("2026-12-21", entries)],
+        date(2026, 12, 1), date(2026, 12, 31), date(2026, 12, 22),
+    )
+
+    assert [(row["posting_number"], row["state"], row["total"]) for row in rows] == [
+        ("11-22-1", "accrued", 554.0), ("33-44-1", "waiting", None),
+    ]
+    assert len(rows[0]["lines"]) == 4

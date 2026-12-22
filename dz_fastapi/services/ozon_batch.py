@@ -35,6 +35,7 @@ from dz_fastapi.services.ozon_fulfillment import (
     packing_snapshot,
 )
 from dz_fastapi.services.ozon_operations import assemble_fbs
+from dz_fastapi.services.ozon_price_receipt import cover_from_pricelist, use_part
 from dz_fastapi.services.ozon_seller import Dataset, OzonError
 from dz_fastapi.services.ozon_sync import open_seller
 from dz_fastapi.services.scan_codes import find_autoparts
@@ -166,19 +167,14 @@ async def repick_missing(session, account: str) -> None:
             .where(StockByLocation.autopart_id == item.autopart_id,
                    StorageLocation.warehouse_id == warehouse_id)
         )
-        if on_shelf and on_shelf > 0:
-            continue
-        donor_id, free = await stock_donor(session, item.autopart_id, warehouse_id)
-        if donor_id == item.autopart_id or not free or free < item.quantity:
-            continue
-        part = (await _parts(session, [donor_id]))[donor_id]
-        customer_item = await session.get(CustomerOrderItem, item.customer_order_item_id)
-        item.autopart_id = customer_item.autopart_id = donor_id
-        customer_item.actual_oem = part.oem_number
-        customer_item.actual_brand = part.brand
-        customer_item.actual_name = part.name
-        await session.flush()
-        changed = True
+        if not on_shelf or on_shelf < 0:
+            donor_id, free = await stock_donor(session, item.autopart_id, warehouse_id)
+            if donor_id != item.autopart_id and free and free >= item.quantity:
+                await use_part(session, item, donor_id)
+                changed = True
+        # чего не хватает и после подмены, берём по прайсу
+        if await cover_from_pricelist(session, item, warehouse_id):
+            changed = True
     if changed:
         await session.commit()
 

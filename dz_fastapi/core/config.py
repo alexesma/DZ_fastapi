@@ -38,6 +38,10 @@ class Settings(BaseSettings):
         False, validation_alias="OZON_ALLOW_WAREHOUSE_WRITES"
     )
     ozon_allow_fbo_writes: bool = Field(False, validation_alias="OZON_ALLOW_FBO_WRITES")
+    # Пока остатки из прайса старой базы: недостающее в ячейках приходуется само
+    ozon_receipt_from_pricelist: bool = Field(
+        True, validation_alias="OZON_RECEIPT_FROM_PRICELIST"
+    )
     ozon_allow_fbs_assembly: bool = Field(False, validation_alias="OZON_ALLOW_FBS_ASSEMBLY")
     ozon_allow_stock_writes: bool = Field(False, validation_alias="OZON_ALLOW_STOCK_WRITES")
     ozon_allow_product_writes: bool = Field(False, validation_alias="OZON_ALLOW_PRODUCT_WRITES")

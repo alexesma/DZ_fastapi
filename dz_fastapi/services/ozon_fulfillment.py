@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -239,7 +240,20 @@ async def import_posting(
     link = OzonFulfillment(record_id=record.id, order_id=order.id, warehouse_id=warehouse.id)
     session.add(link)
     await session.flush()
+    await _cover_order(session, stock_order.items, warehouse.id)
     return link
+
+
+async def _cover_order(session, items, warehouse_id: int) -> None:
+    """Приход по прайсу не должен срывать загрузку заказа."""
+    from dz_fastapi.services.ozon_price_receipt import cover_from_pricelist
+
+    try:
+        async with session.begin_nested():
+            for item in items:
+                await cover_from_pricelist(session, item, warehouse_id)
+    except (ValueError, LookupError, SQLAlchemyError):
+        logger.exception("Ozon: receipt from the pricelist failed")
 
 
 async def get_fulfillment(session, record):

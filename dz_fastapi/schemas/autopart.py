@@ -747,6 +747,7 @@ class AutopartAvailabilityResponse(BaseModel):
 
 class AutoPartDetailResponse(AutoPartResponse):
     brand_name: Optional[str] = None
+    wholesale_price_pricelist: Optional[float] = None
     photos: List[AutoPartPhotoOut] = Field(default_factory=list)
     crosses: List[CrossOut] = Field(default_factory=list)
     honest_sign_categories: List[HonestSignCategoryOut] = Field(default_factory=list)
