@@ -111,6 +111,22 @@ def sheet_rows(lines, parts: dict, cells: dict) -> tuple[list[dict], list[dict]]
     return ordered, sorted(labels.values(), key=lambda value: order[value["posting_number"]])
 
 
+async def add_images(account: str, sheet: list[dict]) -> None:
+    """Дозапросить фото: обновление статуса отправления их не сохраняет."""
+    missing = sorted({row["offer_id"] for row in sheet if not row["image"]})
+    if not missing:
+        return
+    products = [{"offer_id": offer_id} for offer_id in missing]
+    try:
+        async with open_seller(account) as client:
+            await client.attach_images([{"products": products}])
+    except (OzonError, TimeoutError):
+        return
+    images = {row["offer_id"]: row["images"][0] for row in products if row.get("images")}
+    for row in sheet:
+        row["image"] = row["image"] or images.get(row["offer_id"])
+
+
 async def _parts(session, ids) -> dict:
     return {
         row.id: row
@@ -214,6 +230,7 @@ async def batch_list(session, account: str) -> dict:
          item.quantity - int(item.picked_quantity or 0), warehouse_id)
         for item, record, offer_id, warehouse_id in found
     ], parts, cells)
+    await add_images(account, sheet)
     return {
         "sheet": sheet,
         "labels": labels,
@@ -458,6 +475,7 @@ async def run_sheet(session, account: str, document_id: int) -> dict:
          for item, offer_id, record, _ in found],
         await _parts(session, {row[0].autopart_id for row in found}), cells,
     )
+    await add_images(account, sheet)
     return {"document_id": document_id, "sheet": sheet, "labels": labels}
 
 

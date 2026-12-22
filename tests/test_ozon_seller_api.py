@@ -1,4 +1,5 @@
 import json
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
@@ -39,6 +40,7 @@ from dz_fastapi.models.partner import (
 )
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.models.user import User
+from dz_fastapi.services import ozon_batch
 from dz_fastapi.services.bank_statement_parser import parse_1c_exchange
 from dz_fastapi.services.ozon_automation import run_ozon_fbs_task, run_ozon_stock_task
 from dz_fastapi.services.ozon_carriage import process_carriage
@@ -2760,3 +2762,19 @@ async def test_ozon_batch_run_makes_one_draft_and_posts_after_all(
         .execution_options(populate_existing=True)
     )
     assert left == 3
+
+
+async def test_ozon_sheet_asks_ozon_for_missing_photos(monkeypatch):
+    class Client:
+        async def attach_images(self, postings):
+            for product in postings[0]["products"]:
+                product["images"] = ["https://example.test/1.jpg"]
+
+    @asynccontextmanager
+    async def seller(account):
+        yield Client()
+
+    monkeypatch.setattr(ozon_batch, "open_seller", seller)
+    sheet = [{"offer_id": "A", "image": None}, {"offer_id": "B", "image": "old"}]
+    await ozon_batch.add_images("1", sheet)
+    assert [row["image"] for row in sheet] == ["https://example.test/1.jpg", "old"]
