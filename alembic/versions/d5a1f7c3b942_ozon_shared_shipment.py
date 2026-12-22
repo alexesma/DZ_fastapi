@@ -1,13 +1,13 @@
 """Общая реализация Ozon: несколько отправлений в одном документе
 
 Revision ID: d5a1f7c3b942
-Revises: c4e8a7f921d0
+Revises: e7f1a2d948c0
 """
 
 from alembic import op
 
 revision = "d5a1f7c3b942"
-down_revision = "c4e8a7f921d0"
+down_revision = "e7f1a2d948c0"
 branch_labels = None
 depends_on = None
 
