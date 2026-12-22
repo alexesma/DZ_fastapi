@@ -56,6 +56,14 @@ async def _pick_offer(key: str, setting, item) -> dict:
     ]
     if not found:
         raise tiss.TissError(f"{title}: не хватает остатка или не та кратность")
+    if item.max_delivery_day is not None:
+        # заказывали конкретный срок: дешёвое, но более долгое предложение не берём
+        found = [
+            row for row in found
+            if row["delivery_days"] is None or row["delivery_days"] <= item.max_delivery_day
+        ]
+        if not found:
+            raise tiss.TissError(f"{title}: срок поставки увеличился")
     if item.price is not None:
         cheap = [row for row in found if row["price"] <= float(item.price)]
         if not cheap:

@@ -69,7 +69,7 @@ async def test_supplier_order_goes_to_tiss_and_statuses_come_back(
     ))
     order = SupplierOrder(provider_id=provider.id, source_type="SEARCH_OFFERS")
     order.items = [SupplierOrderItem(
-        oem_number="BP-1234", brand_name="Brembo", quantity=3, price=100,
+        oem_number="BP-1234", brand_name="Brembo", quantity=3, price=100, max_delivery_day=3,
     )]
     test_session.add(order)
     await test_session.commit()
@@ -79,6 +79,10 @@ async def test_supplier_order_goes_to_tiss_and_statuses_come_back(
         return [{
             "searchId": "s", "offerId": "a", "oem_number": "BP1234", "brand_name": "BREMBO",
             "quantity": 5, "multiplicity": 1, "price": 90, "delivery_days": 2,
+        }, {
+            # дешевле, но дольше заказанного срока — не берём
+            "searchId": "s", "offerId": "slow", "oem_number": "BP1234", "brand_name": "BREMBO",
+            "quantity": 5, "multiplicity": 1, "price": 40, "delivery_days": 9,
         }]
 
     async def create(key, body):
