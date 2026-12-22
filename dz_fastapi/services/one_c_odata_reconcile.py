@@ -160,12 +160,18 @@ async def _catalog_lookup(session: AsyncSession, kind: str, requests: set[tuple]
         return {}
     refs = {ref for ref, key in requests if ref}
     keys = {key for ref, key in requests if key}
+    conditions = or_(
+        OneCODataCatalogEntry.ref.in_(refs), OneCODataCatalogEntry.match_key.in_(keys),
+    )
+    if kind == "organization":
+        # UNF may leave the organization's KPP blank. Inspect the complete
+        # organization catalogue so an INN-only fallback cannot hide duplicates.
+        inns = {key.split(":")[1] for key in keys if key.startswith("inn:")}
+        conditions = or_(conditions, OneCODataCatalogEntry.data["inn"].as_string().in_(inns))
     entries = (await session.scalars(select(OneCODataCatalogEntry).join(
         OneCODataCatalogState, (OneCODataCatalogEntry.kind == OneCODataCatalogState.kind)
         & (OneCODataCatalogEntry.scan == OneCODataCatalogState.active_scan),
-    ).where(OneCODataCatalogEntry.kind == kind, or_(
-        OneCODataCatalogEntry.ref.in_(refs), OneCODataCatalogEntry.match_key.in_(keys),
-    )))).all()
+    ).where(OneCODataCatalogEntry.kind == kind, conditions))).all()
     by_ref = {entry.ref: entry for entry in entries if not entry.data.get("deleted")
               and not entry.data.get("folder")}
     by_key = defaultdict(list)
@@ -184,6 +190,11 @@ async def _catalog_lookup(session: AsyncSession, kind: str, requests: set[tuple]
             resolved[(ref, key)] = by_key[key][0].ref
         elif key and len(by_key[key]) > 1:
             raise ValueError(f"OData: неоднозначное сопоставление справочника {kind}: {key}")
+        elif kind == "organization" and key and key.startswith("inn:"):
+            inn = key.split(":")[1]
+            candidates = [entry for entry in by_ref.values() if _text(entry.data.get("inn")) == inn]
+            if len(candidates) == 1 and not _text(candidates[0].data.get("kpp")):
+                resolved[(ref, key)] = candidates[0].ref
     return resolved
 
 

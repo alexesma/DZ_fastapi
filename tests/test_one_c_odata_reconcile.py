@@ -59,6 +59,21 @@ async def test_catalog_match_uses_complete_scan_and_detects_ambiguity(test_sessi
         await resolve_payload_catalogs(test_session, payload, company)
 
 
+@pytest.mark.asyncio
+async def test_organization_without_kpp_requires_unique_inn(test_session):
+    organization = str(uuid4())
+    company = {"inn": "7702345678", "kpp": "770201001"}
+    row = {"ref": organization, "inn": company["inn"], "kpp": ""}
+    await store_catalog_page(test_session, "organization", str(uuid4()), 0, [row])
+    matched = await resolve_payload_catalogs(test_session, {}, company)
+    assert matched["_odata_organization_ref"] == organization
+    await store_catalog_page(test_session, "organization", str(uuid4()), 0, [
+        row, {"ref": str(uuid4()), "inn": company["inn"], "kpp": "770299999"},
+    ])
+    matched = await resolve_payload_catalogs(test_session, {}, company)
+    assert "_odata_organization_ref" not in matched
+
+
 def test_audit_checks_line_prices_even_when_total_matches():
     ref = str(uuid4())
     expected = {"posted": True, "number": "1", "date": "2026-01-01T00:00:00",
