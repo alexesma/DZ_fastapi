@@ -38,7 +38,8 @@ def order_money(postings, days, start: date, end: date, today: date) -> list[dic
             total = sum((_amount(row["amount"]) for row in found), Decimal(0))
             if any(row["label"] == SALE for row in found):
                 state = "debt" if total < 0 else "accrued"
-            elif found and total < 0:
+            # пока товар в пути, доставку уже списали, а продажу ещё не начислили
+            elif total < 0 and payload.get("status") in ("cancelled", "delivered"):
                 state = "debt"
             elif payload.get("status") == "cancelled" or created < today - timedelta(days=45):
                 state = "none"

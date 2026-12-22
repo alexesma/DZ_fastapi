@@ -138,3 +138,12 @@ def test_order_money_joins_accruals_to_posting_lines():
         ("11-22-1", "accrued", 554.0), ("33-44-1", "waiting", None),
     ]
     assert len(rows[0]["lines"]) == 4
+
+    fee = {"posting_number": "33-44-1", "sku": 7, "amount": "-5", "label": "Логистика"}
+    for status, state in (("delivering", "waiting"), ("cancelled", "debt")):
+        postings[1][1]["status"] = status
+        rows = order_money(
+            postings[1:], [("2026-12-21", [fee])],
+            date(2026, 12, 1), date(2026, 12, 31), date(2026, 12, 22),
+        )
+        assert (rows[0]["state"], rows[0]["total"]) == (state, -5.0)
