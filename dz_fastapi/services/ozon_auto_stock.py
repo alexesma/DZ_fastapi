@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 import pandas as pd
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.orm import raiseload
 
 from dz_fastapi.core.config import settings
@@ -39,7 +39,10 @@ from dz_fastapi.models.partner import (
     StockOrderItem,
     SupplierReceiptItem,
 )
-from dz_fastapi.services.crosses import resolve_bidirectional_cross_component_ids
+from dz_fastapi.services.crosses import (
+    DRAGONZAP_BRAND_NAME,
+    resolve_bidirectional_cross_component_ids,
+)
 from dz_fastapi.services.customer_order_closing import (
     _REAL_SHIPMENT,
     _shipped_by_item,
@@ -149,6 +152,7 @@ async def cross_group(session, autopart_id: int) -> list[int]:
     ids = await resolve_bidirectional_cross_component_ids(
         session, seed_autopart_ids=[autopart_id]
     )
+    ids |= await own_prefix_twins(session, ids)
     others = ids - {autopart_id}
     if others:
         others -= set(await session.scalars(
@@ -157,6 +161,25 @@ async def cross_group(session, autopart_id: int) -> list[int]:
             )
         ))
     return [autopart_id, *sorted(others)]
+
+
+async def own_prefix_twins(session, ids: set[int]) -> set[int]:
+    """DRAGONZAP X и DZX — одна деталь: на складе она лежит под артикулом с DZ."""
+    rows = (await session.execute(
+        select(AutoPart.brand_id, AutoPart.oem_number)
+        .join(Brand, Brand.id == AutoPart.brand_id)
+        .where(AutoPart.id.in_(ids), func.upper(Brand.name) == DRAGONZAP_BRAND_NAME)
+    )).all()
+    if not rows:
+        return set()
+    wanted = [
+        and_(
+            AutoPart.brand_id == brand_id,
+            AutoPart.oem_number == (oem[2:] if oem.startswith("DZ") else f"DZ{oem}"),
+        )
+        for brand_id, oem in rows
+    ]
+    return set(await session.scalars(select(AutoPart.id).where(or_(*wanted))))
 
 
 async def stock_donor(session, autopart_id: int, warehouse_id: int) -> tuple[int, int | None]:

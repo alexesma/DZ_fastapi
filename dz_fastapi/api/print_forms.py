@@ -20,6 +20,7 @@ router = APIRouter(
 FORM_KEYS = {
     "product", "location", "production_wave", "cross_docking",
     "own_stock", "shipment_box", "stock_order_box",
+    "ozon_item",
 }
 
 

@@ -878,7 +878,7 @@ async def suggest_customer_order_oems(
 )
 async def list_customer_orders(
     customer_id: Optional[int] = None,
-    customer_group: Optional[Literal["wholesale", "retail"]] = None,
+    customer_group: Optional[Literal["wholesale", "retail", "ozon"]] = None,
     status: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
@@ -911,7 +911,7 @@ async def list_customer_orders(
 )
 async def list_customer_order_summary(
     customer_id: Optional[int] = None,
-    customer_group: Optional[Literal["wholesale", "retail"]] = None,
+    customer_group: Optional[Literal["wholesale", "retail", "ozon"]] = None,
     status: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
@@ -1048,7 +1048,7 @@ def _summarize_customer_orders(
 )
 async def list_customer_order_summary_page(
     customer_id: Optional[int] = None,
-    customer_group: Optional[Literal["wholesale", "retail"]] = None,
+    customer_group: Optional[Literal["wholesale", "retail", "ozon"]] = None,
     status: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
@@ -1095,7 +1095,7 @@ async def list_customer_order_summary_page(
 @router.get("/count", response_model=int)
 async def count_customer_orders(
     customer_id: Optional[int] = None,
-    customer_group: Optional[Literal["wholesale", "retail"]] = None,
+    customer_group: Optional[Literal["wholesale", "retail", "ozon"]] = None,
     status: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,

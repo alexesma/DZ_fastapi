@@ -176,12 +176,17 @@ class CRUDCustomerOrder:
         stmt = stmt.where(CustomerOrder.deleted_at.is_(None))
         if customer_id is not None:
             stmt = stmt.where(CustomerOrder.customer_id == customer_id)
-        if customer_group == "wholesale":
+        # заказы маркетплейса — отдельная группа: среди оптовых и розничных их нет
+        not_ozon = CustomerOrder.external_source.is_distinct_from("ozon")
+        if customer_group == "ozon":
+            stmt = stmt.where(CustomerOrder.external_source == "ozon")
+        elif customer_group == "wholesale":
             stmt = stmt.where(
-                CustomerOrder.customer.has(Customer.type_prices == TYPE_PRICES.WHOLESALE)
+                not_ozon,
+                CustomerOrder.customer.has(Customer.type_prices == TYPE_PRICES.WHOLESALE),
             )
         elif customer_group == "retail":
-            stmt = stmt.where(CustomerOrder.customer.has(
+            stmt = stmt.where(not_ozon, CustomerOrder.customer.has(
                 Customer.type_prices.in_((TYPE_PRICES.RETAIL, TYPE_PRICES.CASH))
             ))
         if status is not None:

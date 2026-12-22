@@ -53,8 +53,63 @@ def _open_lines(account: str):
     )
 
 
+def pick_place(cells: list[tuple[str, int]], needed: int) -> str:
+    """Одна ячейка, где хватает; если нигде не хватает — все с остатками."""
+    enough = [name for name, quantity in cells if quantity >= needed]
+    if enough:
+        return enough[0]
+    return ", ".join(f"{name} ({quantity})" for name, quantity in cells)
+
+
+def sheet_rows(lines, parts: dict, cells: dict) -> tuple[list[dict], list[dict]]:
+    """Строки листа сборки (по местам и артикулам) и этикетки на товары Ozon."""
+    rows, labels = {}, {}
+    for item, record, offer_id, warehouse_id in lines:
+        left = item.quantity - int(item.picked_quantity or 0)
+        if left <= 0:
+            continue
+        product = next((
+            value for value in record.payload.get("products") or []
+            if str(value.get("offer_id"))[:128] == offer_id
+        ), {})
+        part = parts[item.autopart_id]
+        key = (record.external_id, offer_id, item.autopart_id)
+        row = rows.setdefault(key, {
+            "posting_number": record.external_id,
+            "assembled": record.status == "awaiting_deliver",
+            "image": next(iter(product.get("images") or []), None),
+            "name": product.get("name") or part.name,
+            "offer_id": offer_id,
+            "article": f"{part.brand} {part.oem_number}",
+            "quantity": 0,
+            "warehouse_id": warehouse_id,
+            "autopart_id": part.id,
+        })
+        row["quantity"] += left
+        labels.setdefault((record.external_id, offer_id), {
+            "posting_number": record.external_id,
+            "offer_id": offer_id,
+            "name": row["name"],
+            "quantity": product.get("quantity") or left,
+        })
+    for row in rows.values():
+        row["place"] = pick_place(
+            cells.get((row.pop("warehouse_id"), row.pop("autopart_id")), []), row["quantity"],
+        )
+    ordered = sorted(rows.values(), key=lambda row: (
+        row["place"] or "яяя", row["article"], row["posting_number"],
+    ))
+    order = {row["posting_number"]: index for index, row in reversed(list(enumerate(ordered)))}
+    return ordered, sorted(labels.values(), key=lambda value: order[value["posting_number"]])
+
+
 async def batch_list(session, account: str) -> dict:
-    lines = (await session.execute(_open_lines(account))).all()
+    found = (await session.execute(
+        _open_lines(account).add_columns(
+            CustomerOrderItem.external_offer_id, OzonFulfillment.warehouse_id,
+        )
+    )).all()
+    lines = [(row[0], row[1]) for row in found]
     ids = {item.autopart_id for item, _ in lines}
     parts = {
         row.id: row
@@ -64,14 +119,16 @@ async def batch_list(session, account: str) -> dict:
             .where(AutoPart.id.in_(ids))
         )).all()
     }
-    places = {}
-    for autopart_id, name, quantity in (await session.execute(
-        select(StockByLocation.autopart_id, StorageLocation.name, StockByLocation.quantity)
+    places, cells = {}, {}
+    for autopart_id, name, quantity, warehouse_id in (await session.execute(
+        select(StockByLocation.autopart_id, StorageLocation.name, StockByLocation.quantity,
+               StorageLocation.warehouse_id)
         .join(StorageLocation, StorageLocation.id == StockByLocation.storage_location_id)
         .where(StockByLocation.autopart_id.in_(ids), StockByLocation.quantity > 0)
         .order_by(StorageLocation.name)
     )).all():
         places.setdefault(autopart_id, []).append(f"{name} ({quantity})")
+        cells.setdefault((warehouse_id, autopart_id), []).append((name, quantity))
     groups = {}
     for item, record in lines:
         part = parts[item.autopart_id]
@@ -96,7 +153,10 @@ async def batch_list(session, account: str) -> dict:
             OzonFulfillment.id.is_(None),
         )
     )).all()
+    sheet, labels = sheet_rows(found, parts, cells)
     return {
+        "sheet": sheet,
+        "labels": labels,
         # по ячейкам, чтобы пройти склад один раз
         "items": sorted(groups.values(), key=lambda row: (row["places"] or "яяя", row["name"])),
         "without_order": list(without_order),

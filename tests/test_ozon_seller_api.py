@@ -2623,6 +2623,10 @@ async def test_ozon_batch_scan_picks_and_packs_oldest_posting(
     root = "/customer-orders/assembly/ozon-batch"
     batch = (await async_client.get(root)).json()
     assert (batch["items"][0]["total"], batch["items"][0]["picked"]) == (2, 0)
+    assert [(row["posting_number"], row["quantity"], row["assembled"], row["offer_id"])
+            for row in batch["sheet"]] == [("LATE", 1, True, "P"), ("SOON", 1, True, "P")]
+    assert {row["place"] for row in batch["sheet"]} == {created_storage.name}
+    assert len(batch["labels"]) == 2
 
     for number, left in (("SOON", 1), ("LATE", 0)):
         # первое отправление — сканером, второе — кнопкой «Собрано»
