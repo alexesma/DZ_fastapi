@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from dz_fastapi.api.deps import require_admin
+from dz_fastapi.api.one_c_odata_bridge import router as odata_bridge_router
 from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
@@ -118,6 +119,7 @@ from dz_fastapi.services.one_c_shipment_chain import duplicate_chains, shipment_
 logger = logging.getLogger("dz_fastapi")
 
 router = APIRouter(prefix="/1c", tags=["1c"])
+router.include_router(odata_bridge_router)
 
 ONE_C_COOKIE_NAME = "dz1c"
 ONE_C_COOKIE_TTL_SECONDS = 24 * 3600

@@ -107,6 +107,11 @@ async def apply_inbox(
     if not inbox:
         return outcome
 
+    # Serialize feedback from FTP and OData with dispatch so an observation
+    # cannot race with a changed message number or an inbox update.
+    from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+
+    await lock_enterprise_dispatch(session)
     maps: dict[str, tuple[dict, dict]] = {}
     for entity_type in set(_ENTITY_BY_OBJECT.values()):
         maps[entity_type] = _key_maps(await _sent_events(session, entity_type), entity_type)

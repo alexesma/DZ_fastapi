@@ -13,6 +13,8 @@ from dz_fastapi.models.partner import EMAIL_OUTBOX_STATUS, EmailOutbox
 from dz_fastapi.models.relay import RelayHeartbeat
 from dz_fastapi.services.notifications import create_admin_notifications
 
+ODATA_BRIDGE_WORKER = "onec-odata-bridge"
+
 RELAY_OFFLINE_NOTIFICATION_TYPE = "email_relay_offline_action"
 RELAY_HEARTBEAT_TIMEOUT_SECONDS = max(
     60,
@@ -119,7 +121,11 @@ async def get_email_relay_health_state(
         )
     ).one()
     pending_count = int(pending_count or 0)
-    last_seen_at = await session.scalar(select(func.max(RelayHeartbeat.last_seen_at)))
+    last_seen_at = await session.scalar(
+        select(func.max(RelayHeartbeat.last_seen_at)).where(
+            RelayHeartbeat.worker_id != ODATA_BRIDGE_WORKER
+        )
+    )
     heartbeat_stale = last_seen_at is None or last_seen_at < now - timeout
     pending_is_old = oldest_pending_at is not None and oldest_pending_at < now - timeout
     relay_offline = heartbeat_stale and (

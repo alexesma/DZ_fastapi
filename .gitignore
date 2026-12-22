@@ -184,3 +184,10 @@ scripts/unf_sync_robot/config.json
 scripts/unf_sync_robot/screenshots/
 scripts/unf_sync_robot/*.log
 scripts/unf_sync_robot/.venv/
+
+# Windows OData bridge secrets and local state
+scripts/one_c_odata_bridge/config.json
+scripts/one_c_odata_bridge/*credential.xml
+scripts/one_c_odata_bridge/*token.xml
+scripts/one_c_odata_bridge/cursor.*
+scripts/one_c_odata_bridge/bridge.log*

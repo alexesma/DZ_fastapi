@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.notification import AppNotification, AppNotificationLevel
 from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
+from dz_fastapi.models.relay import RelayHeartbeat
 from dz_fastapi.services.notifications import create_admin_notifications
 from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status
@@ -27,6 +28,7 @@ from dz_fastapi.services.one_c_production_dependencies import (
     outstanding_production_dependencies,
     production_wait_message,
 )
+from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER
 
 STALL_TITLE = "Обмен с 1С стоит"
 QUALITY_TITLE = "Обмен с 1С: требуется проверка документов"
@@ -205,8 +207,21 @@ async def exchange_health(
                 f"УНФ прочитала пакеты, но по {posting_wait_count} событиям нет подтверждения "
                 f"проведения. Старейшее ожидает {_duration(posting_wait_age)}"
             )
+    bridge_enabled = len(os.getenv("ONE_C_ODATA_BRIDGE_TOKEN", "").strip()) >= 32
+    bridge_seen = None
+    if bridge_enabled:
+        bridge_seen = await session.scalar(select(RelayHeartbeat.last_seen_at).where(
+            RelayHeartbeat.worker_id == ODATA_BRIDGE_WORKER
+        ))
+        if bridge_seen is None or bridge_seen < now - timedelta(minutes=15):
+            warnings.append("Нет успешной связи с OData через Windows более 15 минут")
     return {
         "enabled": enabled,
+        "odata_bridge": {
+            "enabled": bridge_enabled,
+            "last_seen_at": bridge_seen.isoformat() if bridge_seen else None,
+            "online": bool(bridge_seen and bridge_seen >= now - timedelta(minutes=15)),
+        },
         "stalled": bool(reasons),
         "reasons": reasons,
         "warnings": warnings,
