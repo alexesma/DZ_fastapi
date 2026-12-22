@@ -9,7 +9,19 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import JSON, BigInteger, DateTime, case, cast, column, func, literal, select, true
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    case,
+    cast,
+    column,
+    exists,
+    func,
+    literal,
+    select,
+    true,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -157,6 +169,17 @@ async def check():
     with translate_ozon_errors():
         async with open_seller(account_id()) as client:
             return await client.check_access()
+
+
+def not_found_first(dataset: Dataset) -> list:
+    """Отменённые «не нашли» за неделю держатся вверху списка FBS."""
+    if dataset != Dataset.FBS:
+        return []
+    week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    return [exists().where(
+        OzonFulfillment.record_id == OzonRecord.id,
+        OzonFulfillment.package_snapshot["not_found"].as_string() >= week_ago,
+    ).desc()]
 
 
 def record_date_columns(dataset: Dataset) -> dict:
@@ -316,7 +339,7 @@ async def records(
     records_page = (
         await session.execute(
             result_query.where(*filters)
-            .order_by(order_by.nulls_last(), OzonRecord.id.desc())
+            .order_by(*not_found_first(dataset), order_by.nulls_last(), OzonRecord.id.desc())
             .offset(offset)
             .limit(limit)
         )
@@ -409,6 +432,7 @@ async def record_links(session, account, dataset, rows):
         return {
             link.record_id: {
                 **workflow_data(link),
+                "not_found": bool((link.package_snapshot or {}).get("not_found")),
                 "split": bool(link.split_numbers),
                 "boxes": by_link[link.id],
             }

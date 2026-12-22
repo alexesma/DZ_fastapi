@@ -12,6 +12,7 @@ from dz_fastapi.services.ozon_fulfillment import (
     marking_payload,
     packing_snapshot,
     products_counter,
+    shipment_waits_for_others,
     validate_ozon_marking,
 )
 from dz_fastapi.services.ozon_seller import Dataset, compact_record
@@ -143,7 +144,8 @@ async def confirm_fbs(session: AsyncSession, account: str, number: str, *, remot
         await validate_ozon_marking(session, shipment, remote)
     link.assembly_state = "handoff"
     await session.flush()
-    await post_shipment_document(session, shipment.id)
+    if not await shipment_waits_for_others(session, link):
+        await post_shipment_document(session, shipment.id)
     record.status = status
     record.payload = {**record.payload, "status": status}
     await session.commit()

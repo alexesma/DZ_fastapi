@@ -64,8 +64,9 @@ class OzonFulfillment(Base):
     record_id = Column(Integer, ForeignKey("ozon_records.id"), nullable=False, unique=True)
     order_id = Column(Integer, ForeignKey("customerorder.id"), nullable=False, unique=True)
     warehouse_id = Column(Integer, ForeignKey("warehouse.id"), nullable=False)
+    # Не уникально: общая реализация запуска держит несколько отправлений.
     shipment_id = Column(
-        Integer, ForeignKey("shipmentdocument.id", ondelete="SET NULL"), unique=True
+        Integer, ForeignKey("shipmentdocument.id", ondelete="SET NULL"), index=True
     )
     assembly_state = Column(String(24), nullable=False, default="new")
     package_snapshot = Column(JSON, nullable=True)

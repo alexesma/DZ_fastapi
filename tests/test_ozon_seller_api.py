@@ -18,6 +18,7 @@ from dz_fastapi.models.inventory import (
     ProductMarkingCode,
     ReserveStatus,
     ShipmentDocument,
+    ShipmentDocumentStatus,
     StockByLocation,
     StockLot,
     StockReserve,
@@ -2639,3 +2640,101 @@ async def test_ozon_batch_scan_picks_and_packs_oldest_posting(
         assert sum(row["total"] for row in (await async_client.get(root)).json()["items"]) == left
     again = await async_client.post(f"{root}/scan", json={"code": "BATCH-CODE"})
     assert again.status_code == 409
+
+
+async def test_ozon_batch_run_makes_one_draft_and_posts_after_all(
+    async_client, ozon_mock, test_session, created_customers, created_autopart,
+    created_storage, monkeypatch,
+):
+    monkeypatch.setattr(settings, "ozon_allow_fbs_assembly", True)
+    test_session.add(User(id=1, email="ozon-batch-run@example.com", password_hash="test"))
+    warehouse = Warehouse(name="FBS run")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(StockByLocation(
+        autopart_id=created_autopart.id, storage_location_id=created_storage.id, quantity=5,
+    ))
+    await test_session.commit()
+    postings = {
+        number: {
+            "posting_number": number, "status": "awaiting_packaging",
+            "tpl_integration_type": "ozon", "shipment_date": "2026-12-25T10:00:00Z",
+            "products": [{"offer_id": "P", "sku": 99, "quantity": 1, "price": "120",
+                          "currency_code": "RUB"}],
+        }
+        for number in ("ONE", "TWO", "LOST")
+    }
+    shipped, cancelled = [], []
+
+    def handler(path, payload):
+        if path == "/v4/product/info/stocks":
+            return httpx.Response(200, json={"items": [{"offer_id": "P"}]})
+        if path == "/v4/posting/fbs/list":
+            return httpx.Response(200, json={
+                "postings": list(postings.values()), "has_next": False,
+            })
+        if path == "/v3/posting/fbs/get":
+            return httpx.Response(200, json={"result": postings[payload["posting_number"]]})
+        if path == "/v4/posting/fbs/ship":
+            shipped.append(payload["posting_number"])
+            return httpx.Response(200, json={"result": [payload["posting_number"]]})
+        assert path == "/v2/posting/fbs/cancel", path
+        cancelled.append(payload["posting_number"])
+        return httpx.Response(200, json={"result": True})
+
+    ozon_mock(handler)
+    for dataset in ("fbs", "products"):
+        assert (await async_client.post(f"/ozon/sync/{dataset}", json={})).status_code == 200
+    assert (await async_client.put(
+        "/ozon/offers/P", json={"autopart_id": created_autopart.id, "vat_rate": "22.00"},
+    )).status_code == 200
+    params = {"customer_id": created_customers[0].id, "warehouse_id": warehouse.id}
+    for number in postings:
+        response = await async_client.post(f"/ozon/fbs/{number}/import", json=params)
+        assert response.status_code == 200, response.text
+
+    root = "/customer-orders/assembly/ozon-batch"
+    run = (await async_client.post(f"{root}/run")).json()
+    assert (run["count"], run["problems"]) == (3, []), run
+    assert sorted(shipped) == ["LOST", "ONE", "TWO"]
+    assert (await async_client.post(f"{root}/run")).status_code == 409
+
+    async def sheet():
+        data = (await async_client.get(f"{root}/runs/{run['document_id']}")).json()
+        return sorted((row["posting_number"], row["quantity"], row["place"])
+                      for row in data["sheet"])
+
+    place = created_storage.name
+    assert await sheet() == [("LOST", 1, place), ("ONE", 1, place), ("TWO", 1, place)]
+    assert len((await async_client.get(f"{root}/runs")).json()) == 1
+
+    async def document_status():
+        return await test_session.scalar(
+            select(ShipmentDocument.status)
+            .where(ShipmentDocument.id == run["document_id"])
+            .execution_options(populate_existing=True)
+        )
+
+    async def accept(number):
+        postings[number] = {**postings[number], "status": "delivering"}
+        response = await async_client.post(f"/ozon/fbs/{number}/confirm")
+        assert response.status_code == 200, response.text
+
+    await accept("ONE")
+    await accept("TWO")
+    assert await document_status() == ShipmentDocumentStatus.DRAFT
+
+    response = await async_client.post(f"{root}/LOST/not-found", json={"reason_id": 352})
+    assert response.status_code == 200, response.text
+    assert cancelled == ["LOST"]
+    assert await sheet() == [("ONE", 1, place), ("TWO", 1, place)]
+    assert await document_status() == ShipmentDocumentStatus.POSTED
+    rows = (await async_client.get("/ozon/records/fbs")).json()["items"]
+    assert rows[0]["id"] == "LOST" and rows[0]["workflow"]["not_found"] is True
+    left = await test_session.scalar(
+        select(StockByLocation.quantity)
+        .where(StockByLocation.autopart_id == created_autopart.id)
+        .execution_options(populate_existing=True)
+    )
+    assert left == 3

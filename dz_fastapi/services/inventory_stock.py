@@ -89,6 +89,7 @@ from dz_fastapi.models.inventory import (
 from dz_fastapi.models.partner import (
     PROVIDER_INVENTORY_POLICY,
     STOCK_ORDER_STATUS,
+    CustomerOrder,
     CustomerOrderItem,
     Provider,
     ProviderInventoryRoleRule,
@@ -2697,6 +2698,25 @@ async def _consume_shipment_item(
     }
 
 
+async def _stock_orders_of(session: AsyncSession, document_id: int) -> list[StockOrder]:
+    """Складские заказы реализации. У общей реализации Ozon их несколько,
+    а прямую связь может хранить только один."""
+    ozon = (
+        select(StockOrderItem.stock_order_id)
+        .join(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
+        .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
+        .join(ShipmentDocumentItem,
+              ShipmentDocumentItem.customer_order_item_id == CustomerOrderItem.id)
+        .where(ShipmentDocumentItem.document_id == document_id,
+               CustomerOrder.external_source == "ozon")
+    )
+    return list((await session.scalars(
+        select(StockOrder).where(
+            or_(StockOrder.shipment_document_id == document_id, StockOrder.id.in_(ozon))
+        )
+    )).all())
+
+
 async def post_shipment_document(
     session: AsyncSession,
     doc_id: int,
@@ -2784,10 +2804,7 @@ async def post_shipment_document(
         if own_number is not None:
             doc.doc_number = own_number
             doc.number_assigned_at = doc.posted_at
-    linked_stock_order = (
-        await session.execute(select(StockOrder).where(StockOrder.shipment_document_id == doc.id))
-    ).scalar_one_or_none()
-    if linked_stock_order is not None:
+    for linked_stock_order in await _stock_orders_of(session, doc.id):
         linked_stock_order.status = STOCK_ORDER_STATUS.DISPATCHED
     await session.flush()
     from dz_fastapi.services.one_c_outbox import enqueue_shipment_event
@@ -2964,10 +2981,7 @@ async def unpost_shipment_document(
     doc.status = ShipmentDocumentStatus.CANCELLED
     doc.posted_at = None
     doc.sync_status = SyncStatus.PENDING
-    linked_stock_order = (
-        await session.execute(select(StockOrder).where(StockOrder.shipment_document_id == doc.id))
-    ).scalar_one_or_none()
-    if linked_stock_order is not None:
+    for linked_stock_order in await _stock_orders_of(session, doc.id):
         linked_stock_order.status = STOCK_ORDER_STATUS.COMPLETED
     await session.flush()
     from dz_fastapi.services.one_c_outbox import EVENT_CANCELLED, enqueue_shipment_event

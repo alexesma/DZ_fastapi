@@ -11,7 +11,8 @@ from sqlalchemy.orm import selectinload
 
 from dz_fastapi.api.deps import get_current_user
 from dz_fastapi.api.ozon import account_id as ozon_account_id
-from dz_fastapi.api.ozon import download_label
+from dz_fastapi.api.ozon import download_label, translate_ozon_errors
+from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart
@@ -47,7 +48,14 @@ from dz_fastapi.services.customer_order_stock_switch import (
 )
 from dz_fastapi.services.dispatch_calendar import DispatchCalendar, dispatch_plan
 from dz_fastapi.services.marking_code_parse import parse_marking_code
-from dz_fastapi.services.ozon_batch import batch_list, batch_scan
+from dz_fastapi.services.ozon_batch import (
+    batch_list,
+    batch_scan,
+    list_runs,
+    print_run,
+    report_not_found,
+    run_sheet,
+)
 from dz_fastapi.services.scan_codes import find_autoparts
 from dz_fastapi.services.shipment_marking_scan import (
     ShipmentMarkingScanError,
@@ -816,6 +824,53 @@ async def scan_ozon_batch(
     except ValueError as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/ozon-batch/run")
+async def run_ozon_batch(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+):
+    try:
+        return await print_run(
+            session, ozon_account_id(), user.id,
+            assemble=settings.ozon_allow_fbs_assembly,
+        )
+    except ValueError as error:
+        await session.rollback()
+        raise HTTPException(409, str(error)) from error
+
+
+@router.get("/ozon-batch/runs")
+async def get_ozon_runs(session: AsyncSession = Depends(get_session)):
+    return await list_runs(session)
+
+
+@router.get("/ozon-batch/runs/{document_id}")
+async def get_ozon_run(document_id: int, session: AsyncSession = Depends(get_session)):
+    return await run_sheet(session, ozon_account_id(), document_id)
+
+
+class OzonNotFound(BaseModel):
+    reason_id: int = Field(gt=0)
+    message: str = Field(default="", max_length=255)
+
+
+@router.post("/ozon-batch/{number}/not-found")
+async def ozon_not_found(
+    number: str, payload: OzonNotFound, session: AsyncSession = Depends(get_session),
+):
+    if not settings.ozon_allow_fbs_assembly:
+        raise HTTPException(403, "Операции FBS в Ozon отключены на сервере.")
+    with translate_ozon_errors():
+        try:
+            await report_not_found(
+                session, ozon_account_id(), number, payload.reason_id, payload.message,
+            )
+        except ValueError as error:
+            await session.rollback()
+            raise HTTPException(409, str(error)) from error
+    return {"posting_number": number}
 
 
 @router.get("/ozon-batch/{number}/label")

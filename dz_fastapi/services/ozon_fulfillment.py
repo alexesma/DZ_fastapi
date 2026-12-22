@@ -1,8 +1,9 @@
+import logging
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -54,6 +55,8 @@ from dz_fastapi.services.ozon_seller import Dataset
 HANDOFF_STATUSES = {"delivering", "delivered"}
 # Ozon может подтверждать сборку сам, и отправление приходит сразу «ожидает отгрузки».
 AWAITING_STATUSES = ("awaiting_packaging", "awaiting_deliver")
+
+logger = logging.getLogger("dz_fastapi")
 
 
 def positive_int(value, label) -> int:
@@ -329,10 +332,19 @@ async def packing_snapshot(session, shipment, link):
             .options(selectinload(ShipmentPackage.items))
         )
     ).all()
+    # Общая реализация запуска держит несколько отправлений: берём только своё.
+    foreign = {line.id for line, item, _ in rows if item.order_id != link.order_id}
+    if foreign and shipment.customer_order_id is not None:
+        raise ValueError("В накладной есть строка другого заказа или товара")
+    rows = [row for row in rows if row[0].id not in foreign]
+    packages = [
+        package for package in packages
+        if not package.items or any(row.shipment_item_id not in foreign for row in package.items)
+    ]
     by_id = {}
     marked = False
     for line, item, part in rows:
-        if item.order_id != link.order_id or item.autopart_id != line.autopart_id:
+        if item.autopart_id != line.autopart_id:
             raise ValueError("В накладной есть строка другого заказа или товара")
         by_id[line.id] = (
             positive_int(item.source_payload.get("ozon_sku"), "SKU"),
@@ -464,7 +476,10 @@ async def create_return(session, record, user_id, *, warehouse_id=None):
                 CustomerOrderItem,
                 CustomerOrderItem.id == ShipmentDocumentItem.customer_order_item_id,
             )
-            .where(ShipmentDocumentItem.document_id == shipment.id)
+            .where(
+                ShipmentDocumentItem.document_id == shipment.id,
+                CustomerOrderItem.order_id == fulfillment.order_id,
+            )
             .order_by(ShipmentDocumentItem.id)
         )
     ).all()
@@ -679,8 +694,69 @@ async def validate_ozon_marking(session, shipment, remote):
             raise ValueError("Отсканируйте все маркированные единицы по отправлению Ozon")
 
 
+async def shares_shipment(session, link) -> bool:
+    return bool(await session.scalar(
+        select(OzonFulfillment.id).where(
+            OzonFulfillment.shipment_id == link.shipment_id,
+            OzonFulfillment.id != link.id,
+        ).limit(1)
+    ))
+
+
+async def shipment_waits_for_others(session, link) -> bool:
+    """Общая реализация проводится, когда приняты все её отправления."""
+    return bool(await session.scalar(
+        select(OzonFulfillment.id).where(
+            OzonFulfillment.shipment_id == link.shipment_id,
+            OzonFulfillment.id != link.id,
+            OzonFulfillment.assembly_state.notin_(["handoff", "cancelled"]),
+        ).limit(1)
+    ))
+
+
+async def leave_shared_shipment(session, link) -> None:
+    """Убрать отменённое отправление из общей реализации."""
+    shipment = await get_shipment(session, link)
+    lines = select(ShipmentDocumentItem.id).join(
+        CustomerOrderItem,
+        CustomerOrderItem.id == ShipmentDocumentItem.customer_order_item_id,
+    ).where(
+        ShipmentDocumentItem.document_id == shipment.id,
+        CustomerOrderItem.order_id == link.order_id,
+    )
+    line_ids = list((await session.scalars(lines)).all())
+    box_ids = list((await session.scalars(
+        select(ShipmentPackageItem.package_id)
+        .where(ShipmentPackageItem.shipment_item_id.in_(line_ids))
+    )).all())
+    await session.execute(
+        delete(ShipmentPackageItem).where(ShipmentPackageItem.shipment_item_id.in_(line_ids))
+    )
+    await session.execute(delete(ShipmentPackage).where(ShipmentPackage.id.in_(box_ids)))
+    await session.execute(
+        delete(ShipmentDocumentItem).where(ShipmentDocumentItem.id.in_(line_ids))
+    )
+    await session.execute(
+        update(StockOrder)
+        .where(StockOrder.id.in_(
+            select(StockOrderItem.stock_order_id)
+            .join(CustomerOrderItem,
+                  CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
+            .where(CustomerOrderItem.order_id == link.order_id)
+        ))
+        .values(shipment_document_id=None)
+    )
+    link.shipment_id = None
+    await session.flush()
+    session.expire(shipment)
+
+
 async def cancel_fulfillment(session, link):
-    if link.shipment_id:
+    shared_id = None
+    if link.shipment_id and await shares_shipment(session, link):
+        shared_id = link.shipment_id
+        await leave_shared_shipment(session, link)
+    elif link.shipment_id:
         shipment = await get_shipment(session, link)
         shipment.status = ShipmentDocumentStatus.CANCELLED
         await session.execute(
@@ -725,6 +801,25 @@ async def cancel_fulfillment(session, link):
         stock_order.status = STOCK_ORDER_STATUS.ERROR
     order.deleted_at = now
     link.assembly_state = "cancelled"
+    if shared_id:
+        await post_if_all_accepted(session, shared_id)
+
+
+async def post_if_all_accepted(session, shipment_id: int) -> None:
+    """Отменили последнее ожидавшее отправление — остальные можно проводить."""
+    states = list((await session.scalars(
+        select(OzonFulfillment.assembly_state)
+        .where(OzonFulfillment.shipment_id == shipment_id)
+    )).all())
+    if not states or set(states) != {"handoff"}:
+        return
+    from dz_fastapi.services.inventory_stock import post_shipment_document
+
+    try:
+        async with session.begin_nested():
+            await post_shipment_document(session, shipment_id)
+    except ValueError:
+        logger.exception("Общая реализация Ozon %s не проведена", shipment_id)
 
 
 def full_mark(value):
