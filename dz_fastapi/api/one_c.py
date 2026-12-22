@@ -93,6 +93,10 @@ from dz_fastapi.services.one_c_exchange import (
     reset_shipments_sync_status,
 )
 from dz_fastapi.services.one_c_exchange_cadence import exchange_cadence
+from dz_fastapi.services.one_c_odata_reconcile import (
+    expected_from_objects,
+    resolve_payload_catalogs,
+)
 from dz_fastapi.services.one_c_operator_queue import IssueKind, list_operator_issues
 from dz_fastapi.services.one_c_outbox import (
     CHANNEL_COMMERCEML,
@@ -934,6 +938,9 @@ async def enterprise_data_preview(
             session,
             repair_receipt=False,
         )
+        payload = await resolve_payload_catalogs(session, payload, company)
+        if payload.get("_odata_organization_ref"):
+            company = {**company, "_odata_ref": payload["_odata_organization_ref"]}
         xml = preview_outbox_event(event.entity_type, event.event_type, payload, company)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -980,6 +987,7 @@ async def enterprise_data_send(
             session,
             repair_receipt=True,
         )
+        payload = await resolve_payload_catalogs(session, payload, company)
         objects = event_body_objects(event.entity_type, event.event_type, payload, company)
         if entity_type == ENTITY_RECEIPT:
             # Stock repair is an idempotent database operation and must survive
@@ -995,6 +1003,9 @@ async def enterprise_data_send(
         event = await session.get(OneCExchangeEvent, event_db_id)
         event.ed_message_no = sent["message_no"]
         event.ed_sent_at = now_moscow()
+        event.ed_odata_expected = expected_from_objects(objects)
+        event.ed_odata_audit = None
+        event.ed_odata_checked_at = None
         event.ed_transport_confirmed_at = None
         event.ed_last_error = None
         await session.commit()
@@ -1218,6 +1229,8 @@ async def list_exchange_cards(
                     "number": event.ed_unf_number,
                     "ref": event.ed_unf_ref,
                     "posted": event.ed_unf_posted,
+                    "odata_audit": event.ed_odata_audit,
+                    "odata_checked_at": event.ed_odata_checked_at,
                     "received_at": event.ed_unf_received_at,
                     "error": event.ed_last_error,
                     "excluded_at": event.ed_excluded_at,

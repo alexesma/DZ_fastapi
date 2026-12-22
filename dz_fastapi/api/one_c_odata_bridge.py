@@ -3,6 +3,8 @@
 import hmac
 import os
 from datetime import datetime
+from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -10,13 +12,24 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.one_c import OneCExchangeEvent
+from dz_fastapi.models.user import User
 from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
 from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+from dz_fastapi.services.one_c_odata_reconcile import (
+    CATALOG_PAGE_SIZE,
+    catalog_jobs,
+    catalog_status,
+    expected_for_event,
+    reconcile_document,
+    resolve_sent_reference_aliases,
+    store_catalog_page,
+)
 from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER, record_relay_heartbeat
 
 router = APIRouter(prefix="/odata-bridge", tags=["1c"])
@@ -82,6 +95,7 @@ def _candidate(event: OneCExchangeEvent) -> dict | None:
 async def pending_observations(
     after_id: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=500),
+    include_reconciled: bool = False,
     session: AsyncSession = Depends(get_session),
 ):
     event = OneCExchangeEvent
@@ -94,6 +108,7 @@ async def pending_observations(
             event.ed_transport_confirmed_at.is_not(None),
             event.ed_excluded_at.is_(None),
             or_(
+                include_reconciled,
                 ~current_unf_answer(),
                 event.ed_unf_posted.is_(None),
                 (event.event_type == "posted") & event.ed_unf_posted.is_(False),
@@ -107,20 +122,64 @@ async def pending_observations(
     }
 
 
-class Observation(BaseModel):
+class EventVersion(BaseModel):
     event_id: int = Field(gt=0)
     message_no: int
     sent_at: datetime
     previous_received_at: datetime | None = None
+
+
+class AuditLine(BaseModel):
+    ref: UUID | None = None
+    quantity: Decimal | None = None
+    price: Decimal | None = None
+    amount: Decimal | None = None
+
+
+class AuditDetails(BaseModel):
+    party_ref: UUID | None = None
+    contract_ref: UUID | None = None
+    organization_ref: UUID | None = None
+    total: Decimal | None = None
+    lines: list[AuditLine] | None = Field(default=None, max_length=10000)
+
+
+class Observation(EventVersion):
     ref: UUID
     number: str = Field(max_length=50)
     date: datetime
     posted: StrictBool
     deleted: StrictBool
+    audit: AuditDetails | None = None
+
+
+class MissingObservation(EventVersion):
+    reason: Literal["missing", "ambiguous"]
 
 
 class Observations(BaseModel):
     items: list[Observation] = Field(max_length=500)
+    missing: list[MissingObservation] = Field(default_factory=list, max_length=500)
+
+
+async def _current_event(session: AsyncSession, observation: EventVersion):
+    event = await session.get(OneCExchangeEvent, observation.event_id, with_for_update=True)
+    if (
+        event is None
+        or event.ed_message_no != observation.message_no
+        or event.ed_sent_at != observation.sent_at
+        or event.ed_unf_received_at != observation.previous_received_at
+        or event.ed_transport_confirmed_at is None
+        or event.ed_excluded_at is not None
+        or event.event_type not in {"posted", "cancelled"}
+    ):
+        return None
+    latest = await session.scalar(select(func.max(OneCExchangeEvent.id)).where(
+        OneCExchangeEvent.entity_type == event.entity_type,
+        OneCExchangeEvent.entity_id == event.entity_id,
+        OneCExchangeEvent.event_type.in_(("posted", "cancelled")),
+    ))
+    return event if latest == event.id else None
 
 
 @router.post("/observations", dependencies=[Depends(require_bridge_token)])
@@ -128,24 +187,9 @@ async def apply_observations(body: Observations, session: AsyncSession = Depends
     await lock_enterprise_dispatch(session)
     applied = 0
     for observation in body.items:
-        event = await session.get(OneCExchangeEvent, observation.event_id, with_for_update=True)
-        if (
-            event is None
-            or event.ed_message_no != observation.message_no
-            or event.ed_sent_at != observation.sent_at
-            or event.ed_unf_received_at != observation.previous_received_at
-            or event.ed_transport_confirmed_at is None
-            or event.ed_excluded_at is not None
-            or event.event_type not in {"posted", "cancelled"}
-        ):
-            continue
-        latest = await session.scalar(select(func.max(OneCExchangeEvent.id)).where(
-            OneCExchangeEvent.entity_type == event.entity_type,
-            OneCExchangeEvent.entity_id == event.entity_id,
-            OneCExchangeEvent.event_type.in_(("posted", "cancelled")),
-        ))
-        candidate = _candidate(event)
-        if latest != event.id or not candidate or str(observation.ref) not in candidate["refs"]:
+        event = await _current_event(session, observation)
+        candidate = _candidate(event) if event else None
+        if not candidate or str(observation.ref) not in candidate["refs"]:
             continue
         document = {
             "ref": str(observation.ref),
@@ -161,7 +205,101 @@ async def apply_observations(body: Observations, session: AsyncSession = Depends
         received_at = now_moscow()
         event.ed_unf_received_at = received_at
         await _apply_source_result(session, event, document, received_at)
+        if observation.audit is not None:
+            expected, source = await expected_for_event(session, event)
+            actual = {**document, **observation.audit.model_dump(mode="json")}
+            # OData date is in UNF local time and must not be UTC-converted.
+            audit = reconcile_document(expected, actual, source)
+            if expected and source == "sent_xml" and any(
+                issue["field"] in {"party_ref", "contract_ref", "lines"}
+                for issue in audit["issues"]
+            ):
+                resolved = await resolve_sent_reference_aliases(session, event, expected)
+                if resolved != expected:
+                    audit = reconcile_document(resolved, actual, source)
+                    audit["verified_catalog_aliases"] = True
+            event.ed_odata_audit = audit
+            event.ed_odata_checked_at = received_at
         applied += 1
+    for missing in body.missing:
+        event = await _current_event(session, missing)
+        if event is not None:
+            event.ed_odata_audit = {"status": missing.reason, "issues": []}
+            event.ed_odata_checked_at = now_moscow()
     await record_relay_heartbeat(session, worker=ODATA_BRIDGE_WORKER)
     await session.commit()
     return {"applied": applied, "skipped": len(body.items) - applied}
+
+
+CatalogKind = Literal["organization", "counterparty", "contract", "product"]
+
+
+class CatalogRow(BaseModel):
+    ref: UUID
+    code: str | None = Field(default=None, max_length=100)
+    name: str | None = Field(default=None, max_length=512)
+    inn: str | None = Field(default=None, max_length=32)
+    kpp: str | None = Field(default=None, max_length=32)
+    article: str | None = Field(default=None, max_length=255)
+    owner: UUID | None = None
+    organization: UUID | None = None
+    role: str | None = Field(default=None, max_length=64)
+    number: str | None = Field(default=None, max_length=100)
+    date: str | None = Field(default=None, max_length=40)
+    deleted: StrictBool
+    folder: StrictBool = False
+
+
+class CatalogPage(BaseModel):
+    kind: CatalogKind
+    scan: UUID
+    offset: int = Field(ge=0)
+    rows: list[CatalogRow] = Field(max_length=CATALOG_PAGE_SIZE)
+
+
+@router.get("/catalog-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_catalog_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await catalog_jobs(session)}
+
+
+@router.post("/catalog-page", dependencies=[Depends(require_bridge_token)])
+async def receive_catalog_page(body: CatalogPage, session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    try:
+        result = await store_catalog_page(session, body.kind, str(body.scan), body.offset,
+                                          [row.model_dump(mode="json") for row in body.rows])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.get("/reconciliation")
+async def reconciliation_report(
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    status: Literal["matched", "different", "incomplete", "missing", "ambiguous"] | None = None,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    event = OneCExchangeEvent
+    scope = (event.id.in_(_latest_events()), event.ed_message_no.is_not(None),
+             event.ed_transport_confirmed_at.is_not(None), event.ed_excluded_at.is_(None))
+    query = select(event).where(*scope, event.id > after_id,
+                                event.ed_odata_checked_at.is_not(None))
+    if status:
+        query = query.where(event.ed_odata_audit["status"].as_string() == status)
+    rows = (await session.scalars(query.order_by(event.id).limit(limit))).all()
+    statuses = (await session.execute(select(
+        event.ed_odata_audit["status"].as_string().label("audit_status"), func.count(event.id),
+    ).where(*scope, event.ed_odata_checked_at.is_not(None))
+        .group_by("audit_status"))).all()
+    eligible = await session.scalar(select(func.count(event.id)).where(*scope))
+    counts = dict(statuses)
+    return {"catalogs": await catalog_status(session), "counts": counts,
+            "eligible": eligible, "unchecked": max(0, eligible - sum(counts.values())),
+            "items": [{"event_id": row.id, "entity_type": row.entity_type,
+                       "entity_id": row.entity_id, "number": row.ed_unf_number,
+                       "checked_at": row.ed_odata_checked_at, "audit": row.ed_odata_audit}
+                      for row in rows],
+            "next_after_id": rows[-1].id if len(rows) == limit else 0}

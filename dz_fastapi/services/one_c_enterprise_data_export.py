@@ -90,6 +90,7 @@ def _amount(items: list[dict[str, Any]]) -> Decimal:
 
 def _organization(parent: ET.Element, company: dict[str, Any]) -> None:
     org = _add(parent, "Организация")
+    _optional(org, "Ссылка", company.get("_odata_ref"))
     name = company.get("short_name") or company.get("full_name")
     _add(org, "Наименование", _required(name, "наименование организации"))
     _optional(org, "НаименованиеСокращенное", company.get("short_name"))
@@ -112,7 +113,9 @@ def _counterparty_key(parent: ET.Element, party: dict[str, Any], kind: str) -> N
     identity = (
         f"inn:{inn}:kpp:{kpp}" if inn else (f"{kind}:{party['id']}" if party.get("id") else None)
     )
-    _optional(parent, "Ссылка", _guid("counterparty", identity) if identity else None)
+    _optional(parent, "Ссылка", party.get("_odata_ref") or (
+        _guid("counterparty", identity) if identity else None
+    ))
     _add(parent, "Наименование", _required(name, "наименование контрагента"))
     _optional(parent, "НаименованиеПолное", party.get("legal_name"))
     _optional(parent, "ИНН", party.get("inn"))
@@ -134,7 +137,7 @@ def _product_key(parent: ET.Element, item: dict[str, Any]) -> None:
     if not product_id:
         label = " ".join(str(v).strip() for v in (brand, article) if v) or "без реквизитов"
         raise ValueError(f"Не определена карточка номенклатуры для позиции {label}")
-    _add(parent, "Ссылка", _guid("autopart", product_id))
+    _add(parent, "Ссылка", product.get("_odata_ref") or _guid("autopart", product_id))
     _optional(parent, "НаименованиеПолное", name)
     _optional(parent, "КодВПрограмме", f"DZ-{product_id}" if product_id else None)
     _optional(parent, "Артикул", article)
@@ -682,6 +685,8 @@ def event_body_objects(
     """
     object_type = _event_object_type(entity_type, event_type, payload)
     payload = {**payload, "_cancelled": event_type == "cancelled"}
+    if payload.get("_odata_organization_ref"):
+        company = {**company, "_odata_ref": payload["_odata_organization_ref"]}
     customer_types = {
         "Документ.РеализацияТоваровУслуг",
         "Документ.ЗаказКлиента",
@@ -710,7 +715,7 @@ def event_body_objects(
             seen.add(marker)
             objects.append(node)
 
-    if party_key:
+    if party_key and not payload[party_key].get("_odata_ref"):
         add_reference(
             "Справочник.Контрагенты",
             {**payload[party_key], "kind": party_kind},
@@ -723,6 +728,7 @@ def event_body_objects(
         if contract is not None and not contract.get("guid"):
             add_reference("Справочник.Договоры", {**payload["customer"], "kind": "customer"})
     for item in payload.get("items") or []:
-        add_reference("Справочник.Номенклатура", item)
+        if not (item.get("physical") or item.get("autopart") or item).get("_odata_ref"):
+            add_reference("Справочник.Номенклатура", item)
     objects.append(serialize_object(object_type, payload, company))
     return objects

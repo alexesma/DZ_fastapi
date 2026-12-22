@@ -1280,6 +1280,8 @@ def serialize_one_c_event(
         "ed_unf_date": event.ed_unf_date,
         "ed_unf_posted": event.ed_unf_posted,
         "ed_unf_received_at": event.ed_unf_received_at,
+        "ed_odata_audit": event.ed_odata_audit,
+        "ed_odata_checked_at": event.ed_odata_checked_at,
         "created_at": event.created_at,
         "updated_at": event.updated_at,
     }

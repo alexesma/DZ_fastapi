@@ -79,6 +79,10 @@ class OneCExchangeEvent(Base):
     ed_unf_date = Column(DateTime(timezone=True), nullable=True)
     ed_unf_posted = Column(Boolean, nullable=True)
     ed_unf_received_at = Column(DateTime(timezone=True), nullable=True)
+    # Exact content sent and last read-only reconciliation with UNF.
+    ed_odata_expected = Column(JSON, nullable=True)
+    ed_odata_audit = Column(JSON, nullable=True)
+    ed_odata_checked_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow, index=True)
     updated_at = Column(
         DateTime(timezone=True),
@@ -219,4 +223,30 @@ class OneCExchangeBatchItem(Base):
 
     __table_args__ = (
         UniqueConstraint("batch_id", "event_id", name="uq_onec_exchange_batch_event"),
+    )
+
+
+class OneCODataCatalogState(Base):
+    """The last complete catalogue scan remains usable during a new scan."""
+
+    __tablename__ = "onecodata_catalog_state"
+
+    kind = Column(String(24), nullable=False, unique=True)
+    active_scan = Column(String(36), nullable=True)
+    pending_scan = Column(String(36), nullable=True)
+    next_offset = Column(Integer, nullable=False, default=0)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OneCODataCatalogEntry(Base):
+    __tablename__ = "onecodata_catalog_entry"
+
+    kind = Column(String(24), nullable=False)
+    scan = Column(String(36), nullable=False)
+    ref = Column(String(36), nullable=False)
+    match_key = Column(String(512), nullable=True)
+    data = Column(JSON, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("kind", "scan", "ref", name="uq_onecodata_catalog_ref"),
+        Index("ix_onecodata_catalog_match", "kind", "scan", "match_key"),
     )

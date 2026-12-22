@@ -56,6 +56,10 @@ from dz_fastapi.services.one_c_mapping_check import (
     format_errors,
     summarize,
 )
+from dz_fastapi.services.one_c_odata_reconcile import (
+    expected_from_objects,
+    resolve_payload_catalogs,
+)
 from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
 from dz_fastapi.services.one_c_outbox import (
     ENTITY_CUSTOMER_ORDER,
@@ -657,6 +661,7 @@ async def recheck_enterprise_preparation_errors(
         try:
             company = await _company(session, await event_company_id(session, event))
             payload = await current_event_payload(session, event, repair_receipt=False)
+            payload = await resolve_payload_catalogs(session, payload, company)
             provider_contract = (payload.get("provider") or {}).get("one_c_contract") or {}
             if str(provider_contract.get("name") or "").startswith(PLACEHOLDER_CONTRACT_PREFIX):
                 raise ValueError(
@@ -1045,6 +1050,7 @@ async def dispatch_next(
     documents: list[ET.Element] = []
     seen_references: set[tuple[str, str | bytes]] = set()
     events: list[OneCExchangeEvent] = []
+    expected_by_event = {}
     blocked_event_ids: list[int] = []
     excluded_event_ids: list[int] = []
     # A full replay (including a resumed replay) must not create stock for old receipts.
@@ -1054,12 +1060,14 @@ async def dispatch_next(
             break
         try:
             payload = await _current_payload(session, event, repair_receipt=repair_receipt)
+            payload = await resolve_payload_catalogs(session, payload, company)
             problems = check_payload(event.entity_type, event.event_type, payload, company)
             problems += await check_purchase_cost(session, event.entity_type, payload)
             blocking = format_errors(problems)
             if blocking:
                 raise ValueError(blocking)
             body_objects = event_body_objects(event.entity_type, event.event_type, payload, company)
+            expected_by_event[event.id] = expected_from_objects(body_objects)
         except FullyRejectedOrder as exc:
             event.ed_excluded_at = now_moscow()
             event.ed_exclusion_reason = str(exc)
@@ -1111,6 +1119,9 @@ async def dispatch_next(
     for event in events:
         event.ed_message_no = sent["message_no"]
         event.ed_sent_at = sent_at
+        event.ed_odata_expected = expected_by_event[event.id]
+        event.ed_odata_audit = None
+        event.ed_odata_checked_at = None
         event.ed_last_error = None
     await session.flush()
     result.update(
@@ -1725,6 +1736,7 @@ async def mapping_report(session: AsyncSession, event: OneCExchangeEvent) -> dic
     try:
         company = await (_company(session) if company_id is None else _company(session, company_id))
         payload = await _current_payload(session, event, repair_receipt=False)
+        payload = await resolve_payload_catalogs(session, payload, company)
     except (KeyError, TypeError, ValueError, LookupError) as exc:
         return {
             "event_id": event.id,

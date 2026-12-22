@@ -93,7 +93,7 @@ try {
         $cursor = [long](Get-Content 'cursor.txt' -Raw)
     }
     $pageLimit = if ($CheckOnly) { 1 } else { $limit }
-    $page = Invoke-BridgeRequest $api "$endpoint/pending?after_id=$cursor&limit=$pageLimit"
+    $page = Invoke-BridgeRequest $api "$endpoint/pending?after_id=$cursor&limit=$pageLimit&include_reconciled=true"
     $entity = [uri]::EscapeDataString('Document_РасходнаяНакладная')
     $probe = Invoke-BridgeRequest $odata ($root + $entity +
         '?$top=1&$select=' + $fields + '&$format=json')
@@ -113,7 +113,56 @@ try {
         Write-BridgeLog 'Check OK: VPN, API authorization, OData document read.'
         exit 0
     }
+    # Read a bounded page of each catalogue; only complete scans can be used to match.
+    $catalogCollections = @{
+        organization = 'Catalog_Организации'
+        counterparty = 'Catalog_Контрагенты'; contract = 'Catalog_ДоговорыКонтрагентов'
+        product = 'Catalog_Номенклатура'
+    }
+    $catalogFields = @{
+        organization = 'Ref_Key,DeletionMark,Code,Description,ИНН,КПП'
+        counterparty = 'Ref_Key,DeletionMark,Code,Description,ИНН,КПП'
+        contract = 'Ref_Key,DeletionMark,Code,Description,Owner,Owner_Type,Организация_Key,ВидДоговора,НомерДоговора,ДатаДоговора'
+        product = 'Ref_Key,DeletionMark,IsFolder,Code,Description,Артикул'
+    }
+    try {
+        $catalogJobs = Invoke-BridgeRequest $api "$endpoint/catalog-jobs"
+        foreach ($job in @($catalogJobs.items)) {
+            if ($catalogCollections[$job.kind] -ne $job.collection) { throw 'Unknown catalogue.' }
+            try {
+                $collection = [uri]::EscapeDataString($job.collection)
+                $scan = if ($job.scan) { $job.scan } else { [guid]::NewGuid().ToString() }
+                $data = Invoke-BridgeRequest $odata ($root + $collection +
+                    '?$orderby=Ref_Key&$top=' + $job.limit + '&$skip=' + $job.offset +
+                    '&$select=' + [uri]::EscapeDataString($catalogFields[$job.kind]) + '&$format=json')
+                if ($data.'odata.nextLink' -or $data.'@odata.nextLink') {
+                    throw 'Unexpected paginated catalogue response.'
+                }
+                $catalogRows = @($data.value | ForEach-Object {
+                    if ($_.DeletionMark -isnot [bool] -or -not $_.Ref_Key) {
+                        throw 'Incomplete catalogue record.'
+                    }
+                    @{
+                        ref = $_.Ref_Key; code = $_.Code; name = $_.Description
+                        inn = $_.ИНН; kpp = $_.КПП; article = $_.Артикул
+                        owner = if ($_.Owner_Type -eq 'StandardODATA.Catalog_Контрагенты') { $_.Owner }
+                        else { $null }
+                        organization = $_.Организация_Key
+                        role = $_.ВидДоговора; number = $_.НомерДоговора; date = $_.ДатаДоговора
+                        deleted = $_.DeletionMark; folder = ($_.IsFolder -eq $true)
+                    }
+                })
+                $catalogResult = Invoke-BridgeRequest $api "$endpoint/catalog-page" @{
+                    kind = $job.kind; scan = $scan; offset = $job.offset; rows = $catalogRows
+                }
+                Write-BridgeLog "Catalogue $($job.kind): $($catalogRows.Count) rows; complete $($catalogResult.complete)."
+            } catch {
+                Write-BridgeLog "Catalogue $($job.kind) failed: $($_.Exception.Message)"
+            }
+        }
+    } catch { Write-BridgeLog "Catalogue job discovery failed: $($_.Exception.Message)" }
     $results = [System.Collections.Generic.List[object]]::new()
+    $missing = [System.Collections.Generic.List[object]]::new()
     $failedGroups = 0
     foreach ($group in @($page.items | Group-Object collection)) {
         if ($group.Name -notin $allowed) { throw 'Unexpected document collection.' }
@@ -126,21 +175,43 @@ try {
             $filter = [uri]::EscapeDataString(($filters -join ' or '))
             try {
                 $data = Invoke-BridgeRequest $odata ($root + $entity +
-                    '?$filter=' + $filter + '&$select=' + $fields + '&$format=json')
+                    '?$filter=' + $filter + '&$format=json')
                 if ($data.'odata.nextLink' -or $data.'@odata.nextLink') {
                     throw 'Unexpected paginated OData result.'
                 }
                 foreach ($job in $slice) {
                     $matches = @($data.value | Where-Object { $_.Ref_Key -in $job.refs })
-                    if ($matches.Count -ne 1) { continue }
+                    if ($matches.Count -ne 1) {
+                        $missing.Add(@{
+                            event_id = $job.event_id; message_no = $job.message_no
+                            sent_at = $job.sent_at; previous_received_at = $job.previous_received_at
+                            reason = if ($matches.Count -eq 0) { 'missing' } else { 'ambiguous' }
+                        })
+                        continue
+                    }
                     $row = $matches[0]
                     if ($row.Posted -isnot [bool] -or $row.DeletionMark -isnot [bool] -or
                         -not $row.Date -or -not $row.Number) { continue }
+                    $lines = $null
+                    if ($null -ne $row.PSObject.Properties['Запасы']) {
+                        $lines = @($row.Запасы | ForEach-Object {
+                            $productRef = $_.Номенклатура_Key
+                            if (-not $productRef -and $_.Номенклатура_Type -eq
+                                'StandardODATA.Catalog_Номенклатура') { $productRef = $_.Номенклатура }
+                            $amount = if ($null -ne $_.Всего) { $_.Всего } else { $_.Сумма }
+                            @{ ref = $productRef; quantity = $_.Количество; price = $_.Цена; amount = $amount }
+                        })
+                    }
                     $results.Add(@{
                         event_id = $job.event_id; message_no = $job.message_no
                         sent_at = $job.sent_at; previous_received_at = $job.previous_received_at
                         ref = $row.Ref_Key; number = $row.Number; date = $row.Date
                         posted = $row.Posted; deleted = $row.DeletionMark
+                        audit = @{
+                            party_ref = $row.Контрагент_Key; contract_ref = $row.Договор_Key
+                            organization_ref = $row.Организация_Key
+                            total = $row.СуммаДокумента; lines = $lines
+                        }
                     })
                 }
             } catch {
@@ -149,10 +220,17 @@ try {
             }
         }
     }
-    $answer = Invoke-BridgeRequest $api "$endpoint/observations" @{
-        items = @($results.ToArray())
+    # Keep transactions short when reconciling historical snapshots.
+    $applied = 0
+    $maxCount = [Math]::Max($results.Count, $missing.Count)
+    for ($i = 0; $i -lt [Math]::Max(1, $maxCount); $i += 50) {
+        $observed = @($results | Select-Object -Skip $i -First 50)
+        $notFound = @($missing | Select-Object -Skip $i -First 50)
+        $answer = Invoke-BridgeRequest $api "$endpoint/observations" @{
+            items = $observed; missing = $notFound
+        }
+        $applied += $answer.applied
     }
-    $applied = $answer.applied
     # Advance past missing/failed documents so the oldest failures cannot starve the queue.
     Set-Content 'cursor.tmp' -Value $page.next_after_id -Encoding ASCII
     Move-Item 'cursor.tmp' 'cursor.txt' -Force
