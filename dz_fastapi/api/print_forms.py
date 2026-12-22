@@ -26,7 +26,7 @@ FORM_KEYS = {
 
 class PrintBlock(BaseModel):
     id: str = Field(min_length=1, max_length=64)
-    kind: Literal["text", "barcode"] = "text"
+    kind: Literal["text", "barcode", "image"] = "text"
     field: str = Field(default="", max_length=100, pattern=r"^[A-Za-z0-9_.]*$")
     text: str = Field(default="", max_length=200)
     x: float = Field(ge=0, le=300)

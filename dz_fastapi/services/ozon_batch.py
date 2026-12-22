@@ -99,6 +99,8 @@ def sheet_rows(lines, parts: dict, cells: dict) -> tuple[list[dict], list[dict]]
         labels.setdefault((record.external_id, offer_id), {
             "posting_number": record.external_id,
             "offer_id": offer_id,
+            "brand": part.brand,
+            "oem_number": part.oem_number,
             "name": row["name"],
             "quantity": product.get("quantity") or left,
         })

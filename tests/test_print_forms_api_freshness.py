@@ -35,3 +35,10 @@ async def test_saved_print_form_is_returned_fresh_and_uncached(
         assert listed.headers["cache-control"] == "no-store"
         row = next(r for r in listed.json() if r["key"] == "own_stock")
         assert row["blocks"][0]["x"] == x
+
+    logo = {"id": "logo", "kind": "image", "x": 2, "y": 2, "width": 30, "height": 7}
+    saved = await async_client.put(
+        "/print-forms/ozon_item",
+        json={"width_mm": 58, "height_mm": 40, "blocks": [logo]},
+    )
+    assert saved.status_code == 200, saved.text

@@ -2632,6 +2632,7 @@ async def test_ozon_batch_scan_picks_and_packs_oldest_posting(
             for row in batch["sheet"]] == [("LATE", 1, True, "P"), ("SOON", 1, True, "P")]
     assert {row["place"] for row in batch["sheet"]} == {created_storage.name}
     assert len(batch["labels"]) == 2
+    assert batch["labels"][0]["oem_number"] and batch["labels"][0]["brand"]
 
     for number, left in (("SOON", 1), ("LATE", 0)):
         # первое отправление — сканером, второе — кнопкой «Собрано»
