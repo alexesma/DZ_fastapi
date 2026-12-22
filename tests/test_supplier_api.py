@@ -49,8 +49,9 @@ FROZA_OFFER = (
 
 async def test_froza_password_is_checked_by_a_search(soap, test_session):
     answers, requests = soap
-    answers["getFindByDetail"] = ""
-    with pytest.raises(SupplierApiError, match="не принял"):
+    answers["getFindByDetail"] = answers["getClientOrderDetails"] = ""
+    answers["getClientBasketList"] = ""
+    with pytest.raises(SupplierApiError, match="пустым списком"):
         await supplier_api.save_credentials(test_session, "froza", "u", "p<&")
     assert await supplier_api.load_credentials(test_session, "froza") is None
     assert "p&lt;&amp;" in requests[0][1]
@@ -149,3 +150,12 @@ async def test_all4car_errors_are_readable(soap):
     answers["SearchResultOneCurrencyXml"] = '<errors xmlns=""><error>Login error!</error></errors>'
     with pytest.raises(SupplierApiError, match="Login error"):
         await all4car.search_rows(CREDS, "12371")
+
+
+async def test_froza_access_is_confirmed_by_own_orders(soap):
+    answers, _ = soap
+    answers["getFindByDetail"] = ""
+    answers["getClientOrderDetails"] = (
+        "<ClientOrderDetails><global_id>1</global_id></ClientOrderDetails>"
+    )
+    await froza.check(CREDS)

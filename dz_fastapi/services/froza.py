@@ -9,8 +9,8 @@ from dz_fastapi.services.supplier_soap import SupplierApiError, call, number, wh
 
 TITLE = "Froza"
 ROOT = "https://www.froza.ru/webservice/"
-# номер из примера в документации Froza: по нему всегда есть предложения
-CHECK_NUMBER = "mr455003"
+# номера из примеров в документации Froza
+CHECK_NUMBERS = ("mr455003", "1237174330")
 
 
 def _auth(creds: dict) -> list:
@@ -49,12 +49,6 @@ async def search_rows(creds: dict, oem: str) -> list:
             "ref": {"supplier": row.get("supplier_code"), "make": row.get("make_name")},
         })
     return rows
-
-
-async def check(creds: dict) -> None:
-    # Неверный пароль Froza не называет ошибкой, а отвечает пустым списком.
-    if not await search_rows(creds, CHECK_NUMBER):
-        raise SupplierApiError("Froza не принял логин и пароль: проверочный поиск пуст")
 
 
 async def place(creds: dict, lines: list) -> dict:
@@ -137,3 +131,26 @@ async def orders(creds: dict, days: int) -> list:
 
 async def tracked_rows(creds: dict, references: list, date_from: date) -> list:
     return await order_rows(creds, date_from)
+
+
+async def check(creds: dict) -> None:
+    """Неверный пароль Froza не называет ошибкой, а отвечает пустым списком.
+
+    Поэтому доступы считаются верными, если хоть один запрос вернул данные.
+    """
+    for code in CHECK_NUMBERS:
+        result = await _call("search2", "getFindByDetail", creds, [
+            ("detail_num", code), ("find_subs", "1"),
+        ])
+        if _records(result, "FindByDetail"):
+            return
+    if await orders(creds, 90):
+        return
+    basket = await _call("basket", "getClientBasketList", creds, [])
+    if _records(basket, "ClientBasketList"):
+        return
+    raise SupplierApiError(
+        "Froza на все проверочные запросы ответил пустым списком. Так бывает при неверном "
+        "логине или пароле либо если доступ к API не включён: проверьте вход на froza.ru "
+        "и спросите у менеджера Froza про веб-сервис"
+    )
