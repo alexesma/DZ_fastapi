@@ -121,7 +121,7 @@ def test_order_money_joins_accruals_to_posting_lines():
                 {"sku": 7, "fees": [{"type_id": 1, "accrued": {"amount": "-12.55"}}]},
             ]},
         },
-    ], {})
+    ], {"32": "Логистика", "1": "Эквайринг"})
     product = {"sku": 7, "offer_id": "A", "quantity": 1, "price": "900"}
     postings = [
         (number, {"in_process_at": "2026-12-20T10:00:00Z", "order_number": order,
@@ -137,7 +137,10 @@ def test_order_money_joins_accruals_to_posting_lines():
     assert [(row["posting_number"], row["state"], row["total"]) for row in rows] == [
         ("11-22-1", "accrued", 554.0), ("33-44-1", "waiting", None),
     ]
-    assert len(rows[0]["lines"]) == 4
+    assert [(line["label"], line["amount"]) for line in rows[0]["lines"]] == [
+        ("Продали за", 900.0), ("Комиссия Ozon", -220.54),
+        ("Логистика", -112.91), ("Эквайринг", -12.55),
+    ]
 
     fee = {"posting_number": "33-44-1", "sku": 7, "amount": "-5", "label": "Логистика"}
     for status, state in (("delivering", "waiting"), ("cancelled", "debt")):

@@ -5,7 +5,8 @@ from decimal import Decimal
 
 from dz_fastapi.services.ozon_seller import MOSCOW, _amount
 
-SALE = "Стоимость товара"
+# Три строки Ozon про саму продажу: вместе это цена минус комиссия
+SALE = ("Стоимость товара", "Баллы за скидки Ozon", "Комиссия за продажу")
 
 
 def _day(value) -> date | None:
@@ -36,17 +37,30 @@ def order_money(postings, days, start: date, end: date, today: date) -> list[dic
             order_number = payload.get("order_number") or number.rsplit("-", 1)[0]
             found = by_number.pop((number, sku), []) + by_number.pop((order_number, sku), [])
             total = sum((_amount(row["amount"]) for row in found), Decimal(0))
-            if any(row["label"] == SALE for row in found):
-                state = "debt" if total < 0 else "accrued"
+            quantity = int(product.get("quantity") or 0)
+            price = _amount(product.get("price")) * quantity
+            proceeds, costs = Decimal(0), {}
+            for row in found:
+                if row["label"] in SALE:
+                    proceeds += _amount(row["amount"])
+                else:
+                    costs[row["label"]] = costs.get(row["label"], 0) + _amount(row["amount"])
+            sold = proceeds >= Decimal("0.01")
             # пока товар в пути, доставку уже списали, а продажу ещё не начислили
-            elif total < 0 and payload.get("status") in ("cancelled", "delivered"):
+            finished = payload.get("status") in ("cancelled", "delivered")
+            if total < 0 and (sold or finished):
                 state = "debt"
+            elif sold:
+                state = "accrued"
             elif payload.get("status") == "cancelled" or created < today - timedelta(days=45):
                 state = "none"
             else:
                 state = "waiting"
-            quantity = int(product.get("quantity") or 0)
-            price = _amount(product.get("price"))
+            lines = [("Продали за", price), ("Комиссия Ozon", proceeds - price)] if sold else []
+            # возврат денег покупателю сворачивается в ноль и в расклад не идёт
+            if not sold and proceeds:
+                lines.append(("Возврат продажи", proceeds))
+            lines += sorted(costs.items(), key=lambda row: row[1])
             rows.append({
                 "key": f"{number}:{sku}",
                 "posting_number": number,
@@ -54,14 +68,13 @@ def order_money(postings, days, start: date, end: date, today: date) -> list[dic
                 "offer_id": product.get("offer_id"),
                 "name": product.get("name"),
                 "quantity": quantity,
-                "order_amount": float(price * quantity),
+                "order_amount": float(price),
                 "status": payload.get("status"),
                 "state": state,
                 "total": float(total) if found else None,
                 "lines": [
-                    {"date": row["date"], "label": row["label"],
-                     "amount": float(_amount(row["amount"]))}
-                    for row in sorted(found, key=lambda row: (row["date"], row["label"]))
+                    {"label": label, "amount": float(amount)}
+                    for label, amount in lines if amount
                 ],
             })
     return rows
