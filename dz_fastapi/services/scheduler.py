@@ -65,7 +65,7 @@ from dz_fastapi.schemas.partner import (
     ProviderCreate,
     ProviderPriceListConfigCreate,
 )
-from dz_fastapi.services import tiss_orders
+from dz_fastapi.services import supplier_api, tiss_orders
 from dz_fastapi.services.autopurchase import create_autopurchase_run, execute_next_autopurchase_run
 from dz_fastapi.services.crosses import sync_automatic_oem_crosses
 from dz_fastapi.services.customer_orders import (
@@ -2279,6 +2279,7 @@ async def sync_tiss_orders_task(app: FastAPI):
         async with app.state.session_factory() as session:
             try:
                 trace.details["summary"] = await tiss_orders.sync_statuses(session)
+                trace.details["froza_all4car"] = await supplier_api.sync_statuses(session)
             except Exception as error:
                 logger.error("Error syncing TISS orders: %s", error, exc_info=True)
                 trace.details["error"] = str(error)[:2000]

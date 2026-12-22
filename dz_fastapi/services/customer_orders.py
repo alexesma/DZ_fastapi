@@ -93,7 +93,7 @@ from dz_fastapi.models.partner import (
     SupplierReceipt,
     SupplierReceiptItem,
 )
-from dz_fastapi.services import tiss_orders
+from dz_fastapi.services import supplier_api, tiss_orders
 from dz_fastapi.services.credit_control import assert_customer_credit_available
 from dz_fastapi.services.customer_order_identity import (
     canonical_order_number,
@@ -7121,6 +7121,29 @@ async def send_supplier_orders(
                 sent += 1
             except Exception as exc:
                 logger.error("Failed to send supplier order %s to TISS: %s", order.id, exc)
+                order.status = SUPPLIER_ORDER_STATUS.ERROR
+                order.last_send_error = str(exc)[:2000]
+                # Сами не повторяем: без ответа неизвестно, создан ли заказ.
+                order.send_attempts = SUPPLIER_ORDER_MAX_SEND_ATTEMPTS
+                failed += 1
+            continue
+        service = (
+            None if override_email
+            else await supplier_api.service_of(session, order.provider_id)
+        )
+        if service:
+            try:
+                problems = await supplier_api.send_order(session, service, order)
+                order.status = SUPPLIER_ORDER_STATUS.SENT
+                order.sent_at = now_moscow()
+                order.sent_to_stub = False
+                order.send_alerted_at = None
+                order.last_send_error = problems
+                sent += 1
+            except Exception as exc:
+                logger.error(
+                    "Failed to send supplier order %s to %s: %s", order.id, service, exc,
+                )
                 order.status = SUPPLIER_ORDER_STATUS.ERROR
                 order.last_send_error = str(exc)[:2000]
                 # Сами не повторяем: без ответа неизвестно, создан ли заказ.

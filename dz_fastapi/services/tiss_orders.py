@@ -38,24 +38,25 @@ async def handles(session: AsyncSession, provider_id: int) -> bool:
     return bool(row and row.provider_id == provider_id)
 
 
-async def _pick_offer(key: str, setting, item) -> dict:
+def choose_offer(rows: list, item, error=tiss.TissError) -> dict:
     """Предложение на ровно эту деталь: хватает остатка и не дороже заказанного."""
     brand = item.brand_name or ""
     title = f"{brand} {item.oem_number}"
-    rows = await tiss.search_rows(key, setting.contract_id, setting.outlet_id, item.oem_number)
     found = [
         row for row in rows
         if clean(row["oem_number"]) == clean(item.oem_number)
         and clean(row["brand_name"]) == clean(brand)
     ]
     if not found:
-        raise tiss.TissError(f"{title}: нет предложений")
+        raise error(f"{title}: нет предложений")
     found = [
         row for row in found
-        if row["quantity"] >= item.quantity and item.quantity % row["multiplicity"] == 0
+        # остаток None — поставщик его не передаёт
+        if (row["quantity"] is None or row["quantity"] >= item.quantity)
+        and item.quantity % row["multiplicity"] == 0
     ]
     if not found:
-        raise tiss.TissError(f"{title}: не хватает остатка или не та кратность")
+        raise error(f"{title}: не хватает остатка или не та кратность")
     if item.max_delivery_day is not None:
         # заказывали конкретный срок: дешёвое, но более долгое предложение не берём
         found = [
@@ -63,14 +64,19 @@ async def _pick_offer(key: str, setting, item) -> dict:
             if row["delivery_days"] is None or row["delivery_days"] <= item.max_delivery_day
         ]
         if not found:
-            raise tiss.TissError(f"{title}: срок поставки увеличился")
+            raise error(f"{title}: срок поставки увеличился")
     if item.price is not None:
         cheap = [row for row in found if row["price"] <= float(item.price)]
         if not cheap:
             price = min(row["price"] for row in found)
-            raise tiss.TissError(f"{title}: подорожало до {price}")
+            raise error(f"{title}: подорожало до {price}")
         found = cheap
     return min(found, key=lambda row: (row["price"], row["delivery_days"] or 0))
+
+
+async def _pick_offer(key: str, setting, item) -> dict:
+    rows = await tiss.search_rows(key, setting.contract_id, setting.outlet_id, item.oem_number)
+    return choose_offer(rows, item)
 
 
 async def send_order(session: AsyncSession, order: SupplierOrder) -> None:
