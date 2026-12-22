@@ -12,7 +12,7 @@ from sqlalchemy.orm import selectinload
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.partner import SUPPLIER_ORDER_STATUS, SupplierOrder
 from dz_fastapi.models.settings import ApiServiceSetting
-from dz_fastapi.services import all4car, froza, tiss
+from dz_fastapi.services import all4car, forum_auto, froza, tiss
 from dz_fastapi.services.order_status_mapping import normalize_external_status_text
 from dz_fastapi.services.supplier_order_state import set_supplier_item_decision
 from dz_fastapi.services.supplier_soap import SupplierApiError
@@ -20,7 +20,7 @@ from dz_fastapi.services.tiss_orders import choose_offer
 
 logger = logging.getLogger("dz_fastapi")
 
-CLIENTS = {"froza": froza, "all4car": all4car}
+CLIENTS = {"froza": froza, "all4car": all4car, "forum_auto": forum_auto}
 TRACKING_PERIOD = timedelta(days=60)
 FINISHED = "выполнен"
 
@@ -77,10 +77,11 @@ async def send_order(session: AsyncSession, service: str, order: SupplierOrder) 
         offers = await client.search_rows(creds, item.oem_number)
         offer = choose_offer(offers, item, SupplierApiError)
         lines.append((f"DZ{item.id}", item, offer))
-    failed = await client.place(creds, lines)
+    failed, numbers = await client.place(creds, lines)
     if len(failed) == len(lines):
         raise SupplierApiError(f"{client.TITLE}: " + "; ".join(failed.values()))
-    order.external_request_id = f"DZ{order.id}"
+    # после двоеточия — номера заказов поставщика, по ним ищутся завершённые
+    order.external_request_id = f"DZ{order.id}:{','.join(numbers)}"[:64].rstrip(":,")
     problems = []
     for reference, item, _ in lines:
         if reference in failed:
@@ -147,6 +148,10 @@ async def sync_statuses(session: AsyncSession) -> dict:
             records = await client.tracked_rows(
                 creds,
                 [f"DZ{item.id}" for order in orders for item in order.items],
+                [
+                    did for order in orders
+                    for did in order.external_request_id.partition(":")[2].split(",") if did
+                ],
                 min(order.sent_at for order in orders).date(),
             )
         except SupplierApiError as error:

@@ -51,11 +51,12 @@ async def search_rows(creds: dict, oem: str) -> list:
     return rows
 
 
-async def place(creds: dict, lines: list) -> dict:
+async def place(creds: dict, lines: list) -> tuple[dict, list]:
     """Положить в корзину все строки и отправить в заказ.
 
     lines: [(наш reference, строка заказа, предложение)].
-    Возвращает {reference: текст ошибки} по строкам, не попавшим в заказ.
+    Возвращает {reference: текст ошибки} по строкам, не попавшим в заказ,
+    и номера заказов поставщика (Froza их здесь не сообщает).
     """
     positions = [("ToBasket", [
         ("make_logo", offer["ref"]["make"]),
@@ -93,7 +94,7 @@ async def place(creds: dict, lines: list) -> dict:
         ok = (answer.findtext(".//ok") or "").strip().lower()
         if ok in ("", "0", "false"):
             failed[reference] = "осталась в корзине Froza, в заказ не ушла"
-    return failed
+    return failed, []
 
 
 async def order_rows(creds: dict, date_from: date) -> list:
@@ -129,7 +130,7 @@ async def orders(creds: dict, days: int) -> list:
     return await order_rows(creds, date.today() - timedelta(days=days))
 
 
-async def tracked_rows(creds: dict, references: list, date_from: date) -> list:
+async def tracked_rows(creds: dict, references: list, numbers: list, date_from: date) -> list:
     return await order_rows(creds, date_from)
 
 

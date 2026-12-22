@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from dz_fastapi.models.partner import SupplierOrder, SupplierOrderItem
-from dz_fastapi.services import all4car, froza, supplier_api
+from dz_fastapi.services import all4car, forum_auto, froza, supplier_api
 from dz_fastapi.services.customer_orders import send_supplier_orders
 from dz_fastapi.services.supplier_soap import SupplierApiError
 
@@ -135,7 +135,7 @@ async def test_all4car_orders_only_our_basket_lines(soap):
     answers["AppendToBasket2026"] = f'<orderBasket xmlns="">{basket}</orderBasket>'
     answers["BasketToOrder"] = '<orderBasket xmlns=""/>'
     item = SupplierOrderItem(oem_number="12371", quantity=1, price=100)
-    assert await all4car.place(CREDS, [("DZ1", item, rows[0])]) == {}
+    assert await all4car.place(CREDS, [("DZ1", item, rows[0])]) == ({}, [])
     sent = requests[-1][1]
     assert "DZ1" in sent and "чужая" not in sent and re.search(r'checked="ok"', sent)
 
@@ -178,3 +178,79 @@ async def test_all4car_order_history_is_read(soap):
     )
     assert first["confirmed"] is None and not first["final"]
     assert second["confirmed"] == 0 and second["final"]
+
+
+async def test_refused_access_is_not_read_as_empty_answer(monkeypatch):
+    original = httpx.AsyncClient
+    page = '<!DOCTYPE html><html><body><h1>Forbidden</h1></body></html>'
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+        transport=httpx.MockTransport(lambda request: httpx.Response(403, text=page)), **kwargs,
+    ))
+    with pytest.raises(SupplierApiError, match="403"):
+        await froza.check(CREDS)
+
+
+@pytest.fixture
+def forum(monkeypatch):
+    original = httpx.AsyncClient
+    answers, requests = {}, []
+
+    def send(request):
+        method = request.url.path.rsplit("/", 1)[-1]
+        params = dict(request.url.params)
+        requests.append((method, params))
+        answer = answers[method]
+        return httpx.Response(200, json=answer(params) if callable(answer) else answer)
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(send), **kwargs),
+    )
+    return answers, requests
+
+
+async def test_forum_auto_errors_are_readable_and_password_is_not_logged(forum, caplog):
+    answers, _ = forum
+    answers["clientInfo"] = {"errors": {"FaultCode": 10, "FaultString": "Неверный пароль"}}
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(SupplierApiError, match="Неверный пароль"):
+            await forum_auto.check({"login": "u", "password": "secret-pass"})
+    assert "secret-pass" not in caplog.text
+    answers["listGoods"] = {"errors": {"FaultCode": 27, "FaultString": "Товары не найдены"}}
+    assert await forum_auto.search_rows(CREDS, "OC47") == []
+
+
+async def test_order_goes_to_forum_auto_and_issued_order_is_found(
+    forum, test_session, created_providers,
+):
+    answers, requests = forum
+    provider = created_providers[0]
+    answers["clientInfo"] = []
+    await supplier_api.save_credentials(test_session, "forum_auto", "u", "p")
+    (await supplier_api.get_setting(test_session, "forum_auto")).provider_id = provider.id
+    order = SupplierOrder(provider_id=provider.id, source_type="SEARCH_OFFERS")
+    order.items = [SupplierOrderItem(oem_number="OC47", brand_name="Knecht", quantity=2, price=200)]
+    test_session.add(order)
+    await test_session.commit()
+    item_id = order.items[0].id
+    answers["listGoods"] = [{
+        "gid": "143431W20", "brand": "KNECHT", "art": "OC47", "price": "194.04",
+        "num": 30, "kr": 1, "d_deliv": 1, "whse": "MSK",
+    }]
+    answers["addGoodsToOrder"] = {"did": 7078605, "statusId": 10, "arTovs": []}
+
+    assert (await send_supplier_orders(test_session, [order.id]))["sent"] == 1
+    assert order.external_request_id == f"DZ{order.id}:7078605"
+    added = [params for method, params in requests if method == "addGoodsToOrder"]
+    assert [(row["tid"], row["num"], row["eid"]) for row in added] == [
+        ("143431W20", "2", str(item_id)),
+    ]
+
+    issued = [{
+        "did": 7078605, "statusId": 100, "status": "Выдан",
+        "arTovs": [{"eid": item_id, "k1": 2, "k3": 2, "price": 194.04}],
+    }]
+    answers["listOrders"] = lambda params: issued if params["did"] == "7078605" else []
+    assert await supplier_api.sync_statuses(test_session) == {"checked": 1, "errors": 0}
+    assert order.items[0].confirmed_quantity == 2
+    assert order.response_status_raw == "Forum-Auto: выполнен"

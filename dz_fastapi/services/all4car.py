@@ -78,7 +78,7 @@ async def search_rows(creds: dict, oem: str) -> list:
     return rows
 
 
-async def place(creds: dict, lines: list) -> dict:
+async def place(creds: dict, lines: list) -> tuple[dict, list]:
     """Добавить строки в корзину и оформить в заказ только их.
 
     Корзина на сайте общая: чужие позиции в ней не трогаем и не заказываем.
@@ -126,7 +126,7 @@ async def place(creds: dict, lines: list) -> dict:
         reason = (part.get("checked") or "").strip()
         if reference in references and reason.lower() != "ok":
             failed[reference] = f"не прошла в заказ: {reason or 'осталась в корзине'}"
-    return failed
+    return failed, []
 
 
 def _order_row(order, reference: str | None) -> dict:
@@ -163,7 +163,7 @@ async def orders(creds: dict, days: int) -> list:
     return [_order_row(order, None) for order in result.iter("order")]
 
 
-async def tracked_rows(creds: dict, references: list, date_from: date) -> list:
+async def tracked_rows(creds: dict, references: list, numbers: list, date_from: date) -> list:
     rows = []
     for reference in references:
         result = await _call(SEARCH_URL, "SearchOrdersByRef", [
