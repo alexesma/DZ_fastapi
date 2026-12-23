@@ -1,0 +1,84 @@
+import pytest
+
+from dz_fastapi.core.time import now_moscow
+from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus, SyncStatus
+from dz_fastapi.models.one_c import OneCExchangeEvent
+from dz_fastapi.services import one_c_enterprise_dispatch as dispatch
+from dz_fastapi.services import one_c_odata_write as writer
+from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
+
+TOKEN = "test-token-" * 4
+
+
+@pytest.mark.asyncio
+async def test_unf_number_from_odata_write_is_assigned_to_shipment(
+    async_client, test_session, created_customers, monkeypatch
+):
+    monkeypatch.setenv("ONE_C_ODATA_BRIDGE_TOKEN", TOKEN)
+    shipment = ShipmentDocument(
+        doc_number=None, doc_date=now_moscow(), status=ShipmentDocumentStatus.POSTED,
+        customer_id=created_customers[0].id, sync_status=SyncStatus.PENDING,
+        posted_at=now_moscow(),
+    )
+    test_session.add(shipment)
+    await test_session.flush()
+    event = OneCExchangeEvent(
+        entity_type="shipment", entity_id=shipment.id, event_type="posted",
+        idempotency_key="write:test",
+        payload={"document_id": shipment.id, "unf_numbering": True,
+                 "document_date": "2026-12-23", "customer": {
+                     "_odata_ref": "party", "one_c_contract": {"guid": "contract"}},
+                 "_odata_organization_ref": "org", "items": [{
+                     "physical": {"_odata_ref": "product"}, "quantity": 2,
+                     "price": 61, "vat_rate": 22}]},
+    )
+    ordinary = OneCExchangeEvent(
+        entity_type="shipment", entity_id=shipment.id + 1000, event_type="posted",
+        idempotency_key="write:ordinary", payload={"document_id": shipment.id + 1000},
+    )
+    test_session.add_all([event, ordinary])
+    await test_session.commit()
+
+    async def same(session, value, *args, **kwargs):
+        return value
+
+    async def current(session, row, **kwargs):
+        return dict(row.payload)
+
+    async def company(*args):
+        return {}
+
+    async def company_id(*args):
+        return None
+
+    async def warehouse(*args):
+        return "warehouse"
+
+    monkeypatch.setattr(dispatch, "_company", company)
+    monkeypatch.setattr(dispatch, "event_company_id", company_id)
+    monkeypatch.setattr(dispatch, "_current_payload", current)
+    monkeypatch.setattr(writer, "resolve_payload_catalogs", same)
+    monkeypatch.setattr(writer, "check_payload", lambda *args: [])
+    monkeypatch.setattr(writer, "_warehouse_ref", warehouse)
+
+    ordinary_ids = (await test_session.scalars(
+        writer.select(OneCExchangeEvent.id).where(~writer.odata_write_filter())
+    )).all()
+    assert ordinary_ids == [ordinary.id]
+
+    headers = {"X-One-C-Bridge-Token": TOKEN}
+    path = "/1c/odata-bridge"
+    [job] = (await async_client.get(f"{path}/write-jobs", headers=headers)).json()["items"]
+    ref = event_document_ref("shipment", shipment.id, event.payload)
+    assert job["ref"] == ref and job["lines"][0]["amount"] == 122
+    result = {"event_id": event.id, "ref": ref, "number": "НФНФ-000004",
+              "date": "2026-12-23T12:00:00", "posted": True}
+    response = await async_client.post(f"{path}/write-result", headers=headers, json=result)
+    assert response.json() == {"applied": True}
+    await test_session.refresh(shipment)
+    await test_session.refresh(event)
+    assert shipment.doc_number == "НФНФ-000004"
+    assert shipment.number_assigned_at is not None
+    assert event.ed_message_no == 0 and event.ed_unf_posted is True
+    again = await async_client.post(f"{path}/write-result", headers=headers, json=result)
+    assert again.json() == {"applied": False}

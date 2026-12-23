@@ -61,6 +61,7 @@ from dz_fastapi.services.one_c_odata_reconcile import (
     expected_from_objects,
     resolve_payload_catalogs,
 )
+from dz_fastapi.services.one_c_odata_write import odata_write_filter
 from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
 from dz_fastapi.services.one_c_outbox import (
     ENTITY_CUSTOMER_ORDER,
@@ -1061,6 +1062,7 @@ async def dispatch_next(
                     OneCExchangeEvent.ed_last_error.is_(None),
                     OneCExchangeEvent.ed_excluded_at.is_(None),
                     or_(OneCExchangeEvent.event_type != EVENT_POSTED, ~waiting_for_production),
+                    ~odata_write_filter(),
                 )
                 .order_by(
                     accounting_priority,

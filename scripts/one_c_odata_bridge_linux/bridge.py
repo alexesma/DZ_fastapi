@@ -41,6 +41,13 @@ class AuthenticationError(RuntimeError):
     """Stop a cycle immediately to avoid locking an integration account."""
 
 
+def odata_error(exc):
+    try:
+        return json.load(exc)["odata.error"]["message"]["value"][:1500]
+    except (ValueError, KeyError, TypeError, OSError):
+        return f"HTTP {exc.code}"
+
+
 class Bridge:
     def __init__(self, credentials, state_dir, vpn_ready):
         self.state_dir = Path(state_dir)
@@ -102,6 +109,105 @@ class Bridge:
         if str(UUID(row["Ref_Key"])) != ref:
             raise ValueError("Unexpected document GUID")
         return row
+
+    def write_documents(self):
+        """Create queued invoices in UNF and report the numbers UNF assigned."""
+        for job in self.api("write-jobs")["items"]:
+            try:
+                result = self.create_shipment(job)
+            except HTTPError as exc:
+                result = {"error": "1С отклонила запись: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("write-result", body={"event_id": job["event_id"], **result})
+            LOG.info("Write job %s: number=%s posted=%s", job["event_id"],
+                     result.get("number"), result.get("posted", False))
+
+    def send(self, path, body=None):
+        url = UNF + quote(path, safe="/(),'?=&$") + ("&" if "?" in path else "?") \
+            + "%24format=json"
+        if not self.vpn_ready():
+            raise ConnectionError("Rarus VPN route is unavailable")
+        payload = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
+        req = Request(url, data=payload, method="POST", headers={
+            **self.odata_headers, "Content-Type": "application/json",
+            "Accept": "application/json",
+        })
+        try:
+            with self.opener.open(req, timeout=40) as response:
+                return response.read()
+        except HTTPError as exc:
+            if exc.code in AUTH_FAILURES:
+                raise AuthenticationError(f"UNF OData rejected authorization ({exc.code})") \
+                    from None
+            raise
+
+    def create_shipment(self, job):
+        collection = "Document_РасходнаяНакладная"
+        ref = str(UUID(job["ref"]))
+        # A repeated job must find the document it already created, not add another.
+        row = self.document(collection, ref)
+        if row is None:
+            self.send(collection, self.shipment_body(job, ref))
+            row = self.document(collection, ref)
+        if row is None:
+            raise ValueError("1С не вернула созданный документ")
+        error = None
+        if not row["Posted"]:
+            try:
+                self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
+            except HTTPError as exc:
+                error = odata_error(exc)
+            row = self.document(collection, ref)
+        return {"ref": ref, "number": row["Number"], "date": row["Date"],
+                "posted": row["Posted"], "error": error}
+
+    def shipment_body(self, job, ref):
+        """Copy organisation-wide defaults from the latest posted UNF sale."""
+        rows = self.request(UNF, quote("Document_РасходнаяНакладная"), self.odata_headers, {
+            "$filter": "Posted eq true and ВидОперации eq 'ПродажаПокупателю' and "
+                       f"Организация_Key eq guid'{UUID(job['organization'])}'",
+            "$orderby": "Date desc", "$top": 1, "$format": "json",
+        })["value"]
+        if not rows or not rows[0].get("Запасы"):
+            raise ValueError("В УНФ нет проведённой продажи-образца для этой организации")
+        sample, sample_line = rows[0], rows[0]["Запасы"][0]
+        rates = self.odata("Catalog_СтавкиНДС")
+        lines, total = [], 0
+        for number, line in enumerate(job["lines"], start=1):
+            rate = line["vat_rate"]
+            found = [
+                item for item in rates
+                if not item["DeletionMark"] and not item["Расчетная"]
+                and item["НеОблагается"] is (rate is None)
+                and (rate is None or float(item["Ставка"]) == rate)
+            ]
+            if len(found) != 1:
+                raise ValueError(f"Ставка НДС {rate} не найдена в УНФ однозначно")
+            vat = 0 if rate is None else round(line["amount"] * rate / (100 + rate), 2)
+            total += line["amount"]
+            lines.append({
+                "LineNumber": str(number), "КлючСвязи": str(number),
+                "Номенклатура_Key": line["product"], "Количество": line["quantity"],
+                "ЕдиницаИзмерения": sample_line["ЕдиницаИзмерения"],
+                "ЕдиницаИзмерения_Type": sample_line["ЕдиницаИзмерения_Type"],
+                "Цена": line["price"], "Сумма": line["amount"], "СуммаНДС": vat,
+                "Всего": line["amount"], "СтавкаНДС_Key": found[0]["Ref_Key"],
+                "СтруктурнаяЕдиница_Key": job["warehouse"],
+            })
+        defaults = {key: sample[key] for key in (
+            "ВалютаДокумента_Key", "ВидЦен_Key", "Подразделение_Key",
+            "ХозяйственнаяОперация_Key", "Ответственный_Key", "НалогообложениеНДС",
+            "Кратность", "Курс", "НДСВключатьВСтоимость", "ПоложениеСклада",
+            "ПоложениеЗаказаПокупателя", "СпособЗачетаПредоплаты",
+        ) if key in sample}
+        return {
+            **defaults, "Ref_Key": ref, "Date": job["date"],
+            "ВидОперации": "ПродажаПокупателю", "Организация_Key": job["organization"],
+            "Контрагент_Key": job["counterparty"], "Договор_Key": job["contract"],
+            "СтруктурнаяЕдиница_Key": job["warehouse"], "СуммаВключаетНДС": True,
+            "СуммаДокумента": round(total, 2), "Комментарий": job["comment"], "Запасы": lines,
+        }
 
     def catalog_page(self, job):
         collection, fields = CATALOGS[job["kind"]]

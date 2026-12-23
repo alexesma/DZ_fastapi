@@ -64,3 +64,38 @@ def test_history_cursor_does_not_skip_unprocessed_jobs(bridge):
                                          {"applied": 1, "processed": 1}])
     bridge.reconcile_pages(float("inf"))
     assert (bridge.state_dir / "cursor.txt").read_text() == "21"
+
+
+def test_repeated_write_job_posts_existing_document_without_duplicate(bridge):
+    ref = str(uuid4())
+    row = {"Ref_Key": ref, "Number": "НФНФ-000004", "Date": "2026-12-23T12:00:00",
+           "Posted": False}
+    bridge.document = Mock(side_effect=lambda *_: dict(row))
+    bridge.send = Mock(side_effect=lambda *_: row.update(Posted=True))
+    bridge.shipment_body = Mock()
+    result = bridge.create_shipment({"ref": ref})
+    assert result["number"] == "НФНФ-000004" and result["posted"] is True
+    bridge.shipment_body.assert_not_called()
+    assert bridge.send.call_count == 1
+    assert "/Post" in bridge.send.call_args.args[0]
+
+
+def test_new_document_body_uses_job_refs_and_computes_vat(bridge):
+    ref, org = str(uuid4()), str(uuid4())
+    sample = {"ВалютаДокумента_Key": "cur", "Запасы": [
+        {"ЕдиницаИзмерения": "unit", "ЕдиницаИзмерения_Type": "type"},
+    ]}
+    bridge.request = Mock(return_value={"value": [sample]})
+    bridge.odata = Mock(return_value=[{
+        "Ref_Key": "vat22", "DeletionMark": False, "Расчетная": False,
+        "НеОблагается": False, "Ставка": 22,
+    }])
+    body = bridge.shipment_body({
+        "organization": org, "counterparty": "party", "contract": "contract",
+        "warehouse": "wh", "date": "2026-12-23T12:00:00", "comment": "DragonZap: 1",
+        "lines": [{"product": "p", "quantity": 2, "price": 61, "amount": 122, "vat_rate": 22}],
+    }, ref)
+    assert body["Ref_Key"] == ref and "Number" not in body
+    assert body["СуммаДокумента"] == 122
+    assert body["Запасы"][0]["СуммаНДС"] == 22
+    assert body["Запасы"][0]["СтавкаНДС_Key"] == "vat22"

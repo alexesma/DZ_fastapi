@@ -52,6 +52,7 @@ from dz_fastapi.services.one_c_odata_reconcile import (
     resolve_sent_reference_aliases,
     store_catalog_page,
 )
+from dz_fastapi.services.one_c_odata_write import apply_write_result, write_jobs
 from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER, record_relay_heartbeat
 
 router = APIRouter(prefix="/odata-bridge", tags=["1c"])
@@ -534,3 +535,31 @@ async def auto_import_unf_documents(session: AsyncSession = Depends(get_session)
     result = await import_ready_documents(session)
     await session.commit()
     return result
+
+
+@router.get("/write-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_write_jobs(session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    jobs = await write_jobs(session)
+    await session.commit()
+    return {"items": jobs}
+
+
+class WriteResult(BaseModel):
+    event_id: int = Field(gt=0)
+    ref: UUID | None = None
+    number: str | None = Field(default=None, max_length=50)
+    date: str | None = Field(default=None, max_length=40)
+    posted: StrictBool = False
+    error: str | None = Field(default=None, max_length=2000)
+
+
+@router.post("/write-result", dependencies=[Depends(require_bridge_token)])
+async def receive_write_result(body: WriteResult, session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    applied = await apply_write_result(
+        session, event_id=body.event_id, ref=str(body.ref) if body.ref else None,
+        number=body.number, date=body.date, posted=body.posted, error=body.error,
+    )
+    await session.commit()
+    return {"applied": applied}
