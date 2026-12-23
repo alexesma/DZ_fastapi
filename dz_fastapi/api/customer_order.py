@@ -134,6 +134,7 @@ from dz_fastapi.services.marking_receipt_check import (
 )
 from dz_fastapi.services.notifications import create_notification
 from dz_fastapi.services.one_c_opening_balance import MAIN_WAREHOUSE_NAME
+from dz_fastapi.services.one_c_receipt_state import receipt_one_c_states
 from dz_fastapi.services.stock_order_packages import (
     create_stock_order_package,
     delete_stock_order_package,
@@ -2496,8 +2497,11 @@ async def list_supplier_receipts_endpoint(
         limit=limit,
     )
     await check_receipts_marking_local(session, receipts)
+    one_c = await receipt_one_c_states(session, receipts)
     return [
-        SupplierReceiptResponse.model_validate(serialize_supplier_receipt(receipt))
+        SupplierReceiptResponse.model_validate(
+            {**serialize_supplier_receipt(receipt), "one_c": one_c.get(receipt.id)}
+        )
         for receipt in receipts
     ]
 

@@ -953,6 +953,8 @@ class SupplierReceiptResponse(BaseModel):
     marking_error_count: int = 0
     marking_warning_count: int = 0
     marking_gis_checked: bool = False
+    # Что стало с документом в 1С; заполняется только в списке.
+    one_c: Optional[dict] = None
     items: List[SupplierReceiptItemResponse] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)

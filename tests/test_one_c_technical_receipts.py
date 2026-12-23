@@ -8,6 +8,7 @@ from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
 from dz_fastapi.services import one_c_enterprise_dispatch as dispatch
 from dz_fastapi.services import one_c_technical_receipts as technical
 from dz_fastapi.services.one_c_enterprise_data_export import preview_outbox_event
+from dz_fastapi.services.one_c_receipt_state import receipt_one_c_states
 
 
 async def make_receipt(session, provider, part, quantity=2):
@@ -89,3 +90,19 @@ async def test_technical_receipt_is_serialized_as_stock_receipt(
     ).decode()
     assert "ОприходованиеТоваров" in body
     assert "без документов" in body
+
+
+async def test_receipt_list_shows_state_in_one_c(
+    test_session, created_providers, created_autopart
+):
+    receipt = await make_receipt(test_session, created_providers[0], created_autopart)
+    assert await receipt_one_c_states(test_session, [receipt]) == {}
+    await technical.sync_technical_receipts(test_session)
+    states = await receipt_one_c_states(test_session, [receipt])
+    assert states[receipt.id]["state"] == "queued"
+    [event] = await events(test_session)
+    mark_sent(event)
+    event.ed_unf_number, event.ed_unf_posted = "DZ900000001", True
+    await test_session.flush()
+    states = await receipt_one_c_states(test_session, [receipt])
+    assert states[receipt.id] == {"state": "posted", "number": "DZ900000001", "error": None}
