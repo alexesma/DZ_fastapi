@@ -96,7 +96,7 @@ async def test_manual_stock_receipt_send_checks_source_and_tracks_transport(
     await test_session.commit()
     sent = []
 
-    async def company(_session):
+    async def company(_session, _event):
         return {"short_name": "Тест"}
 
     def transport(objects, **kwargs):
@@ -292,7 +292,7 @@ async def test_manual_enterprise_send_keeps_receipt_repair_when_transport_is_bus
     await test_session.commit()
     prepared = await enterprise_data_prepare_receipt(receipt.id, test_session, None)
 
-    async def company(_session):
+    async def company(_session, _event):
         return {"short_name": "ДЗ"}
 
     def busy_transport(*_args, **_kwargs):
