@@ -403,6 +403,21 @@ async def enterprise_data_foreign_document_reviewed(
     return {"id": document_id, "reviewed": True}
 
 
+@router.get("/control", summary="Контроль обмена с 1С: что требует внимания")
+async def one_c_control(
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_control import control_summary
+    from dz_fastapi.services.one_c_exchange_health import exchange_health
+
+    transport = await asyncio.to_thread(get_enterprise_data_status)
+    return {
+        **await control_summary(session),
+        "health": await exchange_health(session, transport),
+    }
+
+
 @router.get("/enterprise-data/auto", summary="Автоотправка EnterpriseData")
 async def enterprise_data_auto_status(
     session: AsyncSession = Depends(get_session),
