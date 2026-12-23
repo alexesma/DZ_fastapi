@@ -5255,7 +5255,12 @@ async def select_customer_order_pricelist(
     if order is None:
         raise LookupError("Заказ не найден")
     routing = (order.external_payload or {}).get("pricelist_routing") or {}
-    is_partssoft = str(order.external_source or "").upper() == "PARTS_SOFT"
+    # A failed email order stays an email order even after it is linked to the
+    # site: only site orders themselves wait for the choice as NEW or PROCESSED.
+    is_partssoft = (
+        str(order.external_source or "").upper() == "PARTS_SOFT"
+        and order.status != CUSTOMER_ORDER_STATUS.ERROR
+    )
     allowed_status = (
         order.status in (CUSTOMER_ORDER_STATUS.NEW, CUSTOMER_ORDER_STATUS.PROCESSED)
         if is_partssoft

@@ -474,6 +474,10 @@ async def test_mail_import_routes_before_processing_and_blocks_retry(
         response = await async_client.get(f"/customer-orders/{order.id}")
         assert response.status_code == 200, response.text
         assert response.json()["pricelist_routing"]["candidates"][0]["rejected_pct"] == 10
+        # linking the failed email order to the site keeps the choice available
+        order.external_source = "PARTS_SOFT"
+        order.external_order_id = "222138"
+        await test_session.commit()
         response = await async_client.post(
             f"/customer-orders/{order.id}/pricelist-routing",
             json={"order_config_id": configs[1].id},

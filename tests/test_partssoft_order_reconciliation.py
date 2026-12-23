@@ -481,6 +481,63 @@ async def test_sync_links_partssoft_identity_to_existing_email_order(
 
 
 @pytest.mark.asyncio
+async def test_sync_keeps_failed_email_order_waiting_for_pricelist_choice(
+    test_session,
+    created_customers,
+    monkeypatch,
+):
+    customer = created_customers[0]
+    routing = {"basis": "review_required", "candidates": []}
+    local_order = CustomerOrder(
+        customer_id=customer.id,
+        status=CUSTOMER_ORDER_STATUS.ERROR,
+        order_number="WEB-9004",
+        order_date=service._parse_datetime("2026-09-09T10:15:00+03:00").date(),
+        source_email="orders@example.com",
+        file_hash="e" * 64,
+        external_payload={"pricelist_routing": routing},
+    )
+    test_session.add(local_order)
+    await test_session.commit()
+
+    remote_order = {
+        "id": 9004,
+        "created_at": "2026-09-09T10:15:00+03:00",
+        "load_order_client_number": "WEB-9004",
+        "customer_id": 704,
+        "customer": {"id": 704, "compile_name": "Клиент"},
+        "order_items": [
+            {"id": 8004, "oem": "ABC-123", "make_name": "HAVAL", "qnt": 2, "cost": "10"}
+        ],
+    }
+
+    async def fake_fetch_orders(_days, *, region_id=None):
+        created = service._parse_datetime(remote_order["created_at"])
+        return created, created, [remote_order]
+
+    async def fake_resolve_customer(_session, _remote_order):
+        return customer, "linked"
+
+    monkeypatch.setattr(service, "_fetch_orders", fake_fetch_orders)
+    monkeypatch.setattr(service, "_resolve_sync_customer", fake_resolve_customer)
+    monkeypatch.setattr(service, "PARTSSOFT_API_AUTO_ORDER_ENABLED", False)
+
+    result = await service.sync_partssoft_orders(test_session)
+
+    assert result["counts"] == {"linked_existing_order": 1}
+    await test_session.refresh(local_order)
+    assert local_order.external_order_id == "9004"
+    assert local_order.status == CUSTOMER_ORDER_STATUS.ERROR
+    assert local_order.processing_state == "LOCAL_PENDING"
+    assert local_order.external_payload["pricelist_routing"] == routing
+    assert not (
+        await test_session.scalars(
+            select(CustomerOrderItem).where(CustomerOrderItem.order_id == local_order.id)
+        )
+    ).all()
+
+
+@pytest.mark.asyncio
 async def test_sync_matches_email_order_with_shortened_display_number(
     test_session,
     created_customers,

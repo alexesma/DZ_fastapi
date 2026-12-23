@@ -294,6 +294,36 @@ def _match_local_order_decision(
     )
 
 
+def _attach_remote_order(
+    order: CustomerOrder,
+    external_order_id: str,
+    remote_order: dict[str, Any],
+    basis: str,
+) -> bool:
+    """Link a locally received order to its Parts-Soft order.
+
+    Returns True for an email order that failed before any row was processed:
+    it stays in the email flow (file, pricelist choice, retry), so the caller
+    must not fill it with site rows.
+    """
+    unprocessed = order.status == CUSTOMER_ORDER_STATUS.ERROR and not order.items
+    routing = (order.external_payload or {}).get("pricelist_routing")
+    order.external_source = PARTS_SOFT_SOURCE
+    order.external_order_id = external_order_id
+    order.external_payload = (
+        {**remote_order, "pricelist_routing": routing} if routing else remote_order
+    )
+    order.identity_match_basis = basis
+    if not order.processing_owner:
+        order.processing_owner = "LOCAL"
+        order.processing_state = (
+            "LOCAL_PENDING"
+            if unprocessed or order.status == CUSTOMER_ORDER_STATUS.NEW
+            else "LOCAL_PROCESSED"
+        )
+    return unprocessed
+
+
 async def _auto_process_partssoft_orders(
     session: AsyncSession,
 ) -> Counter[str]:
@@ -387,17 +417,9 @@ async def _link_cached_partssoft_order_duplicates(
         matching_order = match_decision.order if match_decision is not None else None
         if matching_order is None:
             continue
-        matching_order.external_source = PARTS_SOFT_SOURCE
-        matching_order.external_order_id = external_order_id
-        matching_order.external_payload = remote_order
-        matching_order.identity_match_basis = match_decision.basis
-        if not matching_order.processing_owner:
-            matching_order.processing_owner = "LOCAL"
-            matching_order.processing_state = (
-                "LOCAL_PROCESSED"
-                if matching_order.status != CUSTOMER_ORDER_STATUS.NEW
-                else "LOCAL_PENDING"
-            )
+        _attach_remote_order(
+            matching_order, external_order_id, remote_order, match_decision.basis,
+        )
         session.add(matching_order)
         try:
             await session.commit()
@@ -1868,19 +1890,11 @@ async def sync_partssoft_orders(
         )
         matching_order = match_decision.order if match_decision is not None else None
         if matching_order is not None:
-            matching_order.external_source = PARTS_SOFT_SOURCE
-            matching_order.external_order_id = external_order_id
-            matching_order.external_payload = remote_order
-            matching_order.identity_match_basis = match_decision.basis
-            if not matching_order.processing_owner:
-                matching_order.processing_owner = "LOCAL"
-                matching_order.processing_state = (
-                    "LOCAL_PROCESSED"
-                    if matching_order.status != CUSTOMER_ORDER_STATUS.NEW
-                    else "LOCAL_PENDING"
-                )
+            unprocessed = _attach_remote_order(
+                matching_order, external_order_id, remote_order, match_decision.basis,
+            )
             session.add(matching_order)
-            if not matching_order.items:
+            if not matching_order.items and not unprocessed:
                 recovered_items = [
                     parsed
                     for index, item in enumerate(remote_order.get("order_items") or [], start=1)
