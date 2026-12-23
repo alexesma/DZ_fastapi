@@ -4,6 +4,8 @@ services:
     container_name: dz_onec_odata
     init: true
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:18081:8080"
     cap_add:
       - NET_ADMIN
     devices:
@@ -26,5 +28,18 @@ services:
       options:
         max-size: 5m
         max-file: '3'
+  workspace-proxy:
+    image: nginx:stable-alpine
+    container_name: dz_onec_workspace_proxy
+    network_mode: "service:odata"
+    depends_on:
+      odata:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+    volumes:
+      - ./vpn-proxy.conf:/etc/nginx/conf.d/default.conf:ro
+    mem_limit: 64m
+    cpus: 0.25
 volumes:
   bridge_state:

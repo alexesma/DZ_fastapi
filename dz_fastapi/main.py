@@ -33,6 +33,7 @@ from dz_fastapi.api.inbox_email import router as inbox_router
 from dz_fastapi.api.inventory import router as inventory_router
 from dz_fastapi.api.notifications import router as notifications_router
 from dz_fastapi.api.one_c import router as one_c_router
+from dz_fastapi.api.one_c_workspace import router as one_c_workspace_router
 from dz_fastapi.api.order import router as order_router
 from dz_fastapi.api.order_status_mapping import router as order_status_mapping_router
 from dz_fastapi.api.ozon import router as ozon_router
@@ -233,6 +234,7 @@ app.include_router(diadoc_router, dependencies=AUTH_REQUIRED)
 app.include_router(diadoc_etrn_router, dependencies=AUTH_REQUIRED)
 app.include_router(trips_router, dependencies=AUTH_REQUIRED)
 app.include_router(one_c_router)
+app.include_router(one_c_workspace_router)
 app.include_router(reclamation_router)
 app.include_router(email_outbox_router)
 app.include_router(email_log_router)

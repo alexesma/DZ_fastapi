@@ -1,7 +1,7 @@
 import logging
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.api.deps import get_current_user, require_admin
@@ -74,7 +74,13 @@ async def login(
 
 
 @router.post("/auth/logout")
-async def logout(response: Response):
+async def logout(
+    response: Response, request: Request, session: AsyncSession = Depends(get_session),
+):
+    from dz_fastapi.services.one_c_workspace import revoke_login_workspaces
+
+    await revoke_login_workspaces(session, request.cookies.get(settings.auth_cookie_name))
+    await session.commit()
     _clear_auth_cookie(response)
     return {"result": "ok"}
 

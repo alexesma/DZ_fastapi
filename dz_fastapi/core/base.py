@@ -102,6 +102,7 @@ from dz_fastapi.models.one_c import (  # noqa
     OneCExchangeBatchItem,
     OneCExchangeEvent,
 )
+from dz_fastapi.models.one_c_workspace import OneCWorkspaceSession  # noqa
 from dz_fastapi.models.order_status_mapping import ExternalStatusMapping, ExternalStatusUnmapped
 from dz_fastapi.models.ozon import (  # noqa
     OzonFulfillment,

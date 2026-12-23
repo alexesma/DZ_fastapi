@@ -6,7 +6,7 @@
 
 1. На сервере Ubuntu должны присутствовать `/dev/ppp` и модули `ppp_async`, `xt_policy`. Для восстановления после перезагрузки загрузите их через `modprobe` и добавьте в `/etc/modules-load.d/dragonzap-odata.conf`.
 2. С Mac запустите `python3 scripts/one_c_odata_bridge_linux/provision.py`. Введите логин и пароль VPN Рарус, Shared Secret и пароль отдельного пользователя 1С `dz_integration`. Скрипт передаст данные через SSH stdin и сохранит в `/root/DZ_fastapi/var/one_c_odata_bridge/credentials.json` с правами `0600`. Токен API берётся на сервере из уже настроенного приложения. Указывайте только рабочие учётные данные.
-3. Разместите `Dockerfile`, `compose.yaml`, `vpn.py`, `bridge.py` в `/root/DZ_fastapi/var/one_c_odata_bridge_service/`.
+3. Разместите `Dockerfile`, `compose.yaml`, `vpn.py`, `bridge.py`, `vpn-proxy.conf` в `/root/DZ_fastapi/var/one_c_odata_bridge_service/`.
 4. На сервере в этом каталоге выполните `docker compose -p dz-onec-odata up -d --build`.
 5. Проверьте `docker compose -p dz-onec-odata ps` и `docker logs --tail 100 dz_onec_odata`. Ожидаемые сообщения: `Rarus PPP route established`, `Observations accepted`, `Incoming documents`. После успешного обмена остановите временный Mac или Windows агент, чтобы они не делали дублирующие запросы.
 
