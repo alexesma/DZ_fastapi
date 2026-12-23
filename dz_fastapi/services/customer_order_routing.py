@@ -148,6 +148,11 @@ async def compare_order_pricelists(
         ]
         minimum = min(ratios)
         winners = [row for row, ratio in zip(results, ratios) if ratio == minimum]
+        if len(winners) > 1:
+            # The client copies prices from the pricelist they ordered from:
+            # more exact price matches point to that pricelist.
+            most_matches = max(row["prices"] for row in winners)
+            winners = [row for row in winners if row["prices"] == most_matches]
         if minimum >= 1:
             reason = "Все конфигурации дают полный отказ"
         elif len(winners) != 1:

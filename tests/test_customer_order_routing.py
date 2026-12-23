@@ -145,10 +145,28 @@ async def test_equal_rejections_require_manual_selection(
 ):
     configs, _ = await setup_routes(test_session, created_customers[0])
     mock_offers(monkeypatch, configs, quantities)
-    result = await compare(test_session, configs)
+    # neither published price (100 and 110) matches, so nothing breaks the tie
+    rows = [service.ParsedOrderRow(0, "ABC1", "haval", "Деталь", 100, 120)]
+    result = await compare(test_session, configs, rows)
     assert result["basis"] == "review_required"
     assert result["selected_order_config_id"] is None
     assert result["review_reason"]
+
+
+@pytest.mark.asyncio
+async def test_equal_rejections_pick_the_pricelist_with_matching_prices(
+    test_session,
+    created_customers,
+    monkeypatch,
+):
+    configs, snapshots = await setup_routes(test_session, created_customers[0])
+    mock_offers(monkeypatch, configs, (100, 100))
+    result = await compare(test_session, configs)
+
+    assert [c["prices"] for c in result["candidates"]] == [0, 1]
+    assert result["basis"] == "lowest_rejection"
+    assert result["selected_order_config_id"] == configs[1].id
+    assert result["pricelist_id"] == snapshots[1].id
 
 
 @pytest.mark.asyncio
@@ -416,7 +434,7 @@ async def test_mail_import_routes_before_processing_and_blocks_retry(
     )
     test_session.add(account)
     await test_session.commit()
-    attachment = SimpleNamespace(filename="order.csv", payload=b"ABC1,haval,100,110\n")
+    attachment = SimpleNamespace(filename="order.csv", payload=b"ABC1,haval,100,120\n")
     msg = SimpleNamespace(
         from_="buyer@example.com",
         subject="Заказ 123",
