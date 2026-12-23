@@ -52,21 +52,16 @@ from dz_fastapi.services.one_c_odata_reconcile import (
     resolve_sent_reference_aliases,
     store_catalog_page,
 )
+from dz_fastapi.services.one_c_odata_revision import (
+    DOCUMENT_COLLECTIONS,
+    apply_revision_result,
+    document_collection,
+    revision_jobs,
+)
 from dz_fastapi.services.one_c_odata_write import apply_write_result, write_jobs
 from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER, record_relay_heartbeat
 
 router = APIRouter(prefix="/odata-bridge", tags=["1c"])
-
-# UNF represents returns as incoming/outgoing invoices with a return operation.
-# The agent locates them solely by GUID, never by potentially colliding numbers.
-_DOCUMENT_TYPES = {
-    "shipment": "Document_РасходнаяНакладная",
-    "supplier_receipt": "Document_ПриходнаяНакладная",
-    "customer_return": "Document_ПриходнаяНакладная",
-    "supplier_return": "Document_РасходнаяНакладная",
-    "customer_order": "Document_ЗаказПокупателя",
-    "supplier_order": "Document_ЗаказПоставщику",
-}
 
 
 def require_bridge_token(x_one_c_bridge_token: str = Header(default="")) -> None:
@@ -81,7 +76,7 @@ def _latest_events():
     return (
         select(func.max(OneCExchangeEvent.id))
         .where(
-            OneCExchangeEvent.entity_type.in_((*_DOCUMENT_TYPES, "stock_document")),
+            OneCExchangeEvent.entity_type.in_((*DOCUMENT_COLLECTIONS, "stock_document")),
             OneCExchangeEvent.event_type.in_(("posted", "cancelled")),
         )
         .group_by(OneCExchangeEvent.entity_type, OneCExchangeEvent.entity_id)
@@ -90,12 +85,7 @@ def _latest_events():
 
 def _candidate(event: OneCExchangeEvent) -> dict | None:
     payload = event.payload or {}
-    collection = _DOCUMENT_TYPES.get(event.entity_type)
-    if event.entity_type == "stock_document":
-        collection = {
-            "manual_receipt": "Document_ОприходованиеЗапасов",
-            "manual_writeoff": "Document_СписаниеЗапасов",
-        }.get(payload.get("document_type"))
+    collection = document_collection(event.entity_type, payload)
     if not collection or payload.get("document_id") is None:
         return None
     refs = [event_document_ref(event.entity_type, payload["document_id"], payload)]
@@ -560,6 +550,32 @@ async def receive_write_result(body: WriteResult, session: AsyncSession = Depend
     applied = await apply_write_result(
         session, event_id=body.event_id, ref=str(body.ref) if body.ref else None,
         number=body.number, date=body.date, posted=body.posted, error=body.error,
+    )
+    await session.commit()
+    return {"applied": applied}
+
+
+@router.get("/revision-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_revision_jobs(session: AsyncSession = Depends(get_session)):
+    await lock_enterprise_dispatch(session)
+    jobs = await revision_jobs(session)
+    await session.commit()
+    return {"items": jobs}
+
+
+class RevisionResult(WriteResult):
+    done: StrictBool = False
+
+
+@router.post("/revision-result", dependencies=[Depends(require_bridge_token)])
+async def receive_revision_result(
+    body: RevisionResult, session: AsyncSession = Depends(get_session),
+):
+    await lock_enterprise_dispatch(session)
+    applied = await apply_revision_result(
+        session, event_id=body.event_id, ref=str(body.ref) if body.ref else None,
+        number=body.number, date=body.date, posted=body.posted, done=body.done,
+        error=body.error,
     )
     await session.commit()
     return {"applied": applied}

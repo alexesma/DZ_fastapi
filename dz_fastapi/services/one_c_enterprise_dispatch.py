@@ -61,6 +61,13 @@ from dz_fastapi.services.one_c_odata_reconcile import (
     expected_from_objects,
     resolve_payload_catalogs,
 )
+from dz_fastapi.services.one_c_odata_revision import (
+    UNF_ERROR_PREFIX,
+    document_collection,
+    queue_revision,
+    revision_filter,
+    revisions_enabled,
+)
 from dz_fastapi.services.one_c_odata_write import odata_write_filter
 from dz_fastapi.services.one_c_opening_balance import OPENING_REASON
 from dz_fastapi.services.one_c_outbox import (
@@ -301,6 +308,8 @@ async def reconcile_transport(
             event = await session.get(OneCExchangeEvent, event_id)
             if event is None:
                 logger.error("EnterpriseData message refers to missing event %s", event_id)
+                continue
+            if revisions_enabled() and (event.payload or {}).get("unf_revision"):
                 continue
             if event.ed_message_no is not None and event.ed_message_no != message_no:
                 logger.error(
@@ -682,6 +691,12 @@ async def recheck_enterprise_preparation_errors(
     retry_scope = [OneCExchangeEvent.id >= first_event_id, latest_exchange_event()]
     if event_id is not None:
         retry_scope.append(OneCExchangeEvent.id == event_id)
+    elif revisions_enabled():
+        # UNF refused the change: repeating it unattended would unpost and repost in a loop.
+        retry_scope.append(~and_(
+            revision_filter(),
+            func.coalesce(OneCExchangeEvent.ed_last_error, "").startswith(UNF_ERROR_PREFIX),
+        ))
     if retry_before is not None:
         retry_scope.append(OneCExchangeEvent.updated_at <= retry_before)
     ordering = (OneCExchangeEvent.updated_at, OneCExchangeEvent.id) if retry_before else (
@@ -731,7 +746,11 @@ async def recheck_enterprise_preparation_errors(
             if not error:
                 event_body_objects(event.entity_type, event.event_type, payload, company)
         except FullyRejectedOrder as exc:
-            excluded, error = True, str(exc)
+            # An order already in UNF is unposted there instead of being excluded.
+            if not await session.scalar(select(OneCExchangeEvent.id).where(
+                OneCExchangeEvent.id == event.id, revision_filter()
+            )):
+                excluded, error = True, str(exc)
         except (KeyError, LookupError, TypeError, ValueError) as exc:
             error = str(exc)
         finally:
@@ -1063,6 +1082,7 @@ async def dispatch_next(
                     OneCExchangeEvent.ed_excluded_at.is_(None),
                     or_(OneCExchangeEvent.event_type != EVENT_POSTED, ~waiting_for_production),
                     ~odata_write_filter(),
+                    ~revision_filter(),
                 )
                 .order_by(
                     accounting_priority,
@@ -1786,6 +1806,16 @@ async def resend_unread_event(
     confirmed = int(event.ed_message_no) <= int(transport.get("peer_confirmed_our_no") or 0)
     if confirmed and not as_new_message:
         raise ValueError("УНФ уже подтвердила чтение этого сообщения")
+    if (confirmed and revisions_enabled()
+            and document_collection(event.entity_type, event.payload)):
+        # UNF ignores a repeated file for a document it already has.
+        await queue_revision(session, event)
+        return {
+            "sent_event_id": None,
+            "sent_event_ids": [],
+            "revision_event_id": event.id,
+            "note": "Изменение будет внесено в документ УНФ через OData",
+        }
     event.ed_message_no = None
     event.ed_sent_at = None
     event.ed_last_error = None

@@ -99,3 +99,86 @@ def test_new_document_body_uses_job_refs_and_computes_vat(bridge):
     assert body["СуммаДокумента"] == 122
     assert body["Запасы"][0]["СуммаНДС"] == 22
     assert body["Запасы"][0]["СтавкаНДС_Key"] == "vat22"
+
+
+class FakeUnf:
+    """One UNF document that reacts to Unpost, PATCH and Post like the real one."""
+
+    def __init__(self, bridge, lines, posted=True):
+        self.ref = str(uuid4())
+        self.row = {"Ref_Key": self.ref, "Number": "DZ000000526", "Date": "2026-12-23T12:00:00",
+                    "Posted": posted, "DeletionMark": False, "СуммаВключаетНДС": True,
+                    "СуммаДокумента": 122, "Запасы": lines}
+        self.calls, self.fail = [], None
+        bridge.document = lambda *_: dict(self.row)
+        bridge.send = self.send
+        bridge.odata = Mock(return_value=[{
+            "Ref_Key": "vat22", "DeletionMark": False, "Расчетная": False,
+            "НеОблагается": False, "Ставка": 22,
+        }])
+
+    def send(self, path, body=None, method="POST"):
+        action = "PATCH" if method == "PATCH" else path.split("/")[-1].split("?")[0]
+        self.calls.append(action)
+        if action == self.fail:
+            error = HTTPError(UNF, 500, "Error", None, None)
+            raise error
+        if action == "PATCH":
+            self.row.update(body)
+        else:
+            self.row["Posted"] = action == "Post"
+
+    def job(self, kind="update", quantity=1):
+        return {"event_id": 1, "kind": kind, "ref": self.ref,
+                "collection": "Document_ЗаказПокупателя", "lines": [
+                    {"product": "new", "quantity": 4, "price": 10, "amount": 40, "vat_rate": 22},
+                    {"product": "kept", "quantity": quantity, "price": 61,
+                     "amount": 61 * quantity, "vat_rate": 22},
+                ]}
+
+
+def order_lines():
+    common = {"ЕдиницаИзмерения": "unit", "СтавкаНДС_Key": "vat22", "Цена": 61,
+              "Сумма": 61, "СуммаНДС": 11, "Всего": 61, "Резерв": 1, "КлючСвязи": "1"}
+    return [{**common, "LineNumber": "1", "Номенклатура_Key": "removed", "Количество": 1},
+            {**common, "LineNumber": "2", "Номенклатура_Key": "kept", "Количество": 1,
+             "КлючСвязи": "2"}]
+
+
+def test_update_replaces_lines_and_posts_again(bridge):
+    unf = FakeUnf(bridge, order_lines())
+    result = bridge.revise_document(unf.job(quantity=2))
+    assert unf.calls == ["Unpost", "PATCH", "Post"]
+    assert result["done"] is True and result["posted"] is True
+    new, kept = unf.row["Запасы"]
+    assert (new["Номенклатура_Key"], new["Количество"], new["Всего"]) == ("new", 4, 40)
+    assert new["Резерв"] == 0 and new["КлючСвязи"] == "3"
+    assert (kept["КлючСвязи"], kept["Количество"], kept["Сумма"]) == ("2", 2, 122)
+    assert unf.row["СуммаДокумента"] == 162
+    # A repeated job finds the document already changed.
+    assert bridge.revise_document(unf.job(quantity=2))["done"] is True
+    assert unf.calls == ["Unpost", "PATCH", "Post"]
+
+
+def test_cancel_only_unposts(bridge):
+    unf = FakeUnf(bridge, order_lines())
+    result = bridge.revise_document(unf.job("cancel"))
+    assert unf.calls == ["Unpost"]
+    assert result["done"] is True and result["posted"] is False
+    assert len(unf.row["Запасы"]) == 2
+
+
+def test_rejected_change_restores_posted_document(bridge):
+    unf = FakeUnf(bridge, order_lines())
+    unf.fail = "PATCH"
+    with pytest.raises(HTTPError):
+        bridge.revise_document(unf.job())
+    assert unf.calls == ["Unpost", "PATCH", "Post"]
+    assert unf.row["Posted"] is True
+
+
+def test_changed_document_that_cannot_be_posted_is_not_done(bridge):
+    unf = FakeUnf(bridge, order_lines())
+    unf.fail = "Post"
+    result = bridge.revise_document(unf.job())
+    assert result["done"] is False and "не проведён" in result["error"]

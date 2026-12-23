@@ -16,6 +16,7 @@ from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result
 from dz_fastapi.services.one_c_enterprise_data_export import DATA_NS, _warehouse, event_document_ref
 from dz_fastapi.services.one_c_mapping_check import check_payload, format_errors
 from dz_fastapi.services.one_c_odata_reconcile import resolve_payload_catalogs
+from dz_fastapi.services.one_c_odata_revision import revision_filter
 
 _JOB_LIMIT = 3
 
@@ -41,6 +42,7 @@ def _latest_shipment_events():
 def _pending_query():
     return select(OneCExchangeEvent).where(
         odata_write_filter(),
+        ~revision_filter(),
         OneCExchangeEvent.id.in_(_latest_shipment_events()),
         OneCExchangeEvent.ed_message_no.is_(None),
         OneCExchangeEvent.ed_last_error.is_(None),

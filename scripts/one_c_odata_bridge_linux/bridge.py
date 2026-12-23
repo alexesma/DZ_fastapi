@@ -123,13 +123,13 @@ class Bridge:
             LOG.info("Write job %s: number=%s posted=%s", job["event_id"],
                      result.get("number"), result.get("posted", False))
 
-    def send(self, path, body=None):
+    def send(self, path, body=None, method="POST"):
         url = UNF + quote(path, safe="/(),'?=&$") + ("&" if "?" in path else "?") \
             + "%24format=json"
         if not self.vpn_ready():
             raise ConnectionError("Rarus VPN route is unavailable")
         payload = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
-        req = Request(url, data=payload, method="POST", headers={
+        req = Request(url, data=payload, method=method, headers={
             **self.odata_headers, "Content-Type": "application/json",
             "Accept": "application/json",
         })
@@ -141,6 +141,135 @@ class Bridge:
                 raise AuthenticationError(f"UNF OData rejected authorization ({exc.code})") \
                     from None
             raise
+
+    def revise_documents(self):
+        """Apply queued changes and cancellations to documents UNF already has."""
+        for job in self.api("revision-jobs")["items"]:
+            try:
+                result = self.revise_document(job)
+            except HTTPError as exc:
+                result = {"error": odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("revision-result", body={"event_id": job["event_id"], **result})
+            LOG.info("Revision job %s (%s): done=%s", job["event_id"], job["kind"],
+                     result.get("done", False))
+
+    def revise_document(self, job):
+        collection = job["collection"]
+        if collection not in COLLECTIONS:
+            raise ValueError("Unexpected revised document collection")
+        ref = str(UUID(job["ref"]))
+        entity = f"{collection}(guid'{ref}')"
+        row = self.document(collection, ref)
+        if row is None:
+            raise ValueError("Документ не найден в УНФ по GUID")
+        error = None
+        if job["kind"] == "cancel":
+            if row["Posted"]:
+                self.send(f"{entity}/Unpost")
+                row = self.document(collection, ref)
+            done = not row["Posted"]
+        elif job["kind"] == "update":
+            if row["DeletionMark"]:
+                raise ValueError("Документ в УНФ помечен на удаление")
+            patch = self.revision_patch(row, job["lines"])
+            if not (row["Posted"] and self.same_lines(row, patch)):
+                was_posted = row["Posted"]
+                if was_posted:
+                    self.send(f"{entity}/Unpost")
+                try:
+                    self.send(entity, patch, method="PATCH")
+                except HTTPError:
+                    # Nothing changed: give the accountant back the posted document.
+                    if was_posted:
+                        self.send(f"{entity}/Post?PostingModeOperational=false")
+                    raise
+                try:
+                    self.send(f"{entity}/Post?PostingModeOperational=false")
+                except HTTPError as exc:
+                    error = "изменён, но не проведён. " + odata_error(exc)
+                row = self.document(collection, ref)
+            done = bool(row["Posted"]) and self.same_lines(row, patch)
+        else:
+            raise ValueError("Unknown revision kind")
+        return {"ref": ref, "number": row["Number"], "date": row["Date"],
+                "posted": row["Posted"], "done": done, "error": error}
+
+    def revision_patch(self, row, wanted):
+        """New goods section built on the lines UNF already has in this document."""
+        current = row.get("Запасы")
+        if not current:
+            raise ValueError("В документе УНФ нет строк-образцов для изменения")
+        composite = "Номенклатура_Key" not in current[0]
+        product_key = "Номенклатура" if composite else "Номенклатура_Key"
+        rates = None
+        unused = list(current)
+        next_key = max((int(line.get("КлючСвязи") or 0) for line in current), default=0)
+        lines = []
+        for number, item in enumerate(wanted, start=1):
+            index = next((i for i, line in enumerate(unused)
+                          if line.get(product_key) == item["product"]), None)
+            if index is None:
+                line = dict(current[0])
+                line[product_key] = item["product"]
+                if "КлючСвязи" in line:
+                    next_key += 1
+                    line["КлючСвязи"] = str(next_key)
+                for key in ("Характеристика_Key", "Партия_Key"):
+                    if key in line:
+                        line[key] = str(UUID(int=0))
+                for key in ("Содержание", "Резерв"):
+                    if key in line:
+                        line[key] = "" if key == "Содержание" else 0
+            else:
+                line = dict(unused.pop(index))
+            line["LineNumber"] = str(number)
+            line["Количество"] = item["quantity"]
+            line["Цена"] = item["price"]
+            vat = 0
+            if "СтавкаНДС_Key" in line:
+                if rates is None:
+                    rates = self.odata("Catalog_СтавкиНДС")
+                rate = item["vat_rate"]
+                line["СтавкаНДС_Key"] = self.vat_rate_ref(rates, rate)
+                vat = 0 if rate is None else round(item["amount"] * rate / (100 + rate), 2)
+            for key, value in (("Сумма", item["amount"]), ("СуммаНДС", vat),
+                               ("Всего", item["amount"]), ("ПроцентСкидкиНаценки", 0),
+                               ("СуммаСкидкиНаценки", 0)):
+                if key in line:
+                    line[key] = value
+            if "Резерв" in line:
+                line["Резерв"] = min(float(line["Резерв"] or 0), item["quantity"])
+            lines.append(line)
+        patch = {"Запасы": lines,
+                 "СуммаДокумента": round(sum(item["amount"] for item in wanted), 2)}
+        if "СуммаВключаетНДС" in row:
+            patch["СуммаВключаетНДС"] = True
+        return patch
+
+    @staticmethod
+    def vat_rate_ref(rates, rate):
+        found = [
+            item for item in rates
+            if not item["DeletionMark"] and not item["Расчетная"]
+            and item["НеОблагается"] is (rate is None)
+            and (rate is None or float(item["Ставка"]) == rate)
+        ]
+        if len(found) != 1:
+            raise ValueError(f"Ставка НДС {rate} не найдена в УНФ однозначно")
+        return found[0]["Ref_Key"]
+
+    @staticmethod
+    def same_lines(row, patch):
+        def normalized(lines):
+            return sorted((
+                str(line.get("Номенклатура_Key") or line.get("Номенклатура")),
+                float(line.get("Количество") or 0), float(line.get("Цена") or 0),
+                float(line.get("Всего", line.get("Сумма")) or 0),
+            ) for line in lines)
+
+        return normalized(row.get("Запасы") or []) == normalized(patch["Запасы"])
 
     def create_shipment(self, job):
         collection = "Document_РасходнаяНакладная"
@@ -176,14 +305,7 @@ class Bridge:
         lines, total = [], 0
         for number, line in enumerate(job["lines"], start=1):
             rate = line["vat_rate"]
-            found = [
-                item for item in rates
-                if not item["DeletionMark"] and not item["Расчетная"]
-                and item["НеОблагается"] is (rate is None)
-                and (rate is None or float(item["Ставка"]) == rate)
-            ]
-            if len(found) != 1:
-                raise ValueError(f"Ставка НДС {rate} не найдена в УНФ однозначно")
+            rate_ref = self.vat_rate_ref(rates, rate)
             vat = 0 if rate is None else round(line["amount"] * rate / (100 + rate), 2)
             total += line["amount"]
             lines.append({
@@ -192,7 +314,7 @@ class Bridge:
                 "ЕдиницаИзмерения": sample_line["ЕдиницаИзмерения"],
                 "ЕдиницаИзмерения_Type": sample_line["ЕдиницаИзмерения_Type"],
                 "Цена": line["price"], "Сумма": line["amount"], "СуммаНДС": vat,
-                "Всего": line["amount"], "СтавкаНДС_Key": found[0]["Ref_Key"],
+                "Всего": line["amount"], "СтавкаНДС_Key": rate_ref,
                 "СтруктурнаяЕдиница_Key": job["warehouse"],
             })
         defaults = {key: sample[key] for key in (

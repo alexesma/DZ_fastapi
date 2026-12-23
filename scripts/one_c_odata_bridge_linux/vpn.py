@@ -183,6 +183,7 @@ def main():
                 # Documents waiting for a UNF number are picked up every few seconds.
                 while True:
                     worker.write_documents()
+                    worker.revise_documents()
                     if time.monotonic() - started >= 60 or not vpn_ready():
                         break
                     time.sleep(10)
