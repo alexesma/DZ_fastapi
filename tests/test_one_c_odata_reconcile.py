@@ -384,3 +384,35 @@ async def test_unposted_shipment_stock_diagnostics_uses_current_snapshot(test_se
     assert result["available"] is True
     assert result["items"][0]["required"] == "3"
     assert result["items"][0]["available"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_missing_contract_does_not_stop_the_comparison(test_session, monkeypatch):
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.services import one_c_odata_reconcile as module
+
+    seen = []
+
+    async def build(session, event, payload, company):
+        contract = payload["provider"].get("one_c_contract")
+        seen.append(contract)
+        if not contract:
+            raise ValueError("не заполнено поле «договор 1С у поставщика»")
+        return {"contract_ref": contract["guid"], "lines": []}
+
+    async def company(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(module, "_expected_from_payload", build)
+    monkeypatch.setattr(
+        "dz_fastapi.services.one_c_enterprise_dispatch.event_company_id", company
+    )
+    monkeypatch.setattr("dz_fastapi.services.one_c_enterprise_dispatch._company", company)
+    event = OneCExchangeEvent(entity_type="supplier_receipt", entity_id=1, event_type="posted",
+                              payload={"provider": {"id": 1}})
+
+    expected, source = await module.expected_for_event(test_session, event)
+
+    assert source == "historical_snapshot"
+    assert expected["contract_ref"] is None
+    assert len(seen) == 2

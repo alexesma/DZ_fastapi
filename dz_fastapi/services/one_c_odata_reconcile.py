@@ -5,7 +5,7 @@ from copy import deepcopy
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from xml.etree import ElementTree as ET
 
 from sqlalchemy import delete, func, or_, select
@@ -379,6 +379,24 @@ def expected_from_objects(objects: list[ET.Element]) -> dict | None:
     }
 
 
+def _without_contracts(payload: dict) -> dict:
+    """Stand-in contracts so the composition can be compared without the real one."""
+    result = dict(payload)
+    for role in ("customer", "provider"):
+        if result.get(role):
+            result[role] = {**result[role], "one_c_contract": {
+                "guid": str(uuid4()), "name": "-", "number": "-", "date": "2000-01-01",
+            }}
+    return result
+
+
+async def _expected_from_payload(session, event, payload: dict, company: dict) -> dict | None:
+    resolved = await resolve_payload_catalogs(session, payload, company)
+    return expected_from_objects(event_body_objects(
+        event.entity_type, event.event_type, resolved, company,
+    ))
+
+
 async def expected_for_event(session: AsyncSession, event) -> tuple[dict | None, str]:
     if event.ed_odata_expected is not None:
         expected = deepcopy(event.ed_odata_expected)
@@ -415,12 +433,18 @@ async def expected_for_event(session: AsyncSession, event) -> tuple[dict | None,
             )
             accepted = await resolve_snapshot_nomenclature(session, accepted)
             if not accepted.get("items"):
-                return None, "historical_snapshot"
+                return None, "fully_rejected"
             payload = {**payload, "items": accepted["items"]}
-        payload = await resolve_payload_catalogs(session, payload, company)
-        expected = expected_from_objects(event_body_objects(
-            event.entity_type, event.event_type, payload, company,
-        ))
+        try:
+            expected = await _expected_from_payload(session, event, payload, company)
+        except ValueError:
+            # A contract that is missing or was changed in UNF must not hide
+            # differences in goods, quantities and prices.
+            expected = await _expected_from_payload(
+                session, event, _without_contracts(payload), company
+            )
+            if expected:
+                expected["contract_ref"] = None
         return expected, "historical_snapshot"
     except (ValueError, LookupError, TypeError, InvalidOperation):
         return None, "historical_snapshot"
@@ -455,8 +479,12 @@ def reconcile_document(expected: dict | None, actual: dict, source: str) -> dict
     issues = []
     incomplete = []
     if expected is None:
+        message = (
+            "Все строки заказа у нас отказаны, а в 1С этот заказ есть"
+            if source == "fully_rejected" else "Нет точного исходного состава"
+        )
         return {"status": "incomplete", "source": source,
-                "issues": [{"field": "document", "message": "Нет точного исходного состава"}]}
+                "issues": [{"field": "document", "message": message}]}
 
     def compare(field: str, wanted: Any, found: Any):
         if found is None:
