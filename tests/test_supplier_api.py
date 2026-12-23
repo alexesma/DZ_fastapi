@@ -1,10 +1,11 @@
+import json
 import re
 
 import httpx
 import pytest
 
 from dz_fastapi.models.partner import SupplierOrder, SupplierOrderItem
-from dz_fastapi.services import all4car, forum_auto, froza, supplier_api
+from dz_fastapi.services import all4car, forum_auto, froza, ivers, supplier_api
 from dz_fastapi.services.customer_orders import send_supplier_orders
 from dz_fastapi.services.supplier_soap import SupplierApiError
 
@@ -254,3 +255,91 @@ async def test_order_goes_to_forum_auto_and_issued_order_is_found(
     assert await supplier_api.sync_statuses(test_session) == {"checked": 1, "errors": 0}
     assert order.items[0].confirmed_quantity == 2
     assert order.response_status_raw == "Forum-Auto: выполнен"
+
+
+@pytest.fixture
+def shop(monkeypatch):
+    """API Ivers: ответы по имени функции, токен проверяется."""
+    original = httpx.AsyncClient
+    answers, requests = {}, []
+
+    def send(request):
+        method = request.url.path.split("/api/v1/", 1)[1]
+        params = json.loads(request.content)["params"]
+        requests.append((method, params))
+        if method == "login":
+            answer = {"success": True, "token": "PHPSESSID=abc"}
+        else:
+            assert request.headers["Cookie"] == "PHPSESSID=abc"
+            answer = answers[method]
+            answer = answer(params) if callable(answer) else answer
+        return httpx.Response(200, json={
+            "success": True, "id": "1", "errors": None, "result": {"params": answer},
+        })
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(send), **kwargs),
+    )
+    monkeypatch.setattr(ivers, "_tokens", {})
+    return answers, requests
+
+
+IVERS_FOUND = {"success": True, "objects": {"original": [{
+    "id": 3195081, "brand": "TOYOTA", "baseNumber": "12303-67021", "name": "Подушка",
+    "priceCurrent": 2203, "quantity": 5, "deliveryMax": 2, "isAvaibleToOrder": True,
+    "cartTypes": [{"type": "base", "deliveryTypes": [{"type": "by_obtaining"}]}],
+}]}}
+
+
+async def test_order_goes_to_ivers_and_refusal_comes_back(
+    shop, test_session, created_providers,
+):
+    answers, requests = shop
+    provider = created_providers[0]
+    await supplier_api.save_credentials(test_session, "ivers", "2037", "p")
+    (await supplier_api.get_setting(test_session, "ivers")).provider_id = provider.id
+    order = SupplierOrder(provider_id=provider.id, source_type="SEARCH_OFFERS")
+    order.items = [SupplierOrderItem(
+        oem_number="1230367021", brand_name="Toyota", quantity=3, price=2203,
+    )]
+    test_session.add(order)
+    await test_session.commit()
+    answers["product/search"] = IVERS_FOUND
+    answers["basket/add-item"] = {"success": True, "cartItem": {
+        "id": 77, "quantity": 3, "price": 2203,
+    }}
+    answers["order/make-order-non-interactive"] = {"success": True, "orderUuid": "uuid-1"}
+
+    assert (await send_supplier_orders(test_session, [order.id]))["sent"] == 1
+    assert order.external_request_id == f"DZ{order.id}:uuid-1"
+    sent = dict(requests)
+    assert sent["basket/add-item"]["delivery_type"] == "by_obtaining"
+    # оформляется только наша строка корзины
+    assert sent["order/make-order-non-interactive"]["cart_items_ids"] == [77]
+    assert [method for method, _ in requests].count("login") == 1
+
+    answers["history-order/get-products"] = {"success": True, "historyProducts": [{
+        "orderUuid": "uuid-1", "brand": "TOYOTA", "baseNumber": "12303-67021",
+        "quantity": 3, "price": 2203, "statuses": [
+            {"name": "Выполнен", "quantity": 2, "date": "23-12-2026 10:00:00"},
+            {"name": "Отказ", "quantity": 1},
+        ],
+    }]}
+    assert await supplier_api.sync_statuses(test_session) == {"checked": 1, "errors": 0}
+    assert order.items[0].confirmed_quantity == 2
+    assert order.response_status_raw == "Ivers: выполнен"
+
+
+async def test_ivers_leaves_foreign_cart_line_as_it_was(shop):
+    answers, requests = shop
+    answers["product/search"] = IVERS_FOUND
+    offer = (await ivers.search_rows(CREDS, "1230367021"))[0]
+    # на сайте в корзине уже лежали 4 шт. этой позиции
+    answers["basket/add-item"] = {"success": True, "cartItem": {"id": 5, "quantity": 7}}
+    answers["basket/change-item"] = {"success": True}
+    item = SupplierOrderItem(oem_number="1230367021", quantity=3)
+    failed, numbers = await ivers.place(CREDS, [("DZ1", item, offer)])
+    assert "уже лежит в корзине" in failed["DZ1"] and numbers == []
+    assert dict(requests)["basket/change-item"] == {"cart_item_id": 5, "quantity": 4}
+    assert "order/make-order-non-interactive" not in dict(requests)

@@ -1,4 +1,4 @@
-"""Поставщики Froza и All4car: доступы, отправка заказов и их статусы."""
+"""Поставщики с API (Froza, All4car, Forum-Auto, Ivers): доступы, отправка заказов и их статусы."""
 
 import json
 import logging
@@ -12,15 +12,16 @@ from sqlalchemy.orm import selectinload
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.partner import SUPPLIER_ORDER_STATUS, SupplierOrder
 from dz_fastapi.models.settings import ApiServiceSetting
-from dz_fastapi.services import all4car, forum_auto, froza, tiss
+from dz_fastapi.services import all4car, forum_auto, froza, ivers, tiss
 from dz_fastapi.services.order_status_mapping import normalize_external_status_text
 from dz_fastapi.services.supplier_order_state import set_supplier_item_decision
 from dz_fastapi.services.supplier_soap import SupplierApiError
-from dz_fastapi.services.tiss_orders import choose_offer
+from dz_fastapi.services.tiss_orders import choose_offer, clean
 
 logger = logging.getLogger("dz_fastapi")
 
-CLIENTS = {"froza": froza, "all4car": all4car, "forum_auto": forum_auto}
+CLIENTS = {"froza": froza, "all4car": all4car, "forum_auto": forum_auto,
+           "ivers": ivers}
 TRACKING_PERIOD = timedelta(days=60)
 FINISHED = "выполнен"
 
@@ -93,7 +94,19 @@ async def send_order(session: AsyncSession, service: str, order: SupplierOrder) 
 
 def apply_statuses(order: SupplierOrder, title: str, rows: list) -> None:
     by_reference = {row["reference"]: row for row in rows if row["reference"]}
-    found = [(item, by_reference.get(f"DZ{item.id}")) for item in order.items]
+    # если поставщик не хранит номер нашей строки — по его заказу и детали
+    numbers = (order.external_request_id or "").partition(":")[2].split(",")
+    by_position = {
+        (row["did"], clean(row["oem"]), clean(row["brand"])): row
+        for row in rows if not row["reference"] and row["did"] in numbers
+    }
+    found = [
+        (item, by_reference.get(f"DZ{item.id}") or next((
+            row for (_, oem, brand), row in by_position.items()
+            if (oem, brand) == (clean(item.oem_number), clean(item.brand_name))
+        ), None))
+        for item in order.items
+    ]
     found = [(item, row) for item, row in found if row]
     if not found:
         return

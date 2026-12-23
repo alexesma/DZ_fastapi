@@ -1,4 +1,4 @@
-"""Вкладка «API сервисы»: поставщики Froza, All4car и Forum-Auto."""
+"""Вкладка «API сервисы»: поставщики Froza, All4car, Forum-Auto и Ivers."""
 
 from typing import Literal
 
@@ -17,7 +17,7 @@ from dz_fastapi.services.supplier_soap import SupplierApiError
 router = APIRouter(
     prefix="/services/suppliers", tags=["services"], dependencies=[Depends(require_admin)],
 )
-Service = Literal["froza", "all4car", "forum_auto"]
+Service = Literal["froza", "all4car", "forum_auto", "ivers"]
 
 
 async def reply(request):
