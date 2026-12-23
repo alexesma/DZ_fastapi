@@ -3,6 +3,8 @@
 from datetime import date
 from types import SimpleNamespace
 
+import pytest
+
 from dz_fastapi.models.autopart import AutoPart
 from dz_fastapi.models.cross import AutoPartCross
 from dz_fastapi.models.inventory import StockByLocation, Warehouse
@@ -186,3 +188,36 @@ def test_typical_logistics_is_the_middle_of_past_sales():
         "usual_count": 4, "usual_min": 100, "usual_max": 110,
     }
     assert typical_logistics(rows, "B")["usual_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pricelist_receipt_goes_to_unf_with_our_latest_price(
+    test_session, created_autopart, created_providers
+):
+    from dz_fastapi.models.inventory import StockDocument, StockDocumentItem, StockDocumentType
+    from dz_fastapi.services.one_c_outbox import build_stock_document_snapshot
+    from dz_fastapi.services.ozon_price_receipt import REASON
+
+    provider = created_providers[0]
+    provider.is_own_price = True
+    for day, price in ((1, 40), (2, 52)):
+        pricelist = PriceList(provider_id=provider.id, date=date(2026, 1, day))
+        test_session.add(pricelist)
+        await test_session.flush()
+        test_session.add(PriceListAutoPartAssociation(
+            pricelist_id=pricelist.id, autopart_id=created_autopart.id,
+            quantity=1, price=price,
+        ))
+    documents = []
+    for reason in (REASON, "Излишки"):
+        document = StockDocument(doc_type=StockDocumentType.MANUAL_RECEIPT, reason=reason)
+        document.items = [StockDocumentItem(autopart_id=created_autopart.id, quantity=1)]
+        test_session.add(document)
+        documents.append(document)
+    await test_session.commit()
+
+    ours = await build_stock_document_snapshot(test_session, documents[0].id)
+    other = await build_stock_document_snapshot(test_session, documents[1].id)
+
+    assert float(ours["items"][0]["cost_price"]) == 52
+    assert other["items"][0]["cost_price"] is None

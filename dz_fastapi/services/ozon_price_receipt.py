@@ -39,9 +39,9 @@ LOCATION_CODE = "PRICE_STOCK"
 REASON = "Приход по прайсу для маркетплейсов"
 
 
-async def price_quantity(session, autopart_id: int) -> int:
-    """Сколько детали в наших действующих прайсах."""
-    latest = (
+def _own_pricelists():
+    """Последний действующий прайс каждой нашей конфигурации."""
+    return (
         select(
             PriceList.id.label("pricelist_id"),
             func.row_number().over(
@@ -53,6 +53,25 @@ async def price_quantity(session, autopart_id: int) -> int:
         .where(PriceList.is_active.is_(True), Provider.is_own_price.is_(True))
         .subquery()
     )
+
+
+async def own_price(session, autopart_id: int):
+    """Цена детали в самом свежем нашем прайсе, если она там есть."""
+    latest = _own_pricelists()
+    association = PriceListAutoPartAssociation
+    return await session.scalar(
+        select(association.price)
+        .join(latest, latest.c.pricelist_id == association.pricelist_id)
+        .where(latest.c.rank == 1, association.autopart_id == autopart_id,
+               association.price > 0)
+        .order_by(association.pricelist_id.desc())
+        .limit(1)
+    )
+
+
+async def price_quantity(session, autopart_id: int) -> int:
+    """Сколько детали в наших действующих прайсах."""
+    latest = _own_pricelists()
     association = PriceListAutoPartAssociation
     return int(await session.scalar(
         select(func.max(association.quantity))

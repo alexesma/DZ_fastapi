@@ -612,6 +612,15 @@ async def build_stock_document_snapshot(
     ).scalar_one_or_none()
     if document is None:
         raise LookupError("Складской документ не найден")
+    from dz_fastapi.services.ozon_price_receipt import REASON, own_price
+
+    # A receipt made from our pricelist has no purchase cost, and UNF does not
+    # post a receipt without an amount: the pricelist price stands in.
+    prices = {}
+    if document.reason == REASON:
+        for item in document.items or []:
+            if not item.cost_price:
+                prices[item.id] = await own_price(session, item.autopart_id)
     return {
         "document_id": document.id,
         "document_number": document.document_number,
@@ -628,7 +637,7 @@ async def build_stock_document_snapshot(
                 "item_id": item.id,
                 "autopart": _item_autopart_payload(item.autopart),
                 "quantity": int(item.quantity or 0),
-                "cost_price": _value(item.cost_price),
+                "cost_price": _value(prices.get(item.id) or item.cost_price),
                 "gtd_number": item.gtd_number,
                 "country_code": item.country_code,
                 "country_name": item.country_name,
