@@ -175,3 +175,26 @@ async def test_stall_notification_is_not_repeated(test_session, monkeypatch):
     await test_session.execute(AppNotification.__table__.delete())
     night = await notify_exchange_stall(test_session, _transport(pending_minutes=45))
     assert night["stalled"] is True and night["notified"] is False
+
+
+@pytest.mark.asyncio
+async def test_daily_summary_lists_documents_missing_in_one_c_once(test_session, monkeypatch):
+    monkeypatch.setattr(health_module, "WORK_HOURS", range(0, 24))
+    monkeypatch.setattr(health_module, "DAILY_HOUR", 0)
+    test_session.add(User(
+        name="Admin", email="daily-admin@example.com", password_hash="unused",
+        role=UserRole.ADMIN, status=UserStatus.ACTIVE,
+    ))
+    await _enable(test_session)
+    posted = _event(2, created_minutes_ago=300)
+    posted.ed_message_no = 3
+    posted.ed_unf_posted = True
+    test_session.add_all([
+        _event(1, created_minutes_ago=300, error="нет договора"), posted,
+        _event(3, created_minutes_ago=300), _event(4, created_minutes_ago=5),
+    ])
+    await test_session.flush()
+    [states] = (await health_module.posting_gaps(test_session)).values()
+    assert states == {"error": 1, "unsent": 1}
+    assert await health_module.notify_daily_posting_gaps(test_session) is True
+    assert await health_module.notify_daily_posting_gaps(test_session) is False

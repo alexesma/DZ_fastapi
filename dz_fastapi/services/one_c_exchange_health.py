@@ -34,6 +34,19 @@ from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER
 STALL_TITLE = "Обмен с 1С стоит"
 QUALITY_TITLE = "Обмен с 1С: требуется проверка документов"
 STALL_LINK = "/documents/1c"
+DAILY_TITLE = "1С: проведено у нас, но нет в 1С"
+DAILY_HOUR = 9
+# A document posted a moment ago is simply still on its way.
+DAILY_GRACE = timedelta(hours=1)
+_DOCUMENT_TITLES = {
+    "supplier_receipt": "поступления",
+    "shipment": "реализации",
+    "customer_order": "заказы клиентов",
+    "supplier_order": "заказы поставщикам",
+    "customer_return": "возвраты от клиентов",
+    "supplier_return": "возвраты поставщикам",
+    "stock_document": "складские документы",
+}
 EXPECTED_INTERVAL_MINUTES = max(1, int(os.getenv("ONE_C_ED_EXPECTED_INTERVAL_MINUTES", "15")))
 STALL_MINUTES = max(
     2 * EXPECTED_INTERVAL_MINUTES,
@@ -298,3 +311,61 @@ async def notify_exchange_stall(
     )
     health["notified"] = True
     return health
+
+
+async def posting_gaps(session: AsyncSession) -> dict[str, dict[str, int]]:
+    """Documents posted in DragonZap that UNF has not confirmed as posted."""
+    config = await session.get(OneCEnterpriseConfig, 1)
+    if not config or not config.enabled:
+        return {}
+    state = case(
+        (OneCExchangeEvent.ed_last_error.is_not(None), "error"),
+        (OneCExchangeEvent.ed_message_no.is_(None), "unsent"),
+        else_="unposted",
+    )
+    rows = (await session.execute(
+        select(OneCExchangeEvent.entity_type, state.label("state"),
+               func.count(OneCExchangeEvent.id))
+        .where(
+            OneCExchangeEvent.id >= (config.first_event_id or 1),
+            OneCExchangeEvent.entity_type.in_(enabled_enterprise_entities(config)),
+            OneCExchangeEvent.event_type == "posted",
+            OneCExchangeEvent.ed_excluded_at.is_(None),
+            OneCExchangeEvent.ed_unf_posted.is_not(True),
+            OneCExchangeEvent.created_at < now_moscow() - DAILY_GRACE,
+            latest_exchange_event(),
+        )
+        .group_by(OneCExchangeEvent.entity_type, "state")
+    )).all()
+    gaps: dict[str, dict[str, int]] = {}
+    for entity_type, name, count in rows:
+        gaps.setdefault(entity_type, {})[name] = count
+    return gaps
+
+
+def _gap_line(entity_type: str, states: dict[str, int]) -> str:
+    labels = (("error", "с ошибкой"), ("unsent", "не отправлено"), ("unposted", "не проведено"))
+    details = ", ".join(f"{label} {states[key]}" for key, label in labels if states.get(key))
+    return (f"{_DOCUMENT_TITLES.get(entity_type, entity_type)}: "
+            f"{sum(states.values())} ({details})")
+
+
+async def notify_daily_posting_gaps(session: AsyncSession) -> bool:
+    """Once a day in the morning tell administrators what 1C is still missing."""
+    now = now_moscow()
+    if now.hour < DAILY_HOUR or now.hour not in WORK_HOURS:
+        return False
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if await session.scalar(select(func.count(AppNotification.id)).where(
+        AppNotification.title == DAILY_TITLE, AppNotification.created_at >= midnight,
+    )):
+        return False
+    gaps = await posting_gaps(session)
+    if not gaps:
+        return False
+    lines = [_gap_line(key, gaps[key]) for key in _DOCUMENT_TITLES if key in gaps]
+    await create_admin_notifications(
+        session, title=DAILY_TITLE, message="; ".join(lines) + ".",
+        level=AppNotificationLevel.WARNING, link=STALL_LINK,
+    )
+    return True

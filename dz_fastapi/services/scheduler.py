@@ -696,6 +696,14 @@ async def process_one_c_enterprise_handshake_task(app: FastAPI):
                 )
     except Exception:
         logger.exception("EnterpriseData stall check failed")
+    try:
+        from dz_fastapi.services.one_c_exchange_health import notify_daily_posting_gaps
+
+        async with app.state.session_factory() as session:
+            if await notify_daily_posting_gaps(session):
+                await session.commit()
+    except Exception:
+        logger.exception("1C daily posting summary failed")
 
 
 async def process_one_c_inbound_documents_task(app: FastAPI):
