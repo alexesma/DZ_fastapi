@@ -957,6 +957,11 @@ def _dedupe_order_messages(
     return list(deduped.values())
 
 
+_LISTED_ORDER_NUMBER_RE = re.compile(
+    r"номер[а]?\s+заказ\w*\s*\(\s*([\w\-/]+)\s*\)", re.IGNORECASE,
+)
+
+
 def _strip_html(text: str) -> str:
     return re.sub(r"<[^>]+>", " ", text)
 
@@ -971,7 +976,7 @@ def _find_order_number_in_text(
     if prefix or suffix:
         prefix_re = re.escape(prefix) if prefix else ""
         suffix_re = re.escape(suffix) if suffix else ""
-        pattern = rf"{prefix_re}\\s*([\\w\\-\\/]+)\\s*{suffix_re}"
+        pattern = rf"{prefix_re}\s*([\w\-\/]+)\s*{suffix_re}"
         match = re.search(pattern, text)
         if match:
             return match.group(1)
@@ -1197,7 +1202,25 @@ def _extract_order_number(
             )
         if found:
             return found
-    return None
+    # так пишут заказы с сайтов клиентов: «номера заказов(294867710)»;
+    # если номеров несколько, ни один не считаем номером заказа
+    match = _LISTED_ORDER_NUMBER_RE.search(subject or "")
+    return match.group(1) if match else None
+
+
+def _message_received_at(msg) -> datetime:
+    """Когда пришло письмо: проверка почты может идти на несколько часов позже."""
+    received = getattr(msg, "received_at", None)
+    if received:
+        return received
+    now = now_moscow()
+    sent = getattr(msg, "date", None)
+    # у письма без даты в заголовке imap_tools подставляет 1900 год
+    if not isinstance(sent, datetime) or sent.year < 2000:
+        return now
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=now.tzinfo)
+    return min(sent, now)
 
 
 def _parse_excel_order(
@@ -4572,7 +4595,7 @@ async def _create_import_order_stub(
         customer_id=config.customer_id,
         order_config_id=config.id,
         status=CUSTOMER_ORDER_STATUS.NEW,
-        received_at=getattr(msg, "received_at", None) or now_moscow(),
+        received_at=_message_received_at(msg),
         source_email=sender,
         source_uid=_safe_uid_as_int(getattr(msg, "uid", None)),
         source_subject=getattr(msg, "subject", None),
