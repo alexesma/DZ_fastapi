@@ -237,3 +237,9 @@ async def test_write_all_queue_puts_new_receipts_before_sales(test_session, monk
 
     assert await writer.write_jobs(test_session) == []
     assert seen == [2, 1]
+
+
+def test_returns_do_not_take_numbers_of_sales_and_receipts():
+    assert writer._document_number("receipt", 98) == "DZ000000098"
+    assert writer._document_number("customer_return", 98) == "DZV00000098"
+    assert writer._document_number("supplier_return", 98) == "DZP00000098"

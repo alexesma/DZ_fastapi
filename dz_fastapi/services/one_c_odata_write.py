@@ -56,6 +56,9 @@ _ROLES = {
     "receipt": "provider", "supplier_order": "provider", "supplier_return": "provider",
     "shipment": "customer", "customer_order": "customer", "customer_return": "customer",
 }
+# Returns share a UNF journal with sales and receipts, whose numbers come from
+# other tables: without a prefix of their own the numbers collide.
+_NUMBER_PREFIXES = {"customer_return": "DZV", "supplier_return": "DZP"}
 # A company that pays no VAT sells without it, exactly as the file exchange does.
 _SALES = ("customer_order", "shipment", "customer_return")
 
@@ -291,6 +294,11 @@ def _job_date(payload: dict) -> str:
     return date + "T12:00:00" if len(date) == 10 else date
 
 
+def _document_number(kind: str, entity_id: int) -> str:
+    prefix = _NUMBER_PREFIXES.get(kind)
+    return f"{prefix}{entity_id:08d}" if prefix else event_document_number(entity_id)
+
+
 async def _build_job(session: AsyncSession, event: OneCExchangeEvent, payload: dict) -> dict:
     kind = _kind(event)
     role = _ROLES.get(kind)
@@ -313,8 +321,7 @@ async def _build_job(session: AsyncSession, event: OneCExchangeEvent, payload: d
         "kind": kind,
         "cards": cards,
         "ref": event_document_ref(event.entity_type, payload["document_id"], payload),
-        # The same number the file exchange gives: both ways lead to one document.
-        "number": None if numbered_by_unf else event_document_number(event.entity_id),
+        "number": None if numbered_by_unf else _document_number(kind, event.entity_id),
         "date": _job_date(payload),
         "organization": refs["организация"],
         "counterparty": refs.get("контрагент"),
