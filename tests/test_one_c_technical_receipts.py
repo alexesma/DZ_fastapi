@@ -8,7 +8,7 @@ from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
 from dz_fastapi.services import one_c_enterprise_dispatch as dispatch
 from dz_fastapi.services import one_c_technical_receipts as technical
 from dz_fastapi.services.one_c_enterprise_data_export import preview_outbox_event
-from dz_fastapi.services.one_c_receipt_state import receipt_one_c_states
+from dz_fastapi.services.one_c_receipt_state import receipt_one_c_states, shipment_one_c_states
 
 
 async def make_receipt(session, provider, part, quantity=2):
@@ -106,3 +106,15 @@ async def test_receipt_list_shows_state_in_one_c(
     await test_session.flush()
     states = await receipt_one_c_states(test_session, [receipt])
     assert states[receipt.id] == {"state": "posted", "number": "DZ900000001", "error": None}
+
+
+async def test_shipment_list_shows_state_in_one_c(test_session):
+    now = now_moscow()
+    test_session.add(OneCExchangeEvent(
+        entity_type="shipment", entity_id=5, event_type="posted", idempotency_key="shipment:5",
+        payload={}, ed_message_no=3, ed_sent_at=now, ed_unf_number="DZ000000005",
+        ed_unf_posted=True,
+    ))
+    await test_session.flush()
+    states = await shipment_one_c_states(test_session, [5, 6])
+    assert states == {5: {"state": "posted", "number": "DZ000000005", "error": None}}

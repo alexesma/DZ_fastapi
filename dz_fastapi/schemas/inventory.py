@@ -975,6 +975,8 @@ class ShipmentDocumentListItem(BaseModel):
     # Документ Диадока, из которого загружена импортная реализация.
     source_diadoc_document_id: Optional[int] = None
     sync_status: SyncStatus
+    # Что стало с документом в 1С: состояние последнего события обмена.
+    one_c: Optional[dict] = None
     created_at: datetime
     posted_at: Optional[datetime] = None
 

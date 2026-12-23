@@ -1,4 +1,4 @@
-"""Что стало с поступлением в 1С: для списка входящих документов."""
+"""Что стало с документом в 1С: для списков поступлений и реализаций."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.models.one_c import OneCExchangeEvent
-from dz_fastapi.services.one_c_outbox import ENTITY_RECEIPT, ENTITY_STOCK_DOCUMENT
+from dz_fastapi.services.one_c_outbox import ENTITY_RECEIPT, ENTITY_SHIPMENT, ENTITY_STOCK_DOCUMENT
 from dz_fastapi.services.one_c_technical_receipts import TECHNICAL_ID_BASE
 
 
@@ -61,3 +61,21 @@ async def receipt_one_c_states(session: AsyncSession, receipts: list) -> dict[in
          else event.entity_id): _state(event)
         for event in events.all()
     }
+
+
+async def shipment_one_c_states(session: AsyncSession, ids: list[int]) -> dict[int, dict]:
+    """Состояние последнего события каждой реализации."""
+    if not ids:
+        return {}
+    latest = (
+        select(func.max(OneCExchangeEvent.id))
+        .where(
+            OneCExchangeEvent.entity_type == ENTITY_SHIPMENT,
+            OneCExchangeEvent.entity_id.in_(ids),
+        )
+        .group_by(OneCExchangeEvent.entity_id)
+    )
+    events = await session.scalars(
+        select(OneCExchangeEvent).where(OneCExchangeEvent.id.in_(latest))
+    )
+    return {event.entity_id: _state(event) for event in events.all()}

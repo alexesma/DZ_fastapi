@@ -186,6 +186,7 @@ from dz_fastapi.services.inventory_stock import (
     unpost_shipment_document,
     unpost_stock_document,
 )
+from dz_fastapi.services.one_c_receipt_state import shipment_one_c_states
 from dz_fastapi.services.production_groups import (
     delete_material_override,
     list_production_groups,
@@ -3190,7 +3191,8 @@ async def _shipment_list_items(
             select(Warehouse.id, Warehouse.name)
             .where(Warehouse.id.in_(warehouse_ids))
         )).all())
-    return [
+    one_c = await shipment_one_c_states(session, [r.id for r in rows])
+    items = [
         _shipment_to_list_item(
             r,
             customer_name=customer_names.get(r.customer_id),
@@ -3198,6 +3200,9 @@ async def _shipment_list_items(
         )
         for r in rows
     ]
+    for item in items:
+        item.one_c = one_c.get(item.id)
+    return items
 
 
 def _shipment_profit_period_start(
