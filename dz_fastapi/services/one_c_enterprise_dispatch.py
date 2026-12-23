@@ -103,6 +103,7 @@ from dz_fastapi.services.one_c_technical_receipts import (
 
 logger = logging.getLogger("dz_fastapi")
 _EVENT_ID_RE = re.compile(r"\bevent(?:\s+|:)(\d+)\s*$")
+_LOST_LOOKBACK = timedelta(days=7)
 _EVENT_IDS_RE = re.compile(r"\bevents:([0-9,]+)\s*$")
 _DISPATCH_LOCK_KEY = 148_271_002
 _MAX_BATCH_SIZE = 50
@@ -1009,6 +1010,42 @@ def enabled_enterprise_entities(config: OneCEnterpriseConfig) -> list[str]:
     return [entity for enabled, entities in configured if enabled for entity in entities]
 
 
+async def requeue_lost_events(
+    session: AsyncSession, transport: dict[str, Any]
+) -> list[int]:
+    """Send again the documents whose message was replaced before UNF read it.
+
+    UNF confirms a message by its number, so a confirmed number proves nothing
+    about a document that was only in an earlier file under the same number.
+    """
+    confirmed_no = int(transport.get("peer_confirmed_our_no") or 0)
+    if confirmed_no <= 0:
+        return []
+    in_flight = set(_event_ids(transport.get("pending_body")))
+    in_flight |= set(_event_ids(transport.get("last_confirmed_body")))
+    events = (await session.scalars(
+        select(OneCExchangeEvent).where(
+            OneCExchangeEvent.ed_message_no > 0,
+            OneCExchangeEvent.ed_message_no <= confirmed_no,
+            OneCExchangeEvent.ed_transport_confirmed_at.is_(None),
+            OneCExchangeEvent.ed_unf_received_at.is_(None),
+            OneCExchangeEvent.ed_excluded_at.is_(None),
+            OneCExchangeEvent.ed_sent_at > now_moscow() - _LOST_LOOKBACK,
+            ~revision_filter(),
+        ).with_for_update(of=OneCExchangeEvent, skip_locked=True)
+    )).all()
+    lost = [event for event in events if event.id not in in_flight]
+    for event in lost:
+        event.ed_message_no = None
+        event.ed_sent_at = None
+        event.ed_last_error = None
+    if lost:
+        logger.warning("EnterpriseData: documents lost by UNF are queued again: %s",
+                       [event.id for event in lost])
+        await session.flush()
+    return [event.id for event in lost]
+
+
 async def dispatch_next(
     session: AsyncSession, *, replace_unread: bool = False, skip_confirmed: bool = False
 ) -> dict[str, Any]:
@@ -1032,6 +1069,7 @@ async def dispatch_next(
         result["note"] = "Автоотправка выключена"
         return result
     result["created_event_ids"] = await _ensure_configured_events(session, config)
+    result["requeued_event_ids"] = await requeue_lost_events(session, transport)
     if transport["incoming_files"]:
         result["note"] = "Сначала нужно обработать входящее сообщение УНФ"
         return result

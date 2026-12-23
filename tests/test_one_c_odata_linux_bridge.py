@@ -73,7 +73,7 @@ def test_repeated_write_job_posts_existing_document_without_duplicate(bridge):
     bridge.document = Mock(side_effect=lambda *_: dict(row))
     bridge.send = Mock(side_effect=lambda *_: row.update(Posted=True))
     bridge.shipment_body = Mock()
-    result = bridge.create_shipment({"ref": ref})
+    result = bridge.create_document({"ref": ref})
     assert result["number"] == "НФНФ-000004" and result["posted"] is True
     bridge.shipment_body.assert_not_called()
     assert bridge.send.call_count == 1
@@ -182,3 +182,22 @@ def test_changed_document_that_cannot_be_posted_is_not_done(bridge):
     unf.fail = "Post"
     result = bridge.revise_document(unf.job())
     assert result["done"] is False and "не проведён" in result["error"]
+
+
+def test_invoice_lines_are_written_off_the_warehouse_that_has_the_goods(bridge):
+    main, orders = str(uuid4()), str(uuid4())
+    row = {"СтруктурнаяЕдиница_Key": main, "ПоложениеСклада": "ВШапке", "Запасы": [
+        {"Номенклатура_Key": "a", "Количество": 1, "СтруктурнаяЕдиница_Key": main},
+        {"Номенклатура_Key": "b", "Количество": 2, "СтруктурнаяЕдиница_Key": main},
+    ]}
+    bridge.odata = Mock(return_value=[
+        {"Номенклатура_Key": "a", "СтруктурнаяЕдиница_Key": main, "КоличествоBalance": 5},
+        {"Номенклатура_Key": "b", "СтруктурнаяЕдиница_Key": orders, "КоличествоBalance": 2},
+    ])
+    bridge.send = Mock()
+
+    bridge.place_on_warehouses("Document_РасходнаяНакладная", "ref", row)
+
+    patch = bridge.send.call_args.args[1]
+    assert patch["ПоложениеСклада"] == "ВТабличнойЧасти"
+    assert [line["СтруктурнаяЕдиница_Key"] for line in patch["Запасы"]] == [main, orders]

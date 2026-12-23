@@ -1954,13 +1954,10 @@ async def post_stock_document(
             session, autopart_id=autopart_id,
             source_type="stock_document", document_id=doc.id,
         ))
-    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
     from dz_fastapi.services.one_c_outbox import enqueue_stock_document_event
 
     if export:
-        await enqueue_stock_document_event(
-            session, doc.id, request_unf_number=unf_numbering_enabled()
-        )
+        await enqueue_stock_document_event(session, doc.id)
 
     return {
         "source_switches": source_switches,
@@ -3296,17 +3293,10 @@ async def confirm_return_from_customer(
         doc.approved_at = now_moscow()
     doc.confirmed_at = now_moscow()
     await session.flush()
-    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
     from dz_fastapi.services.one_c_outbox import enqueue_return_event
 
     if not doc.source_one_c:
-        await enqueue_return_event(
-            session, return_id=doc.id, to_supplier=False,
-            request_unf_number=(
-                unf_numbering_enabled() and not doc.doc_number and not doc.external_id
-                and not doc.diadoc_outgoing_document_id
-            ),
-        )
+        await enqueue_return_event(session, return_id=doc.id, to_supplier=False)
     return doc
 
 
@@ -3471,17 +3461,10 @@ async def ship_return_to_supplier(
     doc.status = ReturnDocumentStatus.SHIPPED
     doc.shipped_at = now_moscow()
     await session.flush()
-    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
     from dz_fastapi.services.one_c_outbox import enqueue_return_event
 
     if not doc.source_one_c:
-        await enqueue_return_event(
-            session, return_id=doc.id, to_supplier=True,
-            request_unf_number=(
-                unf_numbering_enabled() and not doc.doc_number and not doc.external_id
-                and not doc.diadoc_outgoing_document_id
-            ),
-        )
+        await enqueue_return_event(session, return_id=doc.id, to_supplier=True)
     return doc
 
 

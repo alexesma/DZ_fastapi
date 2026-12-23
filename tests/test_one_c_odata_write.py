@@ -82,3 +82,79 @@ async def test_unf_number_from_odata_write_is_assigned_to_shipment(
     assert event.ed_message_no == 0 and event.ed_unf_posted is True
     again = await async_client.post(f"{path}/write-result", headers=headers, json=result)
     assert again.json() == {"applied": False}
+
+
+@pytest.mark.asyncio
+async def test_unposted_invoice_keeps_its_number_and_is_retried(
+    test_session, created_customers
+):
+    shipment = ShipmentDocument(
+        doc_number=None, doc_date=now_moscow(), status=ShipmentDocumentStatus.POSTED,
+        customer_id=created_customers[0].id, sync_status=SyncStatus.PENDING,
+        posted_at=now_moscow(),
+    )
+    test_session.add(shipment)
+    await test_session.flush()
+    event = OneCExchangeEvent(
+        entity_type="shipment", entity_id=shipment.id, event_type="posted",
+        idempotency_key="write:retry",
+        payload={"document_id": shipment.id, "unf_numbering": True},
+    )
+    receipt = OneCExchangeEvent(
+        entity_type="supplier_receipt", entity_id=77, event_type="posted",
+        idempotency_key="write:receipt", payload={"document_id": 77},
+    )
+    test_session.add_all([event, receipt])
+    await test_session.commit()
+
+    applied = await writer.apply_write_result(
+        test_session, event_id=event.id, number="НФНФ-000005", posted=False,
+        ref=event_document_ref("shipment", shipment.id, event.payload),
+        date="2026-12-23T12:00:00", error="Не хватает остатка",
+    )
+    assert applied is True
+    assert shipment.doc_number == "НФНФ-000005" and shipment.number_assigned_at
+    assert event.ed_message_no is None and "не провела" in event.ed_last_error
+
+    waiting = writer._pending_query().where(writer._ready())
+    assert (await test_session.scalars(waiting)).all() == []
+    event.ed_unf_received_at = now_moscow() - writer._RETRY_AFTER * 2
+    await test_session.flush()
+    assert (await test_session.scalars(waiting)).all() == [event]
+
+    # A receipt UNF refused to create stays with the file exchange.
+    assert not await writer.apply_write_result(
+        test_session, event_id=receipt.id, ref=None, number=None, date=None,
+        posted=False, error="отказ",
+    )
+    assert await writer.apply_write_result(
+        test_session, event_id=receipt.id, number="DZ000000077", posted=True,
+        ref=event_document_ref("supplier_receipt", 77, receipt.payload),
+        date="2026-12-23T12:00:00", error=None,
+    )
+    assert receipt.ed_message_no == 0 and receipt.ed_unf_posted is True
+
+
+@pytest.mark.asyncio
+async def test_document_dropped_from_a_replaced_message_is_queued_again(test_session):
+    def sent(key, message_no, **extra):
+        return OneCExchangeEvent(
+            entity_type="supplier_receipt", entity_id=message_no * 100 + len(extra),
+            event_type="posted", idempotency_key=key, payload={},
+            ed_message_no=message_no, ed_sent_at=now_moscow(), **extra,
+        )
+
+    lost = sent("lost", 5)
+    read = sent("read", 5, ed_transport_confirmed_at=now_moscow())
+    waiting = sent("waiting", 6)
+    test_session.add_all([lost, read, waiting])
+    await test_session.flush()
+
+    requeued = await dispatch.requeue_lost_events(
+        test_session, {"peer_confirmed_our_no": 5, "pending_body": None,
+                       "last_confirmed_body": None},
+    )
+
+    assert requeued == [lost.id]
+    assert lost.ed_message_no is None and lost.ed_sent_at is None
+    assert read.ed_message_no == 5 and waiting.ed_message_no == 6

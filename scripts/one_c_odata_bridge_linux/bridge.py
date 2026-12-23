@@ -111,17 +111,18 @@ class Bridge:
         return row
 
     def write_documents(self):
-        """Create queued invoices in UNF and report the numbers UNF assigned."""
+        """Create queued documents in UNF and report the numbers they got."""
         for job in self.api("write-jobs")["items"]:
             try:
-                result = self.create_shipment(job)
+                result = self.create_document(job)
             except HTTPError as exc:
                 result = {"error": "1С отклонила запись: " + odata_error(exc)}
             except ValueError as exc:
                 result = {"error": str(exc)}
             self.api("write-result", body={"event_id": job["event_id"], **result})
-            LOG.info("Write job %s: number=%s posted=%s", job["event_id"],
-                     result.get("number"), result.get("posted", False))
+            LOG.info("Write job %s (%s): number=%s posted=%s", job["event_id"],
+                     job.get("kind", "shipment"), result.get("number"),
+                     result.get("posted", False))
 
     def send(self, path, body=None, method="POST"):
         url = UNF + quote(path, safe="/(),'?=&$") + ("&" if "?" in path else "?") \
@@ -271,19 +272,26 @@ class Bridge:
 
         return normalized(row.get("Запасы") or []) == normalized(patch["Запасы"])
 
-    def create_shipment(self, job):
-        collection = "Document_РасходнаяНакладная"
+    def create_document(self, job):
+        kind = job.get("kind", "shipment")
+        collection, body = {
+            "shipment": ("Document_РасходнаяНакладная", self.shipment_body),
+            "receipt": ("Document_ПриходнаяНакладная", self.receipt_body),
+            "surplus": ("Document_ОприходованиеЗапасов", self.surplus_body),
+        }[kind]
         ref = str(UUID(job["ref"]))
         # A repeated job must find the document it already created, not add another.
         row = self.document(collection, ref)
         if row is None:
-            self.send(collection, self.shipment_body(job, ref))
+            self.send(collection, body(job, ref))
             row = self.document(collection, ref)
         if row is None:
             raise ValueError("1С не вернула созданный документ")
         error = None
         if not row["Posted"]:
             try:
+                if kind == "shipment":
+                    self.place_on_warehouses(collection, ref, row)
                 self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
             except HTTPError as exc:
                 error = odata_error(exc)
@@ -291,44 +299,129 @@ class Bridge:
         return {"ref": ref, "number": row["Number"], "date": row["Date"],
                 "posted": row["Posted"], "error": error}
 
-    def shipment_body(self, job, ref):
-        """Copy organisation-wide defaults from the latest posted UNF sale."""
-        rows = self.request(UNF, quote("Document_РасходнаяНакладная"), self.odata_headers, {
-            "$filter": "Posted eq true and ВидОперации eq 'ПродажаПокупателю' and "
-                       f"Организация_Key eq guid'{UUID(job['organization'])}'",
-            "$orderby": "Date desc", "$top": 1, "$format": "json",
+    def place_on_warehouses(self, collection, ref, row):
+        """Write every line off the warehouse that actually holds the goods."""
+        lines = [dict(line) for line in row.get("Запасы") or []]
+        if not lines or "Номенклатура_Key" not in lines[0]:
+            return
+        stock = {}
+        for item in self.odata("AccumulationRegister_ЗапасыНаСкладах/Balance()"):
+            holds = stock.setdefault(item["Номенклатура_Key"], {})
+            warehouse = item["СтруктурнаяЕдиница_Key"]
+            holds[warehouse] = holds.get(warehouse, 0) + float(item["КоличествоBalance"] or 0)
+        head = row["СтруктурнаяЕдиница_Key"]
+        chosen = []
+        for line in lines:
+            quantity = float(line["Количество"])
+            holds = stock.get(line["Номенклатура_Key"], {})
+            order = sorted(holds, key=lambda key: (key != head, -holds[key]))
+            warehouse = next((key for key in order if holds[key] >= quantity), head)
+            # Not enough anywhere: stay on the header warehouse and let UNF explain.
+            if warehouse in holds:
+                holds[warehouse] -= quantity
+            chosen.append(warehouse)
+        before = [line.get("СтруктурнаяЕдиница_Key") or head for line in lines]
+        if row.get("ПоложениеСклада") != "ВТабличнойЧасти":
+            before = [head] * len(lines)
+        if chosen == before:
+            return
+        for line, warehouse in zip(lines, chosen):
+            line["СтруктурнаяЕдиница_Key"] = warehouse
+        self.send(f"{collection}(guid'{ref}')",
+                  {"ПоложениеСклада": "ВТабличнойЧасти", "Запасы": lines}, method="PATCH")
+
+    def sample(self, collection, organization, operation=None):
+        """The latest posted document supplies organisation-wide defaults."""
+        condition = f"Posted eq true and Организация_Key eq guid'{UUID(organization)}'"
+        if operation:
+            condition += f" and ВидОперации eq '{operation}'"
+        rows = self.request(UNF, quote(collection), self.odata_headers, {
+            "$filter": condition, "$orderby": "Date desc", "$top": 1, "$format": "json",
         })["value"]
         if not rows or not rows[0].get("Запасы"):
-            raise ValueError("В УНФ нет проведённой продажи-образца для этой организации")
-        sample, sample_line = rows[0], rows[0]["Запасы"][0]
-        rates = self.odata("Catalog_СтавкиНДС")
-        lines, total = [], 0
+            raise ValueError("В УНФ нет проведённого документа-образца для этой организации")
+        return rows[0], rows[0]["Запасы"][0]
+
+    def document_lines(self, job, sample_line, *, vat=True, warehouse=True):
+        rates = self.odata("Catalog_СтавкиНДС") if vat else []
+        lines = []
         for number, line in enumerate(job["lines"], start=1):
-            rate = line["vat_rate"]
-            rate_ref = self.vat_rate_ref(rates, rate)
-            vat = 0 if rate is None else round(line["amount"] * rate / (100 + rate), 2)
-            total += line["amount"]
-            lines.append({
+            built = {
                 "LineNumber": str(number), "КлючСвязи": str(number),
                 "Номенклатура_Key": line["product"], "Количество": line["quantity"],
                 "ЕдиницаИзмерения": sample_line["ЕдиницаИзмерения"],
                 "ЕдиницаИзмерения_Type": sample_line["ЕдиницаИзмерения_Type"],
-                "Цена": line["price"], "Сумма": line["amount"], "СуммаНДС": vat,
-                "Всего": line["amount"], "СтавкаНДС_Key": rate_ref,
-                "СтруктурнаяЕдиница_Key": job["warehouse"],
-            })
-        defaults = {key: sample[key] for key in (
+                "Цена": line["price"], "Сумма": line["amount"],
+            }
+            if vat:
+                rate = line["vat_rate"]
+                built.update({
+                    "СтавкаНДС_Key": self.vat_rate_ref(rates, rate),
+                    "СуммаНДС": 0 if rate is None else
+                    round(line["amount"] * rate / (100 + rate), 2),
+                    "Всего": line["amount"],
+                })
+            if warehouse:
+                built["СтруктурнаяЕдиница_Key"] = job["warehouse"]
+            lines.append(built)
+        return lines
+
+    @staticmethod
+    def defaults(sample, keys):
+        return {key: sample[key] for key in keys if key in sample}
+
+    def shipment_body(self, job, ref):
+        sample, sample_line = self.sample(
+            "Document_РасходнаяНакладная", job["organization"], "ПродажаПокупателю")
+        lines = self.document_lines(job, sample_line)
+        defaults = self.defaults(sample, (
             "ВалютаДокумента_Key", "ВидЦен_Key", "Подразделение_Key",
             "ХозяйственнаяОперация_Key", "Ответственный_Key", "НалогообложениеНДС",
             "Кратность", "Курс", "НДСВключатьВСтоимость", "ПоложениеСклада",
             "ПоложениеЗаказаПокупателя", "СпособЗачетаПредоплаты",
-        ) if key in sample}
+        ))
         return {
             **defaults, "Ref_Key": ref, "Date": job["date"],
             "ВидОперации": "ПродажаПокупателю", "Организация_Key": job["organization"],
             "Контрагент_Key": job["counterparty"], "Договор_Key": job["contract"],
             "СтруктурнаяЕдиница_Key": job["warehouse"], "СуммаВключаетНДС": True,
-            "СуммаДокумента": round(total, 2), "Комментарий": job["comment"], "Запасы": lines,
+            "СуммаДокумента": round(sum(line["amount"] for line in job["lines"]), 2),
+            "Комментарий": job["comment"], "Запасы": lines,
+        }
+
+    def receipt_body(self, job, ref):
+        sample, sample_line = self.sample(
+            "Document_ПриходнаяНакладная", job["organization"], "ПоступлениеОтПоставщика")
+        defaults = self.defaults(sample, (
+            "ВалютаДокумента_Key", "Подразделение_Key", "ХозяйственнаяОперация_Key",
+            "Ответственный_Key", "НалогообложениеНДС", "Кратность", "Курс",
+            "НДСВключатьВСтоимость", "ПоложениеСклада", "ПоложениеЗаказаПоставщику",
+            "СпособЗачетаПредоплаты",
+        ))
+        return {
+            **defaults, "Ref_Key": ref, "Number": job["number"], "Date": job["date"],
+            "ВидОперации": "ПоступлениеОтПоставщика",
+            "Организация_Key": job["organization"], "Контрагент_Key": job["counterparty"],
+            "Договор_Key": job["contract"], "СтруктурнаяЕдиница_Key": job["warehouse"],
+            "НомерВходящегоДокумента": job["supplier_number"], "СуммаВключаетНДС": True,
+            "СуммаДокумента": round(sum(line["amount"] for line in job["lines"]), 2),
+            "Комментарий": job["comment"], "Запасы": self.document_lines(job, sample_line),
+        }
+
+    def surplus_body(self, job, ref):
+        sample, sample_line = self.sample(
+            "Document_ОприходованиеЗапасов", job["organization"])
+        defaults = self.defaults(sample, (
+            "Корреспонденция_Key", "ХозяйственнаяОперация_Key", "ВалютаДокумента_Key",
+            "ВидЦен_Key", "Подразделение_Key", "Ответственный_Key", "Кратность", "Курс",
+        ))
+        return {
+            **defaults, "Ref_Key": ref, "Number": job["number"], "Date": job["date"],
+            "Организация_Key": job["organization"],
+            "СтруктурнаяЕдиница_Key": job["warehouse"],
+            "СуммаДокумента": round(sum(line["amount"] for line in job["lines"]), 2),
+            "Комментарий": job["comment"],
+            "Запасы": self.document_lines(job, sample_line, vat=False, warehouse=False),
         }
 
     def catalog_page(self, job):

@@ -4014,12 +4014,9 @@ async def _enqueue_posted_receipt_for_one_c(
     session: AsyncSession, receipt_id: int
 ) -> None:
     """Приход, проведённый из письма, уходит в 1С так же, как проведённый вручную."""
-    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
     from dz_fastapi.services.one_c_outbox import enqueue_receipt_event
 
-    await enqueue_receipt_event(
-        session, receipt_id, request_unf_number=unf_numbering_enabled()
-    )
+    await enqueue_receipt_event(session, receipt_id)
 
 
 async def _append_document_receipt_items(
