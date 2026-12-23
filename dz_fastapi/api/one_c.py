@@ -71,11 +71,13 @@ from dz_fastapi.services.one_c_enterprise_dispatch import (
     config_data,
     current_event_payload,
     dispatch_next,
+    event_company_id,
     history_audit,
     lock_enterprise_dispatch,
     mapping_report,
     pending_mapping_reports,
     quarantine_history_problems,
+    recheck_enterprise_preparation_errors,
     reconcile_transport,
     set_config,
 )
@@ -93,6 +95,11 @@ from dz_fastapi.services.one_c_exchange import (
     reset_shipments_sync_status,
 )
 from dz_fastapi.services.one_c_exchange_cadence import exchange_cadence
+from dz_fastapi.services.one_c_mapping_check import (
+    check_payload,
+    check_purchase_cost,
+    format_errors,
+)
 from dz_fastapi.services.one_c_odata_reconcile import (
     expected_from_objects,
     resolve_payload_catalogs,
@@ -113,6 +120,7 @@ from dz_fastapi.services.one_c_outbox import (
     enqueue_receipt_event,
     get_one_c_outbox_status,
     get_or_create_delivery_batch,
+    latest_exchange_event,
     retry_one_c_event,
     serialize_one_c_batch,
     serialize_one_c_event,
@@ -738,20 +746,17 @@ async def enterprise_data_retry_errors(
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
-    """После исправления данных возвращает в очередь все неотправленные события."""
-    events = (
-        await session.execute(
-            select(OneCExchangeEvent).where(
-                OneCExchangeEvent.ed_last_error.is_not(None),
-                OneCExchangeEvent.ed_message_no.is_(None),
-                OneCExchangeEvent.ed_excluded_at.is_(None),
-            )
-        )
-    ).scalars().all()
-    for event in events:
-        event.ed_last_error = None
+    """Validate a bounded group; unresolved errors remain visible."""
+    await lock_enterprise_dispatch(session)
+    config = await session.get(OneCEnterpriseConfig, 1)
+    from dz_fastapi.services.one_c_enterprise_dispatch import enabled_enterprise_entities
+
+    result = await recheck_enterprise_preparation_errors(
+        session, limit=50, apply=True, retry_before=now_moscow(),
+        entity_types=enabled_enterprise_entities(config) if config else [],
+    )
     await session.commit()
-    return {"requeued": len(events)}
+    return result
 
 
 @router.post(
@@ -858,16 +863,33 @@ async def enterprise_data_retry(
     session: AsyncSession = Depends(get_session),
     _: User = Depends(require_admin),
 ):
-    event = await session.get(OneCExchangeEvent, event_id)
+    await lock_enterprise_dispatch(session)
+    event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
     if event is None:
         raise HTTPException(status_code=404, detail="Событие не найдено")
+    if event.ed_excluded_at is not None:
+        raise HTTPException(status_code=409, detail="Событие исключено из обмена")
+    newer = await session.scalar(select(OneCExchangeEvent.id).where(
+        OneCExchangeEvent.entity_type == event.entity_type,
+        OneCExchangeEvent.entity_id == event.entity_id,
+        OneCExchangeEvent.id > event.id,
+    ).order_by(OneCExchangeEvent.id.desc()).limit(1))
+    if newer is not None:
+        raise HTTPException(
+            status_code=409, detail=f"Есть более новое событие №{newer}; откройте его"
+        )
     if event.ed_message_no is not None:
         raise HTTPException(
-            status_code=409,
-            detail="Сообщение уже отправлено; сначала проверьте его в УНФ",
+            status_code=409, detail="Документ уже отправлен. Проверьте проведение в УНФ."
         )
-    event.ed_last_error = None
+    if not event.ed_last_error:
+        return serialize_one_c_event(event, include_payload=False)
+    result = await recheck_enterprise_preparation_errors(
+        session, limit=1, apply=True, entity_types=[event.entity_type], event_id=event_id,
+    )
     await session.commit()
+    if not result["requeued"] and not result["excluded"]:
+        raise HTTPException(status_code=409, detail=event.ed_last_error or "Документ пока не готов")
     return serialize_one_c_event(event, include_payload=False)
 
 
@@ -898,12 +920,16 @@ async def enterprise_data_incoming_file(
     )
 
 
-async def _company_for_enterprise_data(session: AsyncSession) -> dict:
+async def _company_for_enterprise_data(
+    session: AsyncSession, event: OneCExchangeEvent,
+) -> dict:
+    profile_id = await event_company_id(session, event)
     profile = (
         (
             await session.execute(
                 select(CompanyProfile)
-                .where(CompanyProfile.ozon_account_id.is_(None))
+                .where(CompanyProfile.ozon_account_id.is_(None) if profile_id is None
+                       else CompanyProfile.id == profile_id)
                 .order_by(CompanyProfile.id)
             )
         )
@@ -948,7 +974,7 @@ async def enterprise_data_preview(
     event = await session.get(OneCExchangeEvent, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="Событие обмена не найдено")
-    company = await _company_for_enterprise_data(session)
+    company = await _company_for_enterprise_data(session, event)
     try:
         payload = await _payload_for_enterprise_data(
             event,
@@ -984,6 +1010,19 @@ async def enterprise_data_send(
     event = await session.get(OneCExchangeEvent, event_id, with_for_update=True)
     if event is None:
         raise HTTPException(status_code=404, detail="Событие обмена не найдено")
+    if event.ed_excluded_at is not None:
+        raise HTTPException(status_code=409, detail="Документ исключён из обмена")
+    newer = await session.scalar(select(OneCExchangeEvent.id).where(
+        OneCExchangeEvent.entity_type == event.entity_type,
+        OneCExchangeEvent.entity_id == event.entity_id,
+        OneCExchangeEvent.id > event.id,
+    ).order_by(OneCExchangeEvent.id.desc()).limit(1))
+    if newer is not None:
+        raise HTTPException(status_code=409, detail=f"Есть более новое событие №{newer}")
+    if event.ed_message_no is not None and not event.ed_transport_confirmed_at:
+        raise HTTPException(status_code=409, detail="УНФ ещё не прочитала предыдущий пакет")
+    if event.ed_unf_posted is True and event.event_type == "posted":
+        raise HTTPException(status_code=409, detail="УНФ уже подтвердила проведение документа")
     if reason := await production_wait_reason(session, event):
         raise HTTPException(status_code=409, detail=reason)
     if event.entity_type == ENTITY_RECEIPT:
@@ -994,7 +1033,7 @@ async def enterprise_data_send(
         shipment = await session.get(ShipmentDocument, event.entity_id)
         if shipment is None or not is_exchangeable_shipment(shipment):
             raise HTTPException(status_code=409, detail="Реализация больше не проведена")
-    company = await _company_for_enterprise_data(session)
+    company = await _company_for_enterprise_data(session, event)
     entity_type = event.entity_type
     entity_id = event.entity_id
     event_db_id = event.id
@@ -1005,6 +1044,10 @@ async def enterprise_data_send(
             repair_receipt=True,
         )
         payload = await resolve_payload_catalogs(session, payload, company)
+        problems = check_payload(event.entity_type, event.event_type, payload, company)
+        problems += await check_purchase_cost(session, event.entity_type, payload)
+        if blocking := format_errors(problems):
+            raise ValueError(blocking)
         objects = event_body_objects(event.entity_type, event.event_type, payload, company)
         if entity_type == ENTITY_RECEIPT:
             # Stock repair is an idempotent database operation and must survive
@@ -1024,6 +1067,8 @@ async def enterprise_data_send(
         event.ed_odata_audit = None
         event.ed_odata_checked_at = None
         event.ed_transport_confirmed_at = None
+        event.ed_unf_received_at = None
+        event.ed_unf_posted = None
         event.ed_last_error = None
         await session.commit()
         return sent
@@ -1102,7 +1147,7 @@ async def list_one_c_events(
     if entity_type:
         stmt = stmt.where(OneCExchangeEvent.entity_type == entity_type)
     if enterprise_error:
-        stmt = stmt.where(OneCExchangeEvent.ed_last_error.is_not(None))
+        stmt = stmt.where(OneCExchangeEvent.ed_last_error.is_not(None), latest_exchange_event())
         if not enterprise_excluded:
             stmt = stmt.where(OneCExchangeEvent.ed_excluded_at.is_(None))
     if error_category:
@@ -1234,6 +1279,7 @@ async def list_exchange_cards(
             {
                 "entity_type": event.entity_type,
                 "entity_id": event.entity_id,
+                "event_id": event.id,
                 "document_number": payload.get("document_number"),
                 "document_date": payload.get("document_date") or payload.get("created_at"),
                 "event_type": event.event_type,

@@ -153,6 +153,10 @@ async def catalog_status(session: AsyncSession) -> list[dict]:
              "scanning": bool(kind in states and states[kind].pending_scan)} for kind in CATALOGS]
 
 
+class AmbiguousCatalogMatch(ValueError):
+    """Several active UNF references share a natural key."""
+
+
 async def _catalog_lookup(session: AsyncSession, kind: str, requests: set[tuple]) -> dict:
     """One query per catalogue, check full scan and only unambiguous exact keys."""
     requests = {(ref, key) for ref, key in requests if ref or key}
@@ -189,7 +193,9 @@ async def _catalog_lookup(session: AsyncSession, kind: str, requests: set[tuple]
         elif key and len(by_key[key]) == 1:
             resolved[(ref, key)] = by_key[key][0].ref
         elif key and len(by_key[key]) > 1:
-            raise ValueError(f"OData: неоднозначное сопоставление справочника {kind}: {key}")
+            raise AmbiguousCatalogMatch(
+                f"OData: неоднозначное сопоставление справочника {kind}: {key}"
+            )
         elif kind == "organization" and key and key.startswith("inn:"):
             inn = key.split(":")[1]
             candidates = [entry for entry in by_ref.values() if _text(entry.data.get("inn")) == inn]
@@ -218,6 +224,72 @@ def _party_request(party: dict, role: str) -> tuple:
     return _guid("counterparty", identity) if identity else None, _party_key(inn, kpp)
 
 
+async def existing_customer_contract(session: AsyncSession, party: dict, company: dict) -> dict:
+    """Use an existing contract only when its owner, organization and role are exact."""
+    request = _party_request(party, "customer")
+    organization_request = (None, _party_key(company.get("inn"), company.get("kpp")))
+    organization = (await _catalog_lookup(session, "organization", {organization_request})).get(
+        organization_request
+    )
+    owner = (await _catalog_lookup(session, "counterparty", {request})).get(request)
+    if not owner or not organization:
+        return {}
+    entries = (await session.scalars(select(OneCODataCatalogEntry).join(
+        OneCODataCatalogState, (OneCODataCatalogEntry.kind == OneCODataCatalogState.kind)
+        & (OneCODataCatalogEntry.scan == OneCODataCatalogState.active_scan),
+    ).where(
+        OneCODataCatalogEntry.kind == "contract",
+        OneCODataCatalogEntry.data["owner"].as_string() == owner,
+        OneCODataCatalogEntry.data["organization"].as_string() == organization,
+        OneCODataCatalogEntry.data["role"].as_string() == "СПокупателем",
+    ))).all()
+    active = [entry for entry in entries if not entry.data.get("deleted")
+              and not entry.data.get("folder")]
+    if len(active) != 1:
+        return {}
+    entry = active[0]
+    name = _text(entry.data.get("name"))
+    if not name or name.upper().startswith("ТЕСТОВЫЙ"):
+        return {}
+    date = _text(entry.data.get("date"))[:10]
+    return {"guid": entry.ref, "name": name, "number": entry.data.get("number"),
+            "date": date if date and date != "0001-01-01" else None}
+
+
+async def _party_via_contract(session, key, contract, role, organization):
+    """A configured contract may identify the correct owner among duplicate tax keys."""
+    if not key or not organization or not contract:
+        return None
+    guid = contract.get("guid")
+    number, date = _text(contract.get("number")), _text(contract.get("date"))[:10]
+    if not guid and (not number or not date or date == "0001-01-01"):
+        return None
+    if _text(contract.get("name")).upper().startswith("ТЕСТОВЫЙ"):
+        return None
+    entries = (await session.scalars(select(OneCODataCatalogEntry).join(
+        OneCODataCatalogState, (OneCODataCatalogEntry.kind == OneCODataCatalogState.kind)
+        & (OneCODataCatalogEntry.scan == OneCODataCatalogState.active_scan),
+    ).where(or_(
+        (OneCODataCatalogEntry.kind == "counterparty")
+        & (OneCODataCatalogEntry.match_key == key),
+        (OneCODataCatalogEntry.kind == "contract")
+        & (OneCODataCatalogEntry.data["organization"].as_string() == organization)
+        & (OneCODataCatalogEntry.data["role"].as_string() == role),
+    )))).all()
+    active = [entry for entry in entries if not entry.data.get("deleted")
+              and not entry.data.get("folder")]
+    owners = {entry.ref for entry in active if entry.kind == "counterparty"}
+    matches = [entry for entry in active if entry.kind == "contract"
+               and entry.data.get("owner") in owners
+               and ((entry.ref == guid) if guid else (
+                   _text(entry.data.get("number")) == number
+                   and _text(entry.data.get("date"))[:10] == date
+               ))]
+    if len(matches) == 1:
+        return matches[0].data["owner"], matches[0].ref
+    return None
+
+
 async def resolve_payload_catalogs(
     session: AsyncSession, payload: dict, company: dict | None = None,
 ) -> dict:
@@ -235,10 +307,19 @@ async def resolve_payload_catalogs(
         if not party:
             continue
         request = _party_request(party, role)
-        ref = (await _catalog_lookup(session, "counterparty", {request})).get(request)
+        contract = party.get("one_c_contract") or {}
+        try:
+            ref = (await _catalog_lookup(session, "counterparty", {request})).get(request)
+        except AmbiguousCatalogMatch:
+            match = await _party_via_contract(
+                session, request[1], contract,
+                "СПокупателем" if role == "customer" else "СПоставщиком", organization,
+            )
+            if match is None:
+                raise
+            ref, contract["guid"] = match
         if ref:
             party["_odata_ref"] = ref
-        contract = party.get("one_c_contract") or {}
         if contract and not contract.get("guid") and party.get("id") and organization:
             key = _contract_key(ref or request[0],
                                 "СПокупателем" if role == "customer" else "СПоставщиком",

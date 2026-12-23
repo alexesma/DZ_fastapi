@@ -1276,16 +1276,33 @@ async def get_one_c_outbox_status(session: AsyncSession) -> dict[str, Any]:
     }
 
 
+def latest_exchange_event():
+    """Filter active problems to the latest accounting operation per document."""
+    newer = OneCExchangeEvent.__table__.alias("newer_exchange_event")
+    return ~select(newer.c.id).where(
+        newer.c.entity_type == OneCExchangeEvent.entity_type,
+        newer.c.entity_id == OneCExchangeEvent.entity_id,
+        newer.c.id > OneCExchangeEvent.id,
+    ).exists()
+
+
 def serialize_one_c_event(
     event: OneCExchangeEvent,
     *,
     include_payload: bool = True,
 ) -> dict[str, Any]:
+    payload = event.payload or {}
+    party_role = "customer" if payload.get("customer") else "provider"
+    party = payload.get(party_role) or {}
     result = {
         "id": event.id,
         "event_uid": event.event_uid,
         "entity_type": event.entity_type,
         "entity_id": event.entity_id,
+        "document_number": payload.get("document_number"),
+        "party_role": party_role if party else None,
+        "party_id": party.get("id"),
+        "party_name": party.get("name"),
         "event_type": event.event_type,
         "payload_version": event.payload_version,
         "idempotency_key": event.idempotency_key,

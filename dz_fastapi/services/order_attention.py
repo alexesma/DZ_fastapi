@@ -57,7 +57,6 @@ async def collect_order_attention(
             .join(Provider, Provider.id == SupplierOrder.provider_id)
             .where(
                 SupplierOrder.status == SUPPLIER_ORDER_STATUS.ERROR,
-                SupplierOrder.created_at >= since,
             )
             .order_by(SupplierOrder.created_at.desc())
         )
@@ -82,6 +81,8 @@ async def collect_order_attention(
         .where(
             SupplierOrderItem.supplier_order_id == SupplierOrder.id,
             SupplierOrderItem.confirmed_quantity.is_(None),
+            func.coalesce(SupplierOrderItem.received_quantity, 0) < SupplierOrderItem.quantity,
+            SupplierOrderItem.auto_refused_at.is_(None),
         )
         .exists()
     )
@@ -105,8 +106,8 @@ async def collect_order_attention(
             select(Provider.id, Provider.name, func.count(SupplierOrder.id))
             .join(SupplierOrder, SupplierOrder.provider_id == Provider.id)
             .where(
-                Provider.order_stub_enabled.is_(True),
-                SupplierOrder.created_at >= since,
+                SupplierOrder.sent_to_stub.is_(True),
+                SupplierOrder.sent_at >= since,
             )
             .group_by(Provider.id, Provider.name)
             .order_by(func.count(SupplierOrder.id).desc())
@@ -166,8 +167,15 @@ async def collect_order_attention(
                 customer_price is not None and answered > float(customer_price)
             ),
         })
-    # Сначала позиции, где закупка дороже цены клиента, затем по размеру изменения.
-    price_entries.sort(key=lambda e: (not e["above_customer_price"], -abs(e["change_pct"])))
+    # Снижение цены — информация, превышение закупочной цены — задача менеджера.
+    price_increases = [
+        entry for entry in price_entries if entry["response_price"] > entry["ordered_price"]
+    ]
+    price_decreases = [
+        entry for entry in price_entries if entry["response_price"] < entry["ordered_price"]
+    ]
+    price_increases.sort(key=lambda e: (not e["above_customer_price"], -abs(e["change_pct"])))
+    price_decreases.sort(key=lambda e: -abs(e["change_pct"]))
 
     def supplier_entry(order: SupplierOrder, name: str, moment: datetime | None) -> dict:
         return {
@@ -208,9 +216,13 @@ async def collect_order_attention(
             ],
         },
         "supplier_price_changed": {
-            "count": len(price_entries),
-            "above_customer_price": sum(e["above_customer_price"] for e in price_entries),
-            "items": price_entries[:LIST_LIMIT],
+            "count": len(price_increases),
+            "above_customer_price": sum(e["above_customer_price"] for e in price_increases),
+            "items": price_increases[:LIST_LIMIT],
+        },
+        "supplier_price_decreased": {
+            "count": len(price_decreases),
+            "items": price_decreases[:LIST_LIMIT],
         },
         "providers_on_stub": {
             "count": len(stub_rows),

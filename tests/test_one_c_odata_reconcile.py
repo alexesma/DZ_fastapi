@@ -55,6 +55,10 @@ async def test_catalog_match_uses_complete_scan_and_detects_ambiguity(test_sessi
         {"ref": party, "inn": customer["inn"], "kpp": customer["kpp"]},
         {"ref": str(uuid4()), "inn": customer["inn"], "kpp": customer["kpp"]},
     ])
+    resolved = await resolve_payload_catalogs(test_session, payload, company)
+    assert resolved["customer"]["_odata_ref"] == party
+    assert resolved["customer"]["one_c_contract"]["guid"] == contract
+    payload["customer"]["one_c_contract"]["number"] = "неизвестный"
     with pytest.raises(ValueError, match="неоднозначное"):
         await resolve_payload_catalogs(test_session, payload, company)
 
@@ -295,3 +299,27 @@ async def test_import_return_matches_original_and_prevents_duplicates(
     assert (await import_unf_return(test_session, kind, return_ref, basis.id, None)) == {
         "id": doc.id, "created": False,
     }
+
+
+@pytest.mark.asyncio
+async def test_existing_customer_contract_requires_unique_owner_and_organization(test_session):
+    from dz_fastapi.services.one_c_enterprise_data_export import _guid
+    from dz_fastapi.services.one_c_odata_reconcile import existing_customer_contract
+
+    customer = {"id": 71, "name": "Тест"}
+    party = _guid("counterparty", "customer:71")
+    organization = str(uuid4())
+    contract = str(uuid4())
+    company = {"inn": "7702345678", "kpp": "770201001"}
+    await store_catalog_page(test_session, "organization", str(uuid4()), 0, [
+        {"ref": organization, **company},
+    ])
+    await store_catalog_page(test_session, "counterparty", str(uuid4()), 0, [{"ref": party}])
+    row = {"ref": contract, "owner": party, "role": "СПокупателем", "name": "Основной договор",
+           "organization": organization}
+    await store_catalog_page(test_session, "contract", str(uuid4()), 0, [row])
+    assert (await existing_customer_contract(test_session, customer, company))["guid"] == contract
+    await store_catalog_page(test_session, "contract", str(uuid4()), 0, [
+        row, {**row, "ref": str(uuid4())},
+    ])
+    assert not await existing_customer_contract(test_session, customer, company)

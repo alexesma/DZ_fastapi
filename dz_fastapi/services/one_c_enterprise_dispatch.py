@@ -57,6 +57,7 @@ from dz_fastapi.services.one_c_mapping_check import (
     summarize,
 )
 from dz_fastapi.services.one_c_odata_reconcile import (
+    existing_customer_contract,
     expected_from_objects,
     resolve_payload_catalogs,
 )
@@ -79,6 +80,7 @@ from dz_fastapi.services.one_c_outbox import (
     build_supplier_order_snapshot,
     enqueue_one_c_event,
     event_can_be_rebuilt,
+    latest_exchange_event,
     resolve_snapshot_nomenclature,
 )
 from dz_fastapi.services.one_c_production_dependencies import (
@@ -536,7 +538,16 @@ async def _build_current_payload(
         current = await resolve_snapshot_nomenclature(session, current)
         contract = await customer_contract_data(session, customer)
         if not (contract["guid"] or contract["name"] or contract["number"]):
-            raise ValueError(f"У покупателя заказа №{order.id} не задан основной договор для УНФ")
+            try:
+                company = await _company(session, await event_company_id(session, event))
+            except ValueError:
+                company = None
+            if company:
+                contract = await existing_customer_contract(session, current["customer"], company)
+            if not (contract.get("guid") or contract.get("name") or contract.get("number")):
+                raise ValueError(
+                    f"У покупателя заказа №{order.id} не задан основной договор для УНФ"
+                )
         return {
             **event.payload,
             "items": current.get("items") or [],
@@ -557,7 +568,7 @@ async def _build_current_payload(
         if ensure_provider_contract(provider):
             session.add(provider)
             await session.flush()
-        return {
+        return await resolve_snapshot_nomenclature(session, {
             **event.payload,
             "provider": {
                 **(event.payload.get("provider") or {}),
@@ -568,7 +579,7 @@ async def _build_current_payload(
                     "guid": provider.one_c_contract_guid,
                 },
             },
-        }
+        })
     if event.entity_type in {ENTITY_CUSTOMER_RETURN, ENTITY_SUPPLIER_RETURN}:
         if event.event_type == EVENT_CANCELLED:
             return event.payload
@@ -627,6 +638,8 @@ async def _current_payload(
                    "_unf_ref": event.payload.get("_unf_ref")}
         if event.event_type == EVENT_CANCELLED and not payload["accounting_number"]:
             raise ValueError("Для отмены сначала требуется номер документа из УНФ")
+    if event.ed_unf_ref:
+        payload = {**payload, "_unf_ref": event.ed_unf_ref}
     return payload
 
 
@@ -662,10 +675,12 @@ async def current_event_payload(
 async def recheck_enterprise_preparation_errors(
     session: AsyncSession, *, after_id: int = 0, limit: int = 50, apply: bool = False,
     retry_before: datetime | None = None, entity_types: list[str] | None = None,
-    first_event_id: int = 1,
+    first_event_id: int = 1, event_id: int | None = None,
 ) -> dict[str, Any]:
     """Revalidate only previously blocked and never sent documents."""
-    retry_scope = [OneCExchangeEvent.id >= first_event_id]
+    retry_scope = [OneCExchangeEvent.id >= first_event_id, latest_exchange_event()]
+    if event_id is not None:
+        retry_scope.append(OneCExchangeEvent.id == event_id)
     if retry_before is not None:
         retry_scope.append(OneCExchangeEvent.updated_at <= retry_before)
     ordering = (OneCExchangeEvent.updated_at, OneCExchangeEvent.id) if retry_before else (
@@ -679,7 +694,7 @@ async def recheck_enterprise_preparation_errors(
             *retry_scope,
             OneCExchangeEvent.id > after_id,
             OneCExchangeEvent.entity_type.in_(entity_types),
-            OneCExchangeEvent.event_type == EVENT_POSTED,
+            OneCExchangeEvent.event_type.in_((EVENT_POSTED, EVENT_CANCELLED)),
             OneCExchangeEvent.ed_last_error.is_not(None),
             OneCExchangeEvent.ed_message_no.is_(None),
             OneCExchangeEvent.ed_sent_at.is_(None),

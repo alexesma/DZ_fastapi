@@ -35,6 +35,8 @@ async def test_collect_attention_groups_each_problem():
         [(10, "A-1", "bounced")],
         [(SimpleNamespace(
             oem_number="X1", brand_name="TOYOTA", price=100, response_price=110,
+        ), 2, "FKT", 105), (SimpleNamespace(
+            oem_number="Y2", brand_name="TOYOTA", price=100, response_price=70,
         ), 2, "FKT", 105)],
     ]
     session = SimpleNamespace(execute=AsyncMock(side_effect=[
@@ -51,5 +53,6 @@ async def test_collect_attention_groups_each_problem():
     assert changed["count"] == 1
     assert changed["above_customer_price"] == 1
     assert changed["items"][0]["change_pct"] == 10.0
+    assert data["supplier_price_decreased"]["count"] == 1
     assert data["providers_on_stub"]["items"][0]["orders"] == 4
     assert data["customer_replies_failed"]["items"][0]["order_number"] == "A-1"

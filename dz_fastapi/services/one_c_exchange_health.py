@@ -24,6 +24,7 @@ from dz_fastapi.services.notifications import create_admin_notifications
 from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data import get_exchange_status
 from dz_fastapi.services.one_c_enterprise_dispatch import enabled_enterprise_entities
+from dz_fastapi.services.one_c_outbox import latest_exchange_event
 from dz_fastapi.services.one_c_production_dependencies import (
     outstanding_production_dependencies,
     production_wait_message,
@@ -40,17 +41,22 @@ STALL_MINUTES = max(
 )
 REMIND_EVERY = timedelta(hours=3)
 WORK_HOURS = range(8, 20)
-ERROR_CATEGORIES = ("contract", "nomenclature", "quantity", "price", "party", "other")
+ERROR_CATEGORIES = (
+    "posting", "marking", "contract", "nomenclature", "quantity", "price", "party", "other",
+)
 
 
 def enterprise_error_category():
     error = OneCExchangeEvent.ed_last_error
     return case(
+        (OneCExchangeEvent.ed_message_no.is_not(None), "posting"),
+        (or_(error.ilike("%число ки%"), error.ilike("%коды маркировки%"),
+             error.ilike("%поэкземпляр%"), error.ilike("%ки повторяется%")), "marking"),
         (error.ilike("%договор%"), "contract"),
         (error.ilike("%номенклатур%"), "nomenclature"),
         (error.ilike("%количество%"), "quantity"),
         (error.ilike("%цен%"), "price"),
-        (error.ilike("%контрагент%"), "party"),
+        (or_(error.ilike("%контрагент%"), error.ilike("%counterparty%")), "party"),
         else_="other",
     )
 
@@ -119,6 +125,7 @@ async def exchange_health(
             .where(
                 *scope,
                 OneCExchangeEvent.ed_last_error.is_not(None),
+                latest_exchange_event(),
             )
             .group_by(category)
         )
