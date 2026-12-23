@@ -55,6 +55,7 @@ def require_gateway_host(request: Request):
 async def launch_workspace(
     data: LaunchRequest,
     request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ):
@@ -87,6 +88,7 @@ async def launch_workspace(
         ticket_expires_at=now + timedelta(seconds=90), expires_at=expires, target=target,
     ))
     await session.commit()
+    response.headers["Cache-Control"] = "no-store"
     return {"start_url": origin + START_PATH, "ticket": ticket, "expires_at": expires}
 
 

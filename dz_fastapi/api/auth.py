@@ -52,6 +52,7 @@ async def register(
 @router.post("/auth/login", response_model=UserResponse)
 async def login(
     response: Response,
+    request: Request,
     user_in: UserLogin,
     session: AsyncSession = Depends(get_session),
 ):
@@ -69,6 +70,10 @@ async def login(
             minutes=settings.jwt_access_token_expire_minutes
         ),
     )
+    from dz_fastapi.services.one_c_workspace import revoke_login_workspaces
+
+    await revoke_login_workspaces(session, request.cookies.get(settings.auth_cookie_name))
+    await session.commit()
     _set_auth_cookie(response, token)
     return user
 
