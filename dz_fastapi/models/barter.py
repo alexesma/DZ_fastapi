@@ -62,3 +62,20 @@ class BarterCashPayment(Base):
     supplier_payment_id = Column(Integer, ForeignKey("supplierpayment.id", ondelete="SET NULL"))
     created_by = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
     created_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
+class BarterItemReview(Base):
+    """Saved inspection of the original physical allocations of a shipment line."""
+
+    __tablename__ = "barter_item_review"
+    __table_args__ = (UniqueConstraint("account_id", "month", "shipment_item_id"),)
+
+    account_id = Column(
+        Integer, ForeignKey("barter_account.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    month = Column(Date, nullable=False)
+    shipment_item_id = Column(Integer, nullable=False)
+    selections = Column(JSON, nullable=False)
+    review_note = Column(String(2000), nullable=True)
+    reviewed_by = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
+    reviewed_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)

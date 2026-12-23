@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -14,11 +15,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.barter import BarterAccount, BarterCashPayment, BarterMonthClose
+from dz_fastapi.models.barter import (
+    BarterAccount,
+    BarterCashPayment,
+    BarterItemReview,
+    BarterMonthClose,
+)
 from dz_fastapi.models.finance import CustomerPayment, PaymentMethod, SupplierPayment
 from dz_fastapi.models.partner import Customer, Provider
 from dz_fastapi.models.user import User
 from dz_fastapi.services.barter import fingerprint, month_end, reconciliation
+from dz_fastapi.services.barter_item_review import export_review, review_data
 
 router = APIRouter(prefix="/barter", tags=["Barter"], dependencies=[Depends(require_admin)])
 
@@ -319,3 +326,108 @@ async def register_cash_payment(
     result = {"id": payment.id, "kind": "customer_payment" if incoming else "supplier_payment"}
     await session.commit()
     return result
+
+
+class AllocationSelection(BaseModel):
+    id: int = Field(gt=0)
+    fingerprint: str = Field(min_length=64, max_length=64)
+
+
+class ItemReviewRequest(BaseModel):
+    month: date
+    selections: list[AllocationSelection] = Field(max_length=1000)
+    review_note: str | None = Field(default=None, max_length=2000)
+    paper_confirmed: bool = False
+
+
+@router.get("/accounts/{account_id}/item-review")
+async def get_item_review(
+    account_id: int, month: date = Query(...), session: AsyncSession = Depends(get_session)
+):
+    account = await _get_account(session, account_id)
+    _validate_month(account, month)
+    return await review_data(session, account, month)
+
+
+@router.put("/accounts/{account_id}/item-review/{shipment_item_id}")
+async def save_item_review(
+    account_id: int,
+    shipment_item_id: int,
+    data: ItemReviewRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    account = await _get_account(session, account_id, locked=True)
+    _validate_month(account, data.month)
+    current = await review_data(session, account, data.month, shipment_item_id=shipment_item_id)
+    sale = next((row for row in current["sales"] if row["id"] == shipment_item_id), None)
+    if sale is None:
+        raise HTTPException(404, "Строка реализации не найдена в данном периоде")
+    selected = {selection.id: selection.fingerprint for selection in data.selections}
+    if len(selected) != len(data.selections):
+        raise HTTPException(422, "Одна партия выбрана несколько раз")
+    candidates = current["candidates"].get(shipment_item_id, [])
+    checked = [
+        row
+        for row in candidates
+        if row["eligible"] and selected.get(row["id"]) == row["fingerprint"]
+    ]
+    if len(checked) != len(selected):
+        raise HTTPException(
+            409, "Состав или документы фактических партий изменились. Обновите сверку"
+        )
+    if sum(row["quantity"] for row in checked) > min(sale["quantity"], sale["review_quantity"]):
+        raise HTTPException(422, "Количество превышает фактическую реализацию")
+    note = (data.review_note or "").strip() or None
+    if any(row["requires_paper_review"] for row in checked) and not (data.paper_confirmed and note):
+        raise HTTPException(
+            422, "Подтвердите проверку бумажных первичных документов и укажите основание"
+        )
+    review = await session.scalar(
+        select(BarterItemReview).where(
+            BarterItemReview.account_id == account.id,
+            BarterItemReview.month == data.month,
+            BarterItemReview.shipment_item_id == shipment_item_id,
+        )
+    )
+    if review is None:
+        review = BarterItemReview(
+            account_id=account.id, month=data.month, shipment_item_id=shipment_item_id
+        )
+        session.add(review)
+    review.selections = checked
+    review.review_note = note
+    review.reviewed_by = user.id
+    review.reviewed_at = now_moscow()
+    result = {
+        **sale,
+        "checked_quantity": sum(row["quantity"] for row in checked),
+        "selected_ids": [row["id"] for row in checked],
+        "review_note": note,
+        "reviewed_by": user.id,
+        "reviewed_at": review.reviewed_at.isoformat(),
+        "stale": False,
+    }
+    await session.commit()
+    return {
+        "saved": True,
+        "checked_quantity": result["checked_quantity"],
+        "sale": result,
+        "candidates": candidates,
+    }
+
+
+@router.get("/accounts/{account_id}/item-review/export")
+async def download_item_review(
+    account_id: int, month: date = Query(...), session: AsyncSession = Depends(get_session)
+):
+    account = await _get_account(session, account_id)
+    _validate_month(account, month)
+    data = await review_data(session, account, month)
+    stream = export_review(account, month, data)
+    filename = f"barter_review_{account_id}_{month:%Y-%m}.xlsx"
+    return StreamingResponse(
+        stream,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
