@@ -97,6 +97,7 @@ from dz_fastapi.services import supplier_api, tiss_orders
 from dz_fastapi.services.credit_control import assert_customer_credit_available
 from dz_fastapi.services.customer_order_identity import (
     canonical_order_number,
+    clean_order_number,
     lock_customer_order_identity,
     match_customer_order,
 )
@@ -1268,7 +1269,7 @@ def _parse_excel_order(
         ):
             value = row[order_number_col - 1]
             if value is not None and str(value).strip():
-                order_number = str(value).strip()
+                order_number = clean_order_number(value)
         if row_idx < start_row:
             continue
         oem = row[oem_col - 1] if oem_col - 1 < len(row) else None
@@ -1344,7 +1345,7 @@ def _parse_csv_order(
         ):
             value = row[config.order_number_column]
             if not pd.isna(value) and str(value).strip():
-                order_number = str(value).strip()
+                order_number = clean_order_number(value)
         if idx + 1 < start_row:
             continue
         oem = row[config.oem_col]
@@ -1423,7 +1424,7 @@ def _parse_xls_order(
         ):
             value = row[config.order_number_column]
             if not pd.isna(value) and str(value).strip():
-                order_number = str(value).strip()
+                order_number = clean_order_number(value)
         if idx + 1 < start_row:
             continue
         oem = row[config.oem_col]
@@ -6765,6 +6766,14 @@ async def process_customer_orders(
                 duplicate_partssoft_order.source_filename = filename
                 duplicate_partssoft_order.file_hash = file_hash
                 duplicate_partssoft_order.identity_match_basis = duplicate_match.basis
+                # the site had no client number of its own: take the one from the letter
+                email_number = order_number_file or order_number_hint
+                if email_number and not clean_order_number(
+                    (duplicate_partssoft_order.external_payload or {}).get(
+                        "load_order_client_number"
+                    )
+                ):
+                    duplicate_partssoft_order.order_number = email_number
                 if duplicate_partssoft_order.processing_owner == "PARTS_SOFT_SITE":
                     duplicate_partssoft_order.processing_owner = "REVIEW_REQUIRED"
                     duplicate_partssoft_order.processing_state = "EMAIL_SOURCE_CONFLICT"

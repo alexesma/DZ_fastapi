@@ -43,6 +43,7 @@ from dz_fastapi.models.user import User, UserRole, UserStatus
 from dz_fastapi.schemas.order import OrderPositionOut
 from dz_fastapi.services.customer_order_identity import (
     canonical_order_number,
+    clean_order_number,
     lock_customer_order_identity,
     match_customer_order,
 )
@@ -190,7 +191,7 @@ def _partssoft_registration_source(customer: dict[str, Any]) -> str | None:
 
 def _remote_order_number(order: dict[str, Any]) -> str:
     for key in ("load_order_client_number", "id_1c", "external_crm_id", "order_id"):
-        value = _text(order.get(key))
+        value = clean_order_number(_text(order.get(key)))
         if value:
             return value
     return _text(order.get("id"))

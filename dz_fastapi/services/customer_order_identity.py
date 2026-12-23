@@ -30,6 +30,23 @@ _GENERIC_BRAND_WORDS = {
 }
 
 
+_NUMBER_LABEL_RE = re.compile(
+    r"^\s*(?:заказы?(?![\w-])\s*(?:(?:поставщику|клиента)(?![\w-])\s*)?)?"
+    r"(?:№|#|номер(?![\w-]))?\s*",
+    re.IGNORECASE,
+)
+_NUMBER_DATE_TAIL_RE = re.compile(
+    r"\s+от(?:\s+\d{1,2}\.\d{1,2}\.\d{2,4}.*)?\s*$", re.IGNORECASE,
+)
+
+
+def clean_order_number(value: Any) -> str | None:
+    """Keep only the number itself: «Заказ № 52495 от 23.12.2026» -> «52495»."""
+    text_value = _NUMBER_DATE_TAIL_RE.sub("", str(value or ""))
+    text_value = _NUMBER_LABEL_RE.sub("", text_value).strip()
+    return text_value if any(char.isdigit() for char in text_value) else None
+
+
 @dataclass(frozen=True)
 class CustomerOrderMatch:
     order: Any

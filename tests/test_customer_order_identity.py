@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
-from dz_fastapi.services.customer_order_identity import match_customer_order
+import pytest
+
+from dz_fastapi.services.customer_order_identity import clean_order_number, match_customer_order
 
 NOW = datetime(2026, 9, 16, 8, 20, tzinfo=timezone.utc)
 
@@ -103,3 +105,26 @@ def test_missing_dates_require_close_timestamps():
     incoming = _incoming("ORDER-1")
     incoming["date"] = None
     assert _match([order], incoming) is None
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("Заказ № 52495 от 23.12.2026 13:51:00", "52495"),
+        ("№ 52421 от", "52421"),
+        ("№А-261222-01929 от", "А-261222-01929"),
+        ("Заказ поставщику 91580 от 22.12.2026", "91580"),
+        ("Заказ поставщику номер 00000106621", "00000106621"),
+        (
+            "Заказ поставщику № 0000-035012,035023 от 23.12.2026",
+            "0000-035012,035023",
+        ),
+        ("ГРУТ-419011", "ГРУТ-419011"),
+        ("site-222137-Avtek (898)", "site-222137-Avtek (898)"),
+        ("#", None),
+        ("Заказ", None),
+        (None, None),
+    ],
+)
+def test_clean_order_number(raw, expected):
+    assert clean_order_number(raw) == expected
