@@ -280,6 +280,8 @@ class Bridge:
             "surplus": ("Document_ОприходованиеЗапасов", self.surplus_body),
         }[kind]
         ref = str(UUID(job["ref"]))
+        for card in job.get("cards") or []:
+            self.ensure_card(card)
         # A repeated job must find the document it already created, not add another.
         row = self.document(collection, ref)
         if row is None:
@@ -298,6 +300,61 @@ class Bridge:
             row = self.document(collection, ref)
         return {"ref": ref, "number": row["Number"], "date": row["Date"],
                 "posted": row["Posted"], "error": error}
+
+    def ensure_card(self, card):
+        """Create a missing product, counterparty or contract under our GUID."""
+        kind = card["kind"]
+        collection, condition, keys = {
+            "product": ("Catalog_Номенклатура", {"ТипНоменклатуры": "Запас"}, (
+                "ЕдиницаИзмерения_Key", "КатегорияНоменклатуры_Key",
+                "КоэффициентЕдиницыДляОтчетов", "МетодОценки",
+                "НаправлениеДеятельности_Key", "СпособПополнения", "ВидСтавкиНДС",
+                "СчетУчетаЗапасов_Key", "СчетУчетаЗатрат_Key", "ТипНоменклатуры",
+                "ФиксированнаяСтоимость",
+            )),
+            "counterparty": ("Catalog_Контрагенты", {"Покупатель": True}, (
+                "ВестиРасчетыПоДоговорам", "ВестиРасчетыПоДокументам",
+                "ВестиРасчетыПоЗаказам", "ВестиУчетОплатыПоСчетам", "СтранаРегистрации_Key",
+                "СчетУчетаАвансовПокупателя_Key", "СчетУчетаАвансовПоставщику_Key",
+                "СчетУчетаРасчетовСПокупателем_Key", "СчетУчетаРасчетовСПоставщиком_Key",
+            )),
+            "contract": ("Catalog_ДоговорыКонтрагентов", {}, ("ВалютаРасчетов_Key",)),
+        }[kind]
+        ref = str(UUID(card["ref"]))
+        if self.document(collection, ref) is not None:
+            return
+        # UNF returns nothing for "$filter=DeletionMark eq false" on some
+        # catalogues, so the sample is chosen here.
+        rows = [row for row in self.request(
+            UNF, quote(collection), self.odata_headers, {"$top": 50, "$format": "json"},
+        )["value"] if not row.get("DeletionMark") and not row.get("IsFolder")
+            and all(row.get(key) == value for key, value in condition.items())]
+        if not rows:
+            raise ValueError(f"В УНФ нет карточки-образца: {collection}")
+        body = {**self.defaults(rows[0], keys), "Ref_Key": ref, "Description": card["name"][:100]}
+        if kind == "product":
+            body.update({"Code": card["code"], "Артикул": card["article"],
+                         "НаименованиеПолное": card["name"]})
+        elif kind == "counterparty":
+            person = "ФизическоеЛицо" if len(card["inn"]) == 12 else "ЮридическоеЛицо"
+            body.update({
+                "НаименованиеПолное": card["name"], "ИНН": card["inn"], "КПП": card["kpp"],
+                "ВидКонтрагента": person, "ЮридическоеФизическоеЛицо": person,
+                "Покупатель": card["role"] == "customer",
+                "Поставщик": card["role"] == "provider",
+            })
+        else:
+            body.update({
+                "Owner": card["owner"], "Owner_Type": "StandardODATA.Catalog_Контрагенты",
+                "Организация_Key": card["organization"],
+                "ВидДоговора": "СПокупателем" if card["role"] == "customer"
+                else "СПоставщиком",
+                "НомерДоговора": card["number"],
+            })
+            if card["date"]:
+                body["ДатаДоговора"] = card["date"] + "T00:00:00"
+        self.send(collection, body)
+        LOG.info("Created %s card %s", kind, ref)
 
     def place_on_warehouses(self, collection, ref, row):
         """Write every line off the warehouse that actually holds the goods."""

@@ -158,3 +158,24 @@ async def test_document_dropped_from_a_replaced_message_is_queued_again(test_ses
     assert requeued == [lost.id]
     assert lost.ed_message_no is None and lost.ed_sent_at is None
     assert read.ed_message_no == 5 and waiting.ed_message_no == 6
+
+
+def test_missing_cards_use_the_same_guids_as_the_file_exchange():
+    payload = {
+        "_odata_organization_ref": "org",
+        "customer": {"id": 7, "name": "Клиент", "inn": "7606117666", "kpp": "760601001",
+                     "one_c_contract": {"number": "1", "date": "2026-01-01"}},
+        "items": [
+            {"autopart": {"autopart_id": 5, "oem": "A1", "brand": "VAG", "name": "Кольцо"}},
+            {"autopart": {"autopart_id": 6, "_odata_ref": "known"}},
+        ],
+    }
+
+    cards = writer._missing_cards(payload, "customer")
+
+    assert [card["kind"] for card in cards] == ["product", "counterparty", "contract"]
+    assert cards[0]["ref"] == writer._guid("autopart", 5)
+    assert cards[0]["code"] == "DZ-5" and cards[0]["name"] == "VAG A1 Кольцо"
+    assert payload["items"][0]["autopart"]["_odata_ref"] == cards[0]["ref"]
+    assert cards[2]["owner"] == cards[1]["ref"] == payload["customer"]["_odata_ref"]
+    assert cards[2]["ref"] == writer._guid("customer-contract", 7)

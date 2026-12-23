@@ -18,12 +18,13 @@ from dz_fastapi.models.one_c import OneCExchangeEvent, OneCODataCatalogEntry, On
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import (
     DATA_NS,
+    _guid,
     _warehouse,
     event_document_number,
     event_document_ref,
 )
 from dz_fastapi.services.one_c_mapping_check import check_payload, format_errors
-from dz_fastapi.services.one_c_odata_reconcile import resolve_payload_catalogs
+from dz_fastapi.services.one_c_odata_reconcile import _party_request, resolve_payload_catalogs
 from dz_fastapi.services.one_c_odata_revision import revision_filter
 
 _JOB_LIMIT = 3
@@ -140,6 +141,58 @@ async def _resolved_payload(session: AsyncSession, event: OneCExchangeEvent) -> 
     return payload
 
 
+def _missing_cards(payload: dict, role: str | None) -> list[dict]:
+    """Catalogue entries UNF must have before the document; refs go into payload.
+
+    The GUIDs are the ones the file exchange uses, so neither way duplicates them.
+    """
+    cards = []
+    for item in payload.get("items") or []:
+        product = _product(item)
+        part_id = product.get("autopart_id")
+        article = product.get("oem") or item.get("oem")
+        # Packaging measured in centimetres needs its own unit: left to the exchange.
+        if product.get("_odata_ref") or not part_id or article == "DZPACKAGE":
+            continue
+        product["_odata_ref"] = _guid("autopart", part_id)
+        name = " ".join(str(value).strip() for value in (
+            product.get("brand") or item.get("brand"), article,
+            product.get("name") or item.get("name"),
+        ) if value)
+        cards.append({"kind": "product", "ref": product["_odata_ref"],
+                      "code": f"DZ-{part_id}", "article": article or "", "name": name})
+    if role is None:
+        return cards
+    party = payload.get(role) or {}
+    name = party.get("legal_name") or party.get("name")
+    generated = _party_request(party, role)[0]
+    ref = party.get("_odata_ref") or generated
+    if not ref or not name:
+        return cards
+    if ref == generated:
+        party["_odata_ref"] = ref
+        cards.append({"kind": "counterparty", "ref": ref, "name": name, "role": role,
+                      "inn": party.get("inn") or "", "kpp": party.get("kpp") or ""})
+    contract = party.get("one_c_contract")
+    organization = payload.get("_odata_organization_ref")
+    if not contract or not party.get("id") or not organization:
+        return cards
+    if role == "customer":
+        own = _guid("customer-contract", party["id"])
+    elif contract.get("id"):
+        own = _guid("supplier-document-contract", contract["id"])
+    else:
+        own = _guid("supplier-contract", party["id"])
+    title = contract.get("name") or contract.get("number")
+    if (contract.get("guid") or own) == own and title:
+        contract["guid"] = own
+        cards.append({"kind": "contract", "ref": own, "name": title, "role": role,
+                      "owner": ref, "organization": organization,
+                      "number": contract.get("number") or "",
+                      "date": str(contract.get("date") or "")[:10]})
+    return cards
+
+
 def _job_lines(payload: dict, *, price_key: str = "price", zero_price: bool = False) -> list:
     lines = []
     for item in payload.get("items") or []:
@@ -188,7 +241,9 @@ def _party_refs(payload: dict, role: str, title: str) -> dict:
 
 
 async def _build_job(session: AsyncSession, event: OneCExchangeEvent, payload: dict) -> dict:
+    cards = _missing_cards(payload, "customer")
     return {
+        "cards": cards,
         "event_id": event.id,
         "kind": "shipment",
         "ref": event_document_ref(event.entity_type, payload["document_id"], payload),
@@ -206,6 +261,7 @@ async def _build_job(session: AsyncSession, event: OneCExchangeEvent, payload: d
 async def _build_dependency_job(session: AsyncSession, event: OneCExchangeEvent) -> dict:
     payload = await _resolved_payload(session, event)
     receipt = event.entity_type == "supplier_receipt"
+    cards = _missing_cards(payload, "provider" if receipt else None)
     if receipt:
         refs = _party_refs(payload, "provider", "поставщик")
     else:
@@ -213,6 +269,7 @@ async def _build_dependency_job(session: AsyncSession, event: OneCExchangeEvent)
             raise ValueError("OData: в УНФ не найдена организация")
         refs = {"organization": payload["_odata_organization_ref"]}
     return {
+        "cards": cards,
         "event_id": event.id,
         "kind": "receipt" if receipt else "surplus",
         "ref": event_document_ref(event.entity_type, payload["document_id"], payload),

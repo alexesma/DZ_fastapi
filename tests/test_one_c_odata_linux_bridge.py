@@ -201,3 +201,24 @@ def test_invoice_lines_are_written_off_the_warehouse_that_has_the_goods(bridge):
     patch = bridge.send.call_args.args[1]
     assert patch["ПоложениеСклада"] == "ВТабличнойЧасти"
     assert [line["СтруктурнаяЕдиница_Key"] for line in patch["Запасы"]] == [main, orders]
+
+
+def test_missing_product_card_is_created_once(bridge):
+    ref = str(uuid4())
+    card = {"kind": "product", "ref": ref, "code": "DZ-5", "article": "A1", "name": "VAG A1"}
+    bridge.document = Mock(return_value=None)
+    bridge.request = Mock(return_value={"value": [
+        {"DeletionMark": True}, {"ТипНоменклатуры": "Запас", "МетодОценки": "ПоСредней"},
+    ]})
+    bridge.send = Mock()
+
+    bridge.ensure_card(card)
+
+    body = bridge.send.call_args.args[1]
+    assert body["Ref_Key"] == ref and body["Code"] == "DZ-5"
+    assert body["МетодОценки"] == "ПоСредней"
+
+    bridge.document.return_value = {"Ref_Key": ref}
+    bridge.send.reset_mock()
+    bridge.ensure_card(card)
+    bridge.send.assert_not_called()
