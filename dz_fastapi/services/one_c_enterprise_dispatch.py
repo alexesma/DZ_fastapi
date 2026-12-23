@@ -91,14 +91,14 @@ from dz_fastapi.services.one_c_outbox import (
     latest_exchange_event,
     resolve_snapshot_nomenclature,
 )
+from dz_fastapi.services.one_c_production_dependencies import (
+    outstanding_production_dependencies,
+    production_wait_reason,
+)
 from dz_fastapi.services.one_c_technical_receipts import (
     current_technical_payload,
     sync_technical_receipts,
     technical_receipt_id,
-)
-from dz_fastapi.services.one_c_production_dependencies import (
-    outstanding_production_dependencies,
-    production_wait_reason,
 )
 
 logger = logging.getLogger("dz_fastapi")
