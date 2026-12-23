@@ -170,3 +170,79 @@ async def test_month_close_is_idempotent_and_requires_current_preview(
     history = await async_client.get(base + "/history", params={"month": "2020-01-01"})
     assert len(history.json()) == 1
     assert history.json()[0]["snapshot"]["closing_balance"] == "12.34"
+
+
+@pytest.mark.asyncio
+async def test_register_cash_payments_for_each_direction(
+    test_session,
+    async_client,
+    created_providers,
+    created_customers,
+):
+    from uuid import uuid4
+
+    from dz_fastapi.models.finance import CustomerPayment, PaymentMethod, SupplierPayment
+    from dz_fastapi.models.user import User, UserRole, UserStatus
+
+    test_session.add(
+        User(
+            id=1,
+            email="barter-cash@example.com",
+            password_hash="unused",
+            status=UserStatus.ACTIVE,
+            role=UserRole.ADMIN,
+        )
+    )
+    account = BarterAccount(
+        provider_id=created_providers[0].id,
+        customer_id=created_customers[0].id,
+        name="Cash test",
+        start_date=date(2020, 1, 1),
+        opening_balance=Decimal("100"),
+        unf_operational=True,
+    )
+    test_session.add(account)
+    await test_session.commit()
+    base = f"/barter/accounts/{account.id}"
+    payload = {
+        "request_id": str(uuid4()),
+        "direction": "outgoing",
+        "amount": "30.25",
+        "payment_date": "2020-01-15",
+        "reference": "receipt-1",
+        "notes": "Paid cash",
+    }
+    response = await async_client.post(base + "/cash-payments", json=payload)
+    assert response.status_code == 201, response.text
+    duplicate = await async_client.post(base + "/cash-payments", json=payload)
+    assert duplicate.json() == response.json()
+    conflict = await async_client.post(base + "/cash-payments", json={**payload, "amount": "31"})
+    assert conflict.status_code == 409
+    incoming = {**payload, "request_id": str(uuid4()), "direction": "incoming", "amount": "10.00"}
+    response = await async_client.post(base + "/cash-payments", json=incoming)
+    assert response.status_code == 201, response.text
+    assert response.json()["kind"] == "customer_payment"
+    supplier_payments = (await test_session.scalars(select(SupplierPayment))).all()
+    customer_payments = (await test_session.scalars(select(CustomerPayment))).all()
+    assert len(supplier_payments) == len(customer_payments) == 1
+    assert supplier_payments[0].provider_id == account.provider_id
+    assert customer_payments[0].customer_id == account.customer_id
+    assert (
+        supplier_payments[0].payment_method
+        == customer_payments[0].payment_method
+        == PaymentMethod.CASH
+    )
+    report = await async_client.get(base + "/reconciliation", params={"month": "2020-01-01"})
+    assert report.json()["closing_balance"] == "79.75"
+    assert report.json()["totals"]["customer_payment"] == "10.00"
+    assert report.json()["totals"]["supplier_payment"] == "30.25"
+    assert all(row["payment_method"] == "cash" for row in report.json()["documents"])
+    invalid_date = await async_client.post(
+        base + "/cash-payments",
+        json={
+            **payload,
+            "request_id": str(uuid4()),
+            "payment_date": "2019-12-30",
+        },
+    )
+    assert invalid_date.status_code == 422

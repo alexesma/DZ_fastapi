@@ -343,4 +343,4 @@ __all__ = [
     "PartsSoftDocumentSnapshot",
 ]
 
-from dz_fastapi.models.barter import BarterAccount, BarterMonthClose  # noqa
+from dz_fastapi.models.barter import BarterAccount, BarterCashPayment, BarterMonthClose  # noqa

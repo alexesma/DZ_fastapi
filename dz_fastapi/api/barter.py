@@ -2,7 +2,8 @@
 
 from datetime import date
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -13,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.barter import BarterAccount, BarterMonthClose
+from dz_fastapi.models.barter import BarterAccount, BarterCashPayment, BarterMonthClose
+from dz_fastapi.models.finance import CustomerPayment, PaymentMethod, SupplierPayment
 from dz_fastapi.models.partner import Customer, Provider
 from dz_fastapi.models.user import User
 from dz_fastapi.services.barter import fingerprint, month_end, reconciliation
@@ -239,3 +241,81 @@ async def history(
         }
         for review in reviews
     ]
+
+
+class CashPaymentRequest(BaseModel):
+    request_id: UUID
+    direction: Literal["incoming", "outgoing"]
+    amount: Annotated[Decimal, Field(gt=0, max_digits=12, decimal_places=2)]
+    payment_date: date
+    reference: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=2000)
+
+
+@router.post("/accounts/{account_id}/cash-payments", status_code=201)
+async def register_cash_payment(
+    account_id: int,
+    data: CashPaymentRequest,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    account = await _get_account(session, account_id, locked=True)
+    request_id = str(data.request_id)
+    fields = {
+        "amount": data.amount.quantize(Decimal("0.01")),
+        "payment_date": data.payment_date,
+        "payment_method": PaymentMethod.CASH,
+        "reference": (data.reference or "").strip() or None,
+        "notes": (data.notes or "").strip() or None,
+    }
+    digest = fingerprint(
+        {
+            "direction": data.direction,
+            "amount": str(fields["amount"]),
+            "payment_date": data.payment_date.isoformat(),
+            "reference": fields["reference"],
+            "notes": fields["notes"],
+        }
+    )
+    existing = await session.scalar(
+        select(BarterCashPayment).where(
+            BarterCashPayment.account_id == account.id,
+            BarterCashPayment.request_id == request_id,
+        )
+    )
+    if existing is not None:
+        if existing.fingerprint != digest:
+            raise HTTPException(409, "Эта операция уже зарегистрирована с другими реквизитами")
+        payment_id = existing.customer_payment_id or existing.supplier_payment_id
+        if payment_id is None:
+            raise HTTPException(409, "Платёж был удалён. Проверьте раздел Финансы")
+        return {
+            "id": payment_id,
+            "kind": "customer_payment" if existing.customer_payment_id else "supplier_payment",
+        }
+    if data.payment_date < account.start_date:
+        raise HTTPException(422, "Дата оплаты раньше начала учёта. Учтите её в начальном сальдо")
+    if data.payment_date > now_moscow().date():
+        raise HTTPException(422, "Укажите дату фактической оплаты")
+    # Use the same finance records as bank reconciliation and the normal payment screen.
+    incoming = data.direction == "incoming"
+    payment = (
+        CustomerPayment(customer_id=account.customer_id, **fields)
+        if incoming
+        else SupplierPayment(provider_id=account.provider_id, **fields)
+    )
+    session.add(payment)
+    await session.flush()
+    session.add(
+        BarterCashPayment(
+            account_id=account.id,
+            request_id=request_id,
+            fingerprint=digest,
+            customer_payment_id=payment.id if incoming else None,
+            supplier_payment_id=None if incoming else payment.id,
+            created_by=user.id,
+        )
+    )
+    result = {"id": payment.id, "kind": "customer_payment" if incoming else "supplier_payment"}
+    await session.commit()
+    return result

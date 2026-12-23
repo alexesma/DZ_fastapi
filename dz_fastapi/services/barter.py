@@ -251,7 +251,14 @@ async def _movements(session: AsyncSession, account: BarterAccount, end: date) -
     ):
         rows = (
             await session.execute(
-                select(model.id, model.payment_date, model.reference, model.amount).where(
+                select(
+                    model.id,
+                    model.payment_date,
+                    model.reference,
+                    model.amount,
+                    model.payment_method,
+                    model.notes,
+                ).where(
                     partner == partner_id,
                     model.payment_date >= account.start_date,
                     model.payment_date < end,
@@ -265,6 +272,8 @@ async def _movements(session: AsyncSession, account: BarterAccount, end: date) -
                 "id": row.id,
                 "date": row.payment_date.isoformat(),
                 "number": row.reference or str(row.id),
+                "payment_method": row.payment_method.value,
+                "notes": row.notes,
                 "amount": str(money(row.amount)),
                 "sign": sign,
                 "missing_prices": 0,

@@ -45,3 +45,20 @@ class BarterMonthClose(Base):
     review_note = Column(String(2000), nullable=False)
     reviewed_by = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
     reviewed_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
+class BarterCashPayment(Base):
+    """Idempotency and audit record for a payment registered from barter workspace."""
+
+    __tablename__ = "barter_cash_payment"
+    __table_args__ = (UniqueConstraint("account_id", "request_id"),)
+
+    account_id = Column(
+        Integer, ForeignKey("barter_account.id", ondelete="RESTRICT"), nullable=False
+    )
+    request_id = Column(String(36), nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    customer_payment_id = Column(Integer, ForeignKey("customerpayment.id", ondelete="SET NULL"))
+    supplier_payment_id = Column(Integer, ForeignKey("supplierpayment.id", ondelete="SET NULL"))
+    created_by = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
