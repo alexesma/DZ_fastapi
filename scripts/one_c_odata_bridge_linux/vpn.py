@@ -182,11 +182,10 @@ def main():
                 worker.cycle(started + 52)
                 # Documents waiting for a UNF number are picked up every few seconds.
                 while True:
-                    worker.write_documents()
-                    worker.revise_documents()
+                    worker.deliver()
                     if time.monotonic() - started >= 60 or not vpn_ready():
                         break
-                    time.sleep(10)
+                    time.sleep(5)
             except AuthenticationError as exc:
                 LOG.error("%s; authorization paused until credentials are changed", exc)
                 # A password error must not extend an existing 1C lockout.

@@ -1,5 +1,5 @@
 from unittest.mock import Mock
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
 import pytest
@@ -260,3 +260,13 @@ def test_sample_is_chosen_by_operation(bridge):
     bridge.sample("supplier_return", org)
 
     assert bridge.document.call_args.args[1] == "return"
+
+
+def test_queued_documents_go_ahead_of_background_work(bridge):
+    bridge.write_documents = Mock(side_effect=URLError("down"))
+    bridge.revise_documents = Mock()
+
+    bridge.deliver()
+    bridge.deliver()
+
+    bridge.write_documents.assert_called_once()

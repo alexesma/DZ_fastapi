@@ -30,6 +30,8 @@ COLLECTIONS = {
 }
 LOG = logging.getLogger("one-c-bridge")
 AUTH_FAILURES = {401, 402, 403}
+# Seconds between checks for queued documents while background work goes on.
+DELIVERY_INTERVAL = 5
 # Document kind -> UNF collection and operation.
 DOCUMENTS = {
     "shipment": ("Document_РасходнаяНакладная", "ПродажаПокупателю"),
@@ -78,6 +80,7 @@ class Bridge:
         auth = base64.b64encode(("dz_integration:" + credentials["odata_password"]).encode())
         self.odata_headers = {"Authorization": "Basic " + auth.decode("ascii")}
         self.opener = build_opener(NoRedirect(), ProxyHandler({}))
+        self.delivered_at = float("-inf")
 
     def request(self, base, path, headers, params=None, body=None):
         if base == UNF and not self.vpn_ready():
@@ -144,6 +147,18 @@ class Bridge:
             LOG.info("Write job %s (%s): number=%s posted=%s", job["event_id"],
                      job.get("kind", "shipment"), result.get("number"),
                      result.get("posted", False))
+
+    def deliver(self):
+        """A person waits for queued documents: they go ahead of background work."""
+        if time.monotonic() - self.delivered_at < DELIVERY_INTERVAL:
+            return
+        try:
+            self.write_documents()
+            self.revise_documents()
+        except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
+            LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
+                        getattr(exc, "code", ""))
+        self.delivered_at = time.monotonic()
 
     def send(self, path, body=None, method="POST"):
         url = UNF + quote(path, safe="/(),'?=&$") + ("&" if "?" in path else "?") \
@@ -588,6 +603,7 @@ class Bridge:
         for job in jobs:
             if deadline is not None and time.monotonic() >= deadline:
                 break
+            self.deliver()
             processed += 1
             if job["event_id"] in seen:
                 continue
@@ -647,6 +663,7 @@ class Bridge:
                 if time.monotonic() >= deadline:
                     break
                 for job in self.api(endpoint)["items"]:
+                    self.deliver()
                     if time.monotonic() >= deadline:
                         break
                     try:
