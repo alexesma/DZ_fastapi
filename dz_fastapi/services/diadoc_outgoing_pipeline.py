@@ -21,6 +21,7 @@ from dz_fastapi.http.diadoc_client import DiadocClient
 from dz_fastapi.models.diadoc import DiadocOutgoingDocument
 from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
 from dz_fastapi.models.settings import DiadocIntegrationSettings
+from dz_fastapi.services.barter import operational_shipment_condition
 from dz_fastapi.services.diadoc_oauth import normalize_diadoc_environment
 from dz_fastapi.services.diadoc_outgoing import (
     build_formalized_diadoc_payload_from_shipment,
@@ -133,6 +134,7 @@ async def auto_draft_posted_shipments(
                     ShipmentDocument.source_one_c.is_(False),
                     ShipmentDocument.posted_at >= since,
                     ShipmentDocument.customer_id.is_not(None),
+                    ~operational_shipment_condition(),
                     ~_has_outgoing_document(),
                 )
                 .order_by(

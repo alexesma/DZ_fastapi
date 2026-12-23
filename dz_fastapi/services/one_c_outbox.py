@@ -738,6 +738,12 @@ async def enqueue_one_c_event(
             .with_for_update()
         )
     ).scalar_one_or_none()
+    from dz_fastapi.services.barter import operational_marker
+
+    marker = ((latest.payload or {}).get("barter_marker") if latest is not None
+              else await operational_marker(session, entity_type, payload))
+    if marker:
+        payload = {**payload, "barter_marker": marker}
     if latest is not None and (latest.payload or {}).get("unf_origin"):
         # Local physical handling of an imported document must not recreate it in UNF.
         return latest

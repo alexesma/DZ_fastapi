@@ -131,7 +131,10 @@ async def _build_job(session: AsyncSession, event: OneCExchangeEvent) -> dict:
         "counterparty": refs["покупатель"],
         "contract": contract,
         "warehouse": await _warehouse_ref(session, payload.get("warehouse")),
-        "comment": f"DragonZap: {payload.get('document_number') or event.entity_id}",
+        "comment": "; ".join(filter(None, [
+            f"DragonZap: {payload.get('document_number') or event.entity_id}",
+            payload.get("barter_marker"),
+        ])),
         "lines": lines,
     }
 

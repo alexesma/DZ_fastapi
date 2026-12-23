@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from dz_fastapi.api.auth import router as auth_router
 from dz_fastapi.api.autopart import router as autopart_router
+from dz_fastapi.api.barter import router as barter_router
 from dz_fastapi.api.brand import router as brand_router
 from dz_fastapi.api.certificate import router as certificate_router
 from dz_fastapi.api.client_contracts import router as client_contracts_router
@@ -235,6 +236,7 @@ app.include_router(diadoc_etrn_router, dependencies=AUTH_REQUIRED)
 app.include_router(trips_router, dependencies=AUTH_REQUIRED)
 app.include_router(one_c_router)
 app.include_router(one_c_workspace_router)
+app.include_router(barter_router)
 app.include_router(reclamation_router)
 app.include_router(email_outbox_router)
 app.include_router(email_log_router)

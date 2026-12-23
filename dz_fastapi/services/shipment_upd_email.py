@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.crud.email_account import crud_email_account
 from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
+from dz_fastapi.services.barter import operational_shipment_condition
 from dz_fastapi.services.email import build_email_delivery_kwargs, send_email_with_attachment
 
 logger = logging.getLogger("dz_fastapi")
@@ -121,6 +122,7 @@ async def auto_email_posted_shipments(
                 select(ShipmentDocument.id)
                 .where(
                     ShipmentDocument.status == ShipmentDocumentStatus.POSTED,
+                    ~operational_shipment_condition(),
                     ShipmentDocument.source_one_c.is_(False),
                     ShipmentDocument.posted_at >= since,
                     ShipmentDocument.customer_id.is_not(None),

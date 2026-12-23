@@ -1,0 +1,47 @@
+"""Operational barter accounts and immutable monthly reconciliation snapshots."""
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+)
+
+from dz_fastapi.core.db import Base
+from dz_fastapi.core.time import now_moscow
+
+
+class BarterAccount(Base):
+    __tablename__ = "barter_account"
+
+    provider_id = Column(
+        Integer, ForeignKey("provider.id", ondelete="RESTRICT"), nullable=False, unique=True
+    )
+    customer_id = Column(
+        Integer, ForeignKey("customer.id", ondelete="RESTRICT"), nullable=False, unique=True
+    )
+    name = Column(String(255), nullable=False)
+    start_date = Column(Date, nullable=False)
+    opening_balance = Column(Numeric(14, 2), nullable=True)
+    unf_operational = Column(Boolean, nullable=False, default=True)
+
+
+class BarterMonthClose(Base):
+    __tablename__ = "barter_month_close"
+    __table_args__ = (UniqueConstraint("account_id", "month", "fingerprint"),)
+
+    account_id = Column(
+        Integer, ForeignKey("barter_account.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    month = Column(Date, nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    snapshot = Column(JSON, nullable=False)
+    review_note = Column(String(2000), nullable=False)
+    reviewed_by = Column(Integer, ForeignKey("app_user.id", ondelete="SET NULL"))
+    reviewed_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)

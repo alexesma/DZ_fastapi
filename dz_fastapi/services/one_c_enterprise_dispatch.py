@@ -656,6 +656,8 @@ async def _current_payload(
                    "_unf_ref": event.payload.get("_unf_ref")}
         if event.event_type == EVENT_CANCELLED and not payload["accounting_number"]:
             raise ValueError("Для отмены сначала требуется номер документа из УНФ")
+    if (event.payload or {}).get("barter_marker"):
+        payload = {**payload, "barter_marker": event.payload["barter_marker"]}
     if event.ed_unf_ref:
         payload = {**payload, "_unf_ref": event.ed_unf_ref}
     return payload

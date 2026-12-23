@@ -322,11 +322,15 @@ def _one_c_number(document_id: Any) -> str:
     return f"DZ{int(number):09d}"
 
 
-def _source_number(node: ET.Element, original_number: Any) -> None:
-    if original_number is None or not str(original_number).strip():
-        return
-    properties = _add(node, "ОбщиеСвойстваОбъектовФормата")
-    _add(properties, "Комментарий", f"Исходный номер DragonZap: {original_number}")
+def _source_number(node: ET.Element, original_number: Any, marker: str | None = None) -> None:
+    parts = []
+    if original_number is not None and str(original_number).strip():
+        parts.append(f"Исходный номер DragonZap: {original_number}")
+    if marker:
+        parts.append(marker)
+    if parts:
+        properties = _add(node, "ОбщиеСвойстваОбъектовФормата")
+        _add(properties, "Комментарий", "; ".join(parts))
 
 
 def _document_key(
@@ -585,7 +589,7 @@ def serialize_object(
             _add(row, "Сумма", _decimal(amount))
             _add(row, "Цена", _decimal(price))
             _add(row, "ТипЗапасов", "СобственныеТовары")
-    _source_number(node, payload["document_number"])
+    _source_number(node, payload["document_number"], payload.get("barter_marker"))
     return node
 
 
