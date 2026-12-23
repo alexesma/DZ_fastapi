@@ -323,3 +323,64 @@ async def test_existing_customer_contract_requires_unique_owner_and_organization
         row, {**row, "ref": str(uuid4())},
     ])
     assert not await existing_customer_contract(test_session, customer, company)
+
+
+@pytest.mark.asyncio
+async def test_historical_order_reconciliation_excludes_rejected_quantity(
+    test_session, created_customers, created_autopart,
+):
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.models.partner import (
+        CUSTOMER_ORDER_ITEM_STATUS,
+        CUSTOMER_ORDER_STATUS,
+        CustomerOrder,
+        CustomerOrderItem,
+    )
+    from dz_fastapi.services.one_c_odata_reconcile import expected_for_event
+    from dz_fastapi.services.one_c_outbox import build_customer_order_snapshot
+
+    order = CustomerOrder(customer_id=created_customers[0].id,
+                          status=CUSTOMER_ORDER_STATUS.PROCESSED,
+                          items=[CustomerOrderItem(
+                              autopart_id=created_autopart.id, oem=created_autopart.oem_number,
+                              brand="TEST", requested_qty=5, requested_price=100,
+                              ship_qty=2, reject_qty=3, status=CUSTOMER_ORDER_ITEM_STATUS.OWN_STOCK,
+                          )])
+    test_session.add(order)
+    await test_session.flush()
+    snapshot = await build_customer_order_snapshot(test_session, order.id)
+    event = OneCExchangeEvent(entity_type="customer_order", entity_id=order.id,
+                              event_type="posted", payload=snapshot, idempotency_key="historical")
+    expected, source = await expected_for_event(test_session, event)
+    assert source == "historical_snapshot"
+    assert expected["lines"][0]["quantity"] == "2"
+    assert float(expected["total"]) == 200.0
+    assert snapshot["items"][0]["quantity"] == 5
+
+
+@pytest.mark.asyncio
+async def test_unposted_shipment_stock_diagnostics_uses_current_snapshot(test_session):
+    from dz_fastapi.core.time import now_moscow
+    from dz_fastapi.models.one_c import OneCExchangeEvent
+    from dz_fastapi.services.one_c_odata_balances import posting_stock_diagnostics
+
+    product, organization = str(uuid4()), str(uuid4())
+    scan = str(uuid4())
+    await store_catalog_page(test_session, "warehouse_balance", scan, 0, [
+        {"ref": str(uuid4()), "product": product, "organization": organization, "quantity": "2"},
+        {"ref": str(uuid4()), "product": product, "organization": str(uuid4()), "quantity": "10"},
+    ])
+    state = await test_session.scalar(select(OneCODataCatalogState).where(
+        OneCODataCatalogState.kind == "warehouse_balance"
+    ))
+    state.snapshot_at = now_moscow()
+    await test_session.flush()
+    event = OneCExchangeEvent(entity_type="shipment", entity_id=1, event_type="posted",
+                              ed_unf_posted=False, ed_odata_expected={
+                                  "organization_ref": organization,
+                                  "lines": [{"ref": product, "quantity": "3"}],
+                              })
+    result = await posting_stock_diagnostics(test_session, event)
+    assert result["available"] is True
+    assert result["items"][0]["required"] == "3"
+    assert result["items"][0]["available"] == "2"

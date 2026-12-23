@@ -111,3 +111,48 @@ async def balance_report(session, kind, offset, limit):
         })
     return {"items": items, "total": total, "snapshot_at": state.snapshot_at,
             "scanning": bool(state.pending_scan), "next_offset": offset + len(rows)}
+
+
+async def posting_stock_diagnostics(session, event):
+    """Current stock evidence for failed sales; historical stock is unknown."""
+    if event.entity_type != "shipment" or event.ed_unf_posted is not False:
+        return {"available": False, "items": []}
+    expected = event.ed_odata_expected or {}
+    required = {}
+    for line in expected.get("lines") or []:
+        ref = line.get("ref")
+        quantity = line.get("quantity")
+        if ref and quantity is not None:
+            required[ref] = required.get(ref, Decimal(0)) + Decimal(str(quantity))
+    state = await session.scalar(select(OneCODataCatalogState).where(
+        OneCODataCatalogState.kind == "warehouse_balance"
+    ))
+    if not required or not state or not state.active_scan or not state.snapshot_at:
+        return {"available": False, "items": []}
+    entry = OneCODataCatalogEntry
+    query = select(entry).where(
+        entry.kind == "warehouse_balance", entry.scan == state.active_scan,
+        entry.data["product"].as_string().in_(required),
+    )
+    organization = expected.get("organization_ref")
+    if organization:
+        query = query.where(entry.data["organization"].as_string() == organization)
+    stocks = {}
+    for row in await session.scalars(query):
+        ref = row.data["product"]
+        stocks[ref] = stocks.get(ref, Decimal(0)) + Decimal(str(row.data["quantity"]))
+    products = (await session.scalars(select(entry).join(
+        OneCODataCatalogState, (entry.kind == OneCODataCatalogState.kind)
+        & (entry.scan == OneCODataCatalogState.active_scan),
+    ).where(entry.kind == "product", entry.ref.in_(required)))).all()
+    names = {row.ref: row.data for row in products}
+    return {
+        "available": True, "snapshot_at": state.snapshot_at,
+        "organization_scoped": bool(organization),
+        "items": [
+            {"ref": ref, "article": names.get(ref, {}).get("article"),
+             "name": names.get(ref, {}).get("name"), "required": str(quantity),
+             "available": str(stocks.get(ref, Decimal(0)))}
+            for ref, quantity in required.items() if stocks.get(ref, Decimal(0)) < quantity
+        ],
+    }

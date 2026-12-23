@@ -116,7 +116,7 @@ def test_attachment_conversion_to_rows():
     first = rows[0]
     assert first.oem_number  # нормализован
     assert first.confirmed_quantity == 10
-    assert first.response_price == 150.5
+    assert first.response_price == 180.6
     assert first.document_number == "УТ-1042"
     assert first.total_price_with_vat == 1806.0
     assert first.source_name == "Фильтр масляный A11-1012010"

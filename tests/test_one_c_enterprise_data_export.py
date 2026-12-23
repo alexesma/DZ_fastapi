@@ -106,6 +106,11 @@ def test_supplier_receipt_price_is_derived_from_total_when_missing():
     assert _value(root, "Товары/Строка/Цена") == "125.00"
     assert _value(root, "Товары/Строка/Сумма") == "250.00"
 
+    # Historical UПД may contain a unit price before VAT and the gross total.
+    legacy = {**DOCUMENT, "items": [{**item, "price": "100.00"}]}
+    root = ET.fromstring(object_xml("Документ.ПоступлениеТоваровУслуг", legacy, COMPANY))
+    assert _value(root, "Товары/Строка/Цена") == "125.00"
+
     nothing = {**DOCUMENT, "items": [{**ITEM, "price": None}]}
     with pytest.raises(ValueError, match="не указана положительная цена"):
         object_xml("Документ.ПоступлениеТоваровУслуг", nothing, COMPANY)

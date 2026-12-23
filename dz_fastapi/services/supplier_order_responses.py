@@ -2107,12 +2107,9 @@ def _parse_upd_xml_attachment(
         oem_value = _normalize_oem_key(item.oem_number)
         if not oem_value or oem_value in _INVALID_PARSED_OEM_KEYS:
             continue
-        price_value = item.price
+        price_value = _resolve_price_without_vat(item.total_with_vat, item.quantity)
         if price_value is None:
-            price_value = _resolve_price_without_vat(
-                item.total_with_vat,
-                item.quantity,
-            )
+            price_value = item.price
         rows.append(
             ParsedSupplierResponseRow(
                 oem_number=oem_value,
@@ -2418,11 +2415,9 @@ def _parse_supplier_response_attachment(
                 raw_total_with_vat
             ):
                 total_price_with_vat = _safe_float(raw_total_with_vat)
-        if price_value is None:
-            price_value = _resolve_price_without_vat(
-                total_price_with_vat,
-                qty_value,
-            )
+        price_with_vat = _resolve_price_without_vat(total_price_with_vat, qty_value)
+        if price_with_vat is not None:
+            price_value = price_with_vat
         comment_value = None
         if comment_column is not None:
             raw_comment = row.get(comment_column)

@@ -399,12 +399,30 @@ async def expected_for_event(session: AsyncSession, event) -> tuple[dict | None,
             company = await _company(session, company_id)
         except ValueError:
             company = {"short_name": "Исторический документ"}
-        payload = await resolve_payload_catalogs(session, event.payload or {}, company)
+        payload = event.payload or {}
+        if event.entity_type == "customer_order" and event.event_type == "posted":
+            # Older events stored the customer's requested quantities, while the
+            # EnterpriseData exporter sent only accepted lines. Reconstruct the
+            # accepted composition for historical reconciliation, never replace
+            # an exact saved XML snapshot with current order data.
+            from dz_fastapi.services.one_c_outbox import (
+                build_customer_order_snapshot,
+                resolve_snapshot_nomenclature,
+            )
+
+            accepted = await build_customer_order_snapshot(
+                session, event.entity_id, accepted_only=True,
+            )
+            accepted = await resolve_snapshot_nomenclature(session, accepted)
+            if not accepted.get("items"):
+                return None, "historical_snapshot"
+            payload = {**payload, "items": accepted["items"]}
+        payload = await resolve_payload_catalogs(session, payload, company)
         expected = expected_from_objects(event_body_objects(
             event.entity_type, event.event_type, payload, company,
         ))
         return expected, "historical_snapshot"
-    except (ValueError, KeyError, TypeError, InvalidOperation):
+    except (ValueError, LookupError, TypeError, InvalidOperation):
         return None, "historical_snapshot"
 
 

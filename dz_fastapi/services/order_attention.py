@@ -22,6 +22,8 @@ from dz_fastapi.models.partner import (
     Provider,
     SupplierOrder,
     SupplierOrderItem,
+    SupplierReceipt,
+    SupplierReceiptItem,
 )
 
 UNSENT_AFTER_HOURS = 24
@@ -126,6 +128,26 @@ async def collect_order_attention(
         )
     ).all()
 
+    # Formal receipts carry the total including VAT. Historical imports could
+    # store the XML unit price before VAT, so compare on the same gross basis.
+    gross_receipt_price = (
+        select(func.sum(SupplierReceiptItem.total_price_with_vat)
+               / func.nullif(func.sum(SupplierReceiptItem.received_quantity), 0))
+        .join(SupplierReceipt, SupplierReceipt.id == SupplierReceiptItem.receipt_id)
+        .where(
+            SupplierReceiptItem.supplier_order_item_id == SupplierOrderItem.id,
+            SupplierReceiptItem.received_quantity > 0,
+            SupplierReceipt.posted_at.is_not(None),
+            SupplierReceipt.is_technical.is_(False),
+            SupplierReceipt.replaced_at.is_(None),
+        )
+        .having(func.count(SupplierReceiptItem.id) == func.count(
+            SupplierReceiptItem.total_price_with_vat
+        ))
+        .correlate(SupplierOrderItem)
+        .scalar_subquery()
+    )
+    comparable_price = func.coalesce(gross_receipt_price, SupplierOrderItem.response_price)
     price_rows = (
         await session.execute(
             select(
@@ -133,6 +155,7 @@ async def collect_order_attention(
                 SupplierOrder.id,
                 Provider.name,
                 CustomerOrderItem.requested_price,
+                comparable_price.label("comparable_price"),
             )
             .join(SupplierOrder, SupplierOrder.id == SupplierOrderItem.supplier_order_id)
             .join(Provider, Provider.id == SupplierOrder.provider_id)
@@ -142,19 +165,18 @@ async def collect_order_attention(
             )
             .where(
                 SupplierOrder.created_at >= since,
-                SupplierOrderItem.response_price.is_not(None),
+                comparable_price.is_not(None),
                 SupplierOrderItem.price > 0,
-                func.abs(SupplierOrderItem.response_price - SupplierOrderItem.price)
-                * 100
+                func.abs(comparable_price - SupplierOrderItem.price) * 100
                 > SupplierOrderItem.price * PRICE_CHANGE_PCT,
             )
             .order_by(SupplierOrder.created_at.desc())
         )
     ).all()
     price_entries = []
-    for item, order_id, provider_name, customer_price in price_rows:
+    for item, order_id, provider_name, customer_price, comparable in price_rows:
         ordered = float(item.price)
-        answered = float(item.response_price)
+        answered = float(comparable)
         price_entries.append({
             "supplier_order_id": order_id,
             "provider_name": provider_name,

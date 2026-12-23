@@ -35,9 +35,9 @@ async def test_collect_attention_groups_each_problem():
         [(10, "A-1", "bounced")],
         [(SimpleNamespace(
             oem_number="X1", brand_name="TOYOTA", price=100, response_price=110,
-        ), 2, "FKT", 105), (SimpleNamespace(
+        ), 2, "FKT", 105, 110), (SimpleNamespace(
             oem_number="Y2", brand_name="TOYOTA", price=100, response_price=70,
-        ), 2, "FKT", 105)],
+        ), 2, "FKT", 105, 70)],
     ]
     session = SimpleNamespace(execute=AsyncMock(side_effect=[
         SimpleNamespace(all=lambda rows=rows: rows) for rows in results

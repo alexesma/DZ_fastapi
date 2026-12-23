@@ -98,6 +98,7 @@ async def test_email_upd_xml_marked_as_shipping_doc_creates_receipt(
     row = (await test_session.execute(select(SupplierReceiptItem))).scalar_one()
     assert row.received_quantity == 2
     assert float(row.total_price_with_vat) == 240.0
+    assert float(row.price) == 120.0
     assert row.gtd_code == "10702070/120626/0011223"
 
 

@@ -353,17 +353,15 @@ def _document_key(
 
 
 def item_price(item: dict[str, Any]) -> Decimal | None:
-    """Цена строки; если её нет, а сумма и количество есть — сумма на количество."""
-    price = item.get("price") if item.get("price") is not None else item.get("requested_price")
-    if price is not None:
-        return Decimal(str(price))
+    """Цена с НДС: полная сумма исходного документа имеет приоритет."""
     quantity = (
         item.get("quantity") if item.get("quantity") is not None else item.get("requested_qty")
     )
     amount = item.get("total_price_with_vat")
-    if amount is None or not quantity or Decimal(str(quantity)) <= 0:
-        return None
-    return (Decimal(str(amount)) / Decimal(str(quantity))).quantize(Decimal("0.01"))
+    if amount is not None and quantity and Decimal(str(quantity)) > 0:
+        return (Decimal(str(amount)) / Decimal(str(quantity))).quantize(Decimal("0.01"))
+    price = item.get("price") if item.get("price") is not None else item.get("requested_price")
+    return Decimal(str(price)) if price is not None else None
 
 
 def _goods_row(

@@ -893,6 +893,20 @@ async def enterprise_data_retry(
     return serialize_one_c_event(event, include_payload=False)
 
 
+@router.get("/enterprise-data/posting-stock/{event_id}", summary="Остатки УНФ для реализации")
+async def enterprise_data_posting_stock(
+    event_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    from dz_fastapi.services.one_c_odata_balances import posting_stock_diagnostics
+
+    event = await session.get(OneCExchangeEvent, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Событие не найдено")
+    return await posting_stock_diagnostics(session, event)
+
+
 @router.get(
     "/enterprise-data/incoming/{file_name}",
     summary="Скачать входящий архив EnterpriseData для проверки формата",
