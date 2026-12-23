@@ -30,6 +30,27 @@ COLLECTIONS = {
 }
 LOG = logging.getLogger("one-c-bridge")
 AUTH_FAILURES = {401, 402, 403}
+# Document kind -> UNF collection and operation.
+DOCUMENTS = {
+    "shipment": ("Document_РасходнаяНакладная", "ПродажаПокупателю"),
+    "supplier_return": ("Document_РасходнаяНакладная", "ВозвратПоставщику"),
+    "receipt": ("Document_ПриходнаяНакладная", "ПоступлениеОтПоставщика"),
+    "customer_return": ("Document_ПриходнаяНакладная", "ВозвратОтПокупателя"),
+    "customer_order": ("Document_ЗаказПокупателя", "ЗаказНаПродажу"),
+    "supplier_order": ("Document_ЗаказПоставщику", "ЗаказНаЗакупку"),
+    "surplus": ("Document_ОприходованиеЗапасов", None),
+    "writeoff": ("Document_СписаниеЗапасов", None),
+}
+# Organisation-wide settings taken from the latest document of the same kind.
+DEFAULTS = (
+    "ВалютаДокумента_Key", "ВидЦен_Key", "Подразделение_Key", "ХозяйственнаяОперация_Key",
+    "Ответственный_Key", "НалогообложениеНДС", "Кратность", "Курс", "НДСВключатьВСтоимость",
+    "ПоложениеСклада", "ПоложениеЗаказаПокупателя", "ПоложениеЗаказаПоставщику",
+    "СпособЗачетаПредоплаты", "Корреспонденция_Key", "ВидЗаказа", "ВидЗаказа_Type",
+    "СостояниеЗаказа_Key", "ТипДенежныхСредств", "Касса_Key", "ПоложениеДатыПоступления",
+    "ПоложениеДатыОтгрузки", "СтруктурнаяЕдиницаРезерв_Key",
+    "СтруктурнаяЕдиницаПродажи_Key",
+)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -274,25 +295,21 @@ class Bridge:
 
     def create_document(self, job):
         kind = job.get("kind", "shipment")
-        collection, body = {
-            "shipment": ("Document_РасходнаяНакладная", self.shipment_body),
-            "receipt": ("Document_ПриходнаяНакладная", self.receipt_body),
-            "surplus": ("Document_ОприходованиеЗапасов", self.surplus_body),
-        }[kind]
+        collection = DOCUMENTS[kind][0]
         ref = str(UUID(job["ref"]))
         for card in job.get("cards") or []:
             self.ensure_card(card)
         # A repeated job must find the document it already created, not add another.
         row = self.document(collection, ref)
         if row is None:
-            self.send(collection, body(job, ref))
+            self.send(collection, self.build_body(job, ref))
             row = self.document(collection, ref)
         if row is None:
             raise ValueError("1С не вернула созданный документ")
         error = None
         if not row["Posted"]:
             try:
-                if kind == "shipment":
+                if kind in ("shipment", "supplier_return"):
                     self.place_on_warehouses(collection, ref, row)
                 self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
             except HTTPError as exc:
@@ -387,30 +404,50 @@ class Bridge:
         self.send(f"{collection}(guid'{ref}')",
                   {"ПоложениеСклада": "ВТабличнойЧасти", "Запасы": lines}, method="PATCH")
 
-    def sample(self, collection, organization, operation=None):
-        """The latest posted document supplies organisation-wide defaults."""
-        condition = f"Posted eq true and Организация_Key eq guid'{UUID(organization)}'"
-        if operation:
-            condition += f" and ВидОперации eq '{operation}'"
-        rows = self.request(UNF, quote(collection), self.odata_headers, {
-            "$filter": condition, "$orderby": "Date desc", "$top": 1, "$format": "json",
-        })["value"]
-        if not rows or not rows[0].get("Запасы"):
-            raise ValueError("В УНФ нет проведённого документа-образца для этой организации")
-        return rows[0], rows[0]["Запасы"][0]
+    def sample(self, kind, organization):
+        """The latest posted document of this kind supplies the defaults.
 
-    def document_lines(self, job, sample_line, *, vat=True, warehouse=True):
-        rates = self.odata("Catalog_СтавкиНДС") if vat else []
+        UNF ignores "$filter" on the operation, so the choice is made here.
+        """
+        collection, operation = DOCUMENTS[kind]
+        fields = "Ref_Key,Date,Posted,Организация_Key" + (",ВидОперации" if operation else "")
+        rows = [row for row in self.odata(collection, {"$select": fields})
+                if row["Posted"] and row["Организация_Key"] == organization
+                and (not operation or row["ВидОперации"] == operation)]
+        if rows:
+            row = self.document(collection, max(rows, key=lambda row: row["Date"])["Ref_Key"])
+            if row and row.get("Запасы"):
+                return row, row["Запасы"][0]
+        raise ValueError("В УНФ нет проведённого документа-образца: "
+                         f"{collection} {operation or ''}".strip())
+
+    def document_lines(self, job, sample_line):
+        kind = job["kind"]
+        priced = kind != "writeoff"
+        taxed = kind not in ("surplus", "writeoff")
+        rates = self.odata("Catalog_СтавкиНДС") if taxed else []
         lines = []
         for number, line in enumerate(job["lines"], start=1):
             built = {
-                "LineNumber": str(number), "КлючСвязи": str(number),
-                "Номенклатура_Key": line["product"], "Количество": line["quantity"],
+                "LineNumber": str(number), "Количество": line["quantity"],
                 "ЕдиницаИзмерения": sample_line["ЕдиницаИзмерения"],
                 "ЕдиницаИзмерения_Type": sample_line["ЕдиницаИзмерения_Type"],
-                "Цена": line["price"], "Сумма": line["amount"],
             }
-            if vat:
+            if "КлючСвязи" in sample_line:
+                built["КлючСвязи"] = str(number)
+            if kind == "customer_order":
+                built.update({
+                    "Номенклатура": line["product"],
+                    "Номенклатура_Type": "StandardODATA.Catalog_Номенклатура",
+                    "ТипНоменклатурыЗапас": True, "ДатаОтгрузки": job["date"],
+                })
+            else:
+                built["Номенклатура_Key"] = line["product"]
+            if kind == "supplier_order":
+                built["ДатаПоступления"] = job["date"]
+            if priced:
+                built.update({"Цена": line["price"], "Сумма": line["amount"]})
+            if taxed:
                 rate = line["vat_rate"]
                 built.update({
                     "СтавкаНДС_Key": self.vat_rate_ref(rates, rate),
@@ -418,8 +455,8 @@ class Bridge:
                     round(line["amount"] * rate / (100 + rate), 2),
                     "Всего": line["amount"],
                 })
-            if warehouse:
-                built["СтруктурнаяЕдиница_Key"] = job["warehouse"]
+                if kind not in ("customer_order", "supplier_order"):
+                    built["СтруктурнаяЕдиница_Key"] = job["warehouse"]
             lines.append(built)
         return lines
 
@@ -427,59 +464,39 @@ class Bridge:
     def defaults(sample, keys):
         return {key: sample[key] for key in keys if key in sample}
 
-    def shipment_body(self, job, ref):
-        sample, sample_line = self.sample(
-            "Document_РасходнаяНакладная", job["organization"], "ПродажаПокупателю")
-        lines = self.document_lines(job, sample_line)
-        defaults = self.defaults(sample, (
-            "ВалютаДокумента_Key", "ВидЦен_Key", "Подразделение_Key",
-            "ХозяйственнаяОперация_Key", "Ответственный_Key", "НалогообложениеНДС",
-            "Кратность", "Курс", "НДСВключатьВСтоимость", "ПоложениеСклада",
-            "ПоложениеЗаказаПокупателя", "СпособЗачетаПредоплаты",
-        ))
-        return {
-            **defaults, "Ref_Key": ref, "Date": job["date"],
-            "ВидОперации": "ПродажаПокупателю", "Организация_Key": job["organization"],
-            "Контрагент_Key": job["counterparty"], "Договор_Key": job["contract"],
-            "СтруктурнаяЕдиница_Key": job["warehouse"], "СуммаВключаетНДС": True,
-            "СуммаДокумента": round(sum(line["amount"] for line in job["lines"]), 2),
-            "Комментарий": job["comment"], "Запасы": lines,
+    def build_body(self, job, ref):
+        kind = job.setdefault("kind", "shipment")
+        operation = DOCUMENTS[kind][1]
+        sample, sample_line = self.sample(kind, job["organization"])
+        body = {
+            **self.defaults(sample, DEFAULTS), "Ref_Key": ref, "Date": job["date"],
+            "Организация_Key": job["organization"], "Комментарий": job["comment"],
+            "Запасы": self.document_lines(job, sample_line),
         }
-
-    def receipt_body(self, job, ref):
-        sample, sample_line = self.sample(
-            "Document_ПриходнаяНакладная", job["organization"], "ПоступлениеОтПоставщика")
-        defaults = self.defaults(sample, (
-            "ВалютаДокумента_Key", "Подразделение_Key", "ХозяйственнаяОперация_Key",
-            "Ответственный_Key", "НалогообложениеНДС", "Кратность", "Курс",
-            "НДСВключатьВСтоимость", "ПоложениеСклада", "ПоложениеЗаказаПоставщику",
-            "СпособЗачетаПредоплаты",
-        ))
-        return {
-            **defaults, "Ref_Key": ref, "Number": job["number"], "Date": job["date"],
-            "ВидОперации": "ПоступлениеОтПоставщика",
-            "Организация_Key": job["organization"], "Контрагент_Key": job["counterparty"],
-            "Договор_Key": job["contract"], "СтруктурнаяЕдиница_Key": job["warehouse"],
-            "НомерВходящегоДокумента": job["supplier_number"], "СуммаВключаетНДС": True,
-            "СуммаДокумента": round(sum(line["amount"] for line in job["lines"]), 2),
-            "Комментарий": job["comment"], "Запасы": self.document_lines(job, sample_line),
-        }
-
-    def surplus_body(self, job, ref):
-        sample, sample_line = self.sample(
-            "Document_ОприходованиеЗапасов", job["organization"])
-        defaults = self.defaults(sample, (
-            "Корреспонденция_Key", "ХозяйственнаяОперация_Key", "ВалютаДокумента_Key",
-            "ВидЦен_Key", "Подразделение_Key", "Ответственный_Key", "Кратность", "Курс",
-        ))
-        return {
-            **defaults, "Ref_Key": ref, "Number": job["number"], "Date": job["date"],
-            "Организация_Key": job["organization"],
-            "СтруктурнаяЕдиница_Key": job["warehouse"],
-            "СуммаДокумента": round(sum(line["amount"] for line in job["lines"]), 2),
-            "Комментарий": job["comment"],
-            "Запасы": self.document_lines(job, sample_line, vat=False, warehouse=False),
-        }
+        # Sales are numbered by UNF, everything else keeps the DragonZap number.
+        if job.get("number"):
+            body["Number"] = job["number"]
+        if operation:
+            body["ВидОперации"] = operation
+        if job.get("counterparty"):
+            body["Контрагент_Key"] = job["counterparty"]
+        if job.get("contract"):
+            body["Договор_Key"] = job["contract"]
+        if kind != "writeoff":
+            body["СуммаДокумента"] = round(sum(line["amount"] for line in job["lines"]), 2)
+        if kind not in ("surplus", "writeoff"):
+            body["СуммаВключаетНДС"] = True
+        if kind == "supplier_order":
+            # The header unit of an order is a department, not a warehouse.
+            body.update(self.defaults(sample, ("СтруктурнаяЕдиница_Key",)))
+            body["ДатаПоступления"] = job["date"]
+        elif kind == "customer_order":
+            body["ДатаОтгрузки"] = job["date"]
+        else:
+            body["СтруктурнаяЕдиница_Key"] = job["warehouse"]
+        if kind == "receipt":
+            body["НомерВходящегоДокумента"] = job["supplier_number"]
+        return body
 
     def catalog_page(self, job):
         collection, fields = CATALOGS[job["kind"]]

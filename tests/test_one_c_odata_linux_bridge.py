@@ -72,25 +72,23 @@ def test_repeated_write_job_posts_existing_document_without_duplicate(bridge):
            "Posted": False}
     bridge.document = Mock(side_effect=lambda *_: dict(row))
     bridge.send = Mock(side_effect=lambda *_: row.update(Posted=True))
-    bridge.shipment_body = Mock()
+    bridge.build_body = Mock()
     result = bridge.create_document({"ref": ref})
     assert result["number"] == "НФНФ-000004" and result["posted"] is True
-    bridge.shipment_body.assert_not_called()
+    bridge.build_body.assert_not_called()
     assert bridge.send.call_count == 1
     assert "/Post" in bridge.send.call_args.args[0]
 
 
 def test_new_document_body_uses_job_refs_and_computes_vat(bridge):
     ref, org = str(uuid4()), str(uuid4())
-    sample = {"ВалютаДокумента_Key": "cur", "Запасы": [
-        {"ЕдиницаИзмерения": "unit", "ЕдиницаИзмерения_Type": "type"},
-    ]}
-    bridge.request = Mock(return_value={"value": [sample]})
+    line = {"ЕдиницаИзмерения": "unit", "ЕдиницаИзмерения_Type": "type"}
+    bridge.sample = Mock(return_value=({"ВалютаДокумента_Key": "cur"}, line))
     bridge.odata = Mock(return_value=[{
         "Ref_Key": "vat22", "DeletionMark": False, "Расчетная": False,
         "НеОблагается": False, "Ставка": 22,
     }])
-    body = bridge.shipment_body({
+    body = bridge.build_body({
         "organization": org, "counterparty": "party", "contract": "contract",
         "warehouse": "wh", "date": "2026-12-23T12:00:00", "comment": "DragonZap: 1",
         "lines": [{"product": "p", "quantity": 2, "price": 61, "amount": 122, "vat_rate": 22}],
@@ -222,3 +220,43 @@ def test_missing_product_card_is_created_once(bridge):
     bridge.send.reset_mock()
     bridge.ensure_card(card)
     bridge.send.assert_not_called()
+
+
+@pytest.mark.parametrize("kind, operation, number", [
+    ("supplier_return", "ВозвратПоставщику", "DZ000000004"),
+    ("customer_order", "ЗаказНаПродажу", "DZ000000045"),
+    ("writeoff", None, "DZ000000002"),
+    ("shipment", "ПродажаПокупателю", None),
+])
+def test_body_follows_the_document_kind(bridge, kind, operation, number):
+    org = str(uuid4())
+    line = {"ЕдиницаИзмерения": "u", "ЕдиницаИзмерения_Type": "t", "КлючСвязи": "1"}
+    bridge.sample = Mock(return_value=({"Ответственный_Key": "r", "Номер": "x"}, line))
+    bridge.odata = Mock(return_value=[])
+    bridge.vat_rate_ref = Mock(return_value="vat")
+    job = {"kind": kind, "number": number, "date": "2026-12-23T12:00:00", "comment": "c",
+           "organization": org, "warehouse": "w", "counterparty": None, "contract": None,
+           "lines": [{"product": "p", "quantity": 2, "price": 61, "amount": 122,
+                      "vat_rate": 22}]}
+
+    body = bridge.build_body(job, "ref")
+
+    assert body.get("ВидОперации") == operation and body.get("Number") == number
+    assert body["Ответственный_Key"] == "r" and "Номер" not in body
+    row = body["Запасы"][0]
+    assert ("Цена" in row) is (kind != "writeoff")
+    assert row.get("Номенклатура" if kind == "customer_order" else "Номенклатура_Key") == "p"
+
+
+def test_sample_is_chosen_by_operation(bridge):
+    org = str(uuid4())
+    rows = [{"Ref_Key": ref, "Date": date, "Posted": True, "Организация_Key": org,
+             "ВидОперации": op} for ref, date, op in (
+        ("sale", "2026-12-01", "ПродажаПокупателю"),
+        ("return", "2026-10-04", "ВозвратПоставщику"))]
+    bridge.odata = Mock(return_value=rows)
+    bridge.document = Mock(return_value={"Запасы": [{}]})
+
+    bridge.sample("supplier_return", org)
+
+    assert bridge.document.call_args.args[1] == "return"

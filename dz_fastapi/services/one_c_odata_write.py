@@ -1,20 +1,27 @@
-"""Create UNF documents through OData so that UNF numbers them within seconds.
+"""Create UNF documents through OData, without the file exchange.
 
-Shipments whose event asks for a native UNF number take this path, together with
-the receipts they cannot be posted without. Everything else still goes to UNF
-through EnterpriseData.
+With ONE_C_ODATA_WRITE_ALL every document takes this path; without it only the
+shipments that ask for a native UNF number, with the receipts they depend on.
+Marked goods stay with EnterpriseData: UNF publishes no marking objects. Only
+sales are numbered by UNF, everything else keeps the DragonZap number.
 """
 
+import os
 import xml.etree.ElementTree as ET
 from datetime import timedelta
 from decimal import Decimal
 
-from sqlalchemy import and_, false, func, or_, select
+from sqlalchemy import and_, case, false, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import ShipmentDocument
-from dz_fastapi.models.one_c import OneCExchangeEvent, OneCODataCatalogEntry, OneCODataCatalogState
+from dz_fastapi.models.one_c import (
+    OneCEnterpriseConfig,
+    OneCExchangeEvent,
+    OneCODataCatalogEntry,
+    OneCODataCatalogState,
+)
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import (
     DATA_NS,
@@ -22,32 +29,68 @@ from dz_fastapi.services.one_c_enterprise_data_export import (
     _warehouse,
     event_document_number,
     event_document_ref,
+    item_price,
 )
 from dz_fastapi.services.one_c_mapping_check import check_payload, format_errors
 from dz_fastapi.services.one_c_odata_reconcile import _party_request, resolve_payload_catalogs
 from dz_fastapi.services.one_c_odata_revision import revision_filter
 
-_JOB_LIMIT = 3
+_JOB_LIMIT = 10
 _DEPENDENCY_LIMIT = 20
 # A created but unposted invoice usually waits for stock: try again shortly.
 _RETRY_AFTER = timedelta(minutes=2)
 
 
+# Order matters: goods must arrive before they are sold or returned.
+_KINDS = {
+    "supplier_receipt": "receipt",
+    "stock_document": None,
+    "supplier_order": "supplier_order",
+    "customer_order": "customer_order",
+    "shipment": "shipment",
+    "customer_return": "customer_return",
+    "supplier_return": "supplier_return",
+}
+_STOCK_KINDS = {"manual_receipt": "surplus", "manual_writeoff": "writeoff"}
+_ROLES = {
+    "receipt": "provider", "supplier_order": "provider", "supplier_return": "provider",
+    "shipment": "customer", "customer_order": "customer", "customer_return": "customer",
+}
+# A company that pays no VAT sells without it, exactly as the file exchange does.
+_SALES = ("customer_order", "shipment", "customer_return")
+
+
+def write_all_enabled() -> bool:
+    return os.getenv("ONE_C_ODATA_WRITE_ALL", "").lower() in {"1", "true", "yes"}
+
+
+def _flag(key: str):
+    return func.coalesce(OneCExchangeEvent.payload[key].as_boolean(), false())
+
+
 def odata_write_filter():
     """Events that must never be sent through EnterpriseData."""
-    return and_(
-        OneCExchangeEvent.entity_type == "shipment",
-        OneCExchangeEvent.event_type == "posted",
-        func.coalesce(OneCExchangeEvent.payload["unf_numbering"].as_boolean(), false()),
-    )
+    numbered = and_(OneCExchangeEvent.entity_type == "shipment", _flag("unf_numbering"))
+    if write_all_enabled():
+        stock = func.coalesce(OneCExchangeEvent.payload["document_type"].as_string(), "")
+        numbered = or_(
+            numbered,
+            and_(
+                OneCExchangeEvent.entity_type.in_(tuple(_KINDS)),
+                or_(OneCExchangeEvent.entity_type != "stock_document",
+                    stock.in_(tuple(_STOCK_KINDS))),
+                ~_flag("unf_origin"),
+            ),
+        )
+    return and_(OneCExchangeEvent.event_type == "posted", ~_flag("odata_skip"), numbered)
 
 
-def _latest_shipment_events():
+def _latest_events():
     return (
         select(func.max(OneCExchangeEvent.id))
-        .where(OneCExchangeEvent.entity_type == "shipment",
+        .where(OneCExchangeEvent.entity_type.in_(tuple(_KINDS)),
                OneCExchangeEvent.event_type.in_(("posted", "cancelled")))
-        .group_by(OneCExchangeEvent.entity_id)
+        .group_by(OneCExchangeEvent.entity_type, OneCExchangeEvent.entity_id)
     )
 
 
@@ -55,14 +98,14 @@ def _pending_query():
     return select(OneCExchangeEvent).where(
         odata_write_filter(),
         ~revision_filter(),
-        OneCExchangeEvent.id.in_(_latest_shipment_events()),
+        OneCExchangeEvent.id.in_(_latest_events()),
         OneCExchangeEvent.ed_message_no.is_(None),
         OneCExchangeEvent.ed_excluded_at.is_(None),
     )
 
 
 def _ready():
-    """New invoices, and created ones that UNF has not managed to post yet."""
+    """New documents, and created ones that UNF has not managed to post yet."""
     return or_(
         OneCExchangeEvent.ed_last_error.is_(None),
         and_(
@@ -74,7 +117,9 @@ def _ready():
 
 def _is_dependency(event: OneCExchangeEvent) -> bool:
     payload = event.payload or {}
-    if payload.get("unf_origin") or payload.get("unf_revision") or payload.get("unf_numbering"):
+    if any(payload.get(key) for key in (
+        "unf_origin", "unf_revision", "unf_numbering", "odata_skip"
+    )):
         return False
     return event.entity_type == "supplier_receipt" or (
         event.entity_type == "stock_document"
@@ -94,12 +139,27 @@ def _dependency_query():
     )
 
 
+def _kind(event: OneCExchangeEvent) -> str | None:
+    if event.entity_type == "stock_document":
+        return _STOCK_KINDS.get(str((event.payload or {}).get("document_type") or ""))
+    return _KINDS.get(event.entity_type)
+
+
 def _product(item: dict) -> dict:
     return item.get("physical") or item.get("autopart") or item
 
 
 def _product_ids(payload: dict) -> set:
     return {_product(item).get("autopart_id") for item in payload.get("items") or []} - {None}
+
+
+def _needs_exchange(payload: dict) -> bool:
+    """Marking codes and goods measured in centimetres only the exchange can carry."""
+    return any(
+        item.get("marking_required") or item.get("marking_codes")
+        or (_product(item).get("oem") or item.get("oem")) == "DZPACKAGE"
+        for item in payload.get("items") or []
+    )
 
 
 async def _warehouse_ref(session: AsyncSession, warehouse: dict | None) -> str:
@@ -138,6 +198,8 @@ async def _resolved_payload(session: AsyncSession, event: OneCExchangeEvent) -> 
     blocking = format_errors(check_payload(event.entity_type, event.event_type, payload, company))
     if blocking:
         raise ValueError(blocking)
+    if company.get("vat_payer") is False and _kind(event) in _SALES:
+        payload["items"] = [{**item, "vat_rate": "none"} for item in payload.get("items") or []]
     return payload
 
 
@@ -193,7 +255,8 @@ def _missing_cards(payload: dict, role: str | None) -> list[dict]:
     return cards
 
 
-def _job_lines(payload: dict, *, price_key: str = "price", zero_price: bool = False) -> list:
+def _job_lines(payload: dict, kind: str) -> list:
+    stock = kind in ("surplus", "writeoff")
     lines = []
     for item in payload.get("items") or []:
         product = _product(item)
@@ -201,19 +264,21 @@ def _job_lines(payload: dict, *, price_key: str = "price", zero_price: bool = Fa
             raise ValueError(
                 f"OData: в УНФ нет карточки номенклатуры {product.get('oem') or ''}".strip()
             )
-        if item.get("marking_required") or item.get("marking_codes"):
-            raise ValueError("OData: маркируемый товар пока передаётся только через обмен")
-        quantity = Decimal(str(item.get("quantity") or 0))
-        price = Decimal(str(item.get(price_key) or 0))
-        if quantity <= 0 or price < 0 or (price == 0 and not zero_price):
+        quantity = item.get("quantity")
+        quantity = Decimal(str(
+            (item.get("requested_qty") if quantity is None else quantity) or 0
+        ))
+        price = Decimal(str(item.get("cost_price") or 0)) if stock else item_price(item)
+        if quantity <= 0 or price is None or price < 0 or (price == 0 and not stock):
             raise ValueError("OData: в строке нет количества или цены")
+        total = None if stock else item.get("total_price_with_vat")
         rate = item.get("vat_rate", "22")
         no_vat = rate is None or str(rate).strip().lower() in {"none", "no_vat", "без ндс"}
         lines.append({
             "product": product["_odata_ref"],
             "quantity": float(quantity),
             "price": float(price),
-            "amount": float(round(quantity * price, 2)),
+            "amount": float(round(quantity * price if total is None else Decimal(str(total)), 2)),
             "vat_rate": None if no_vat else float(Decimal(str(rate))),
         })
     if not lines:
@@ -226,67 +291,64 @@ def _job_date(payload: dict) -> str:
     return date + "T12:00:00" if len(date) == 10 else date
 
 
-def _party_refs(payload: dict, role: str, title: str) -> dict:
-    party = payload.get(role) or {}
-    refs = {
-        "организация": payload.get("_odata_organization_ref"),
-        title: party.get("_odata_ref"),
-        "договор": (party.get("one_c_contract") or {}).get("guid"),
-    }
+async def _build_job(session: AsyncSession, event: OneCExchangeEvent, payload: dict) -> dict:
+    kind = _kind(event)
+    role = _ROLES.get(kind)
+    cards = _missing_cards(payload, role)
+    party = payload.get(role) or {} if role else {}
+    refs = {"организация": payload.get("_odata_organization_ref")}
+    if role:
+        refs["контрагент"] = party.get("_odata_ref")
+    contract = (party.get("one_c_contract") or {}).get("guid")
+    # Orders and customer returns travel without a contract when there is none.
+    if kind in ("shipment", "receipt", "supplier_return"):
+        refs["договор"] = contract
     missing = [name for name, ref in refs.items() if not ref]
     if missing:
         raise ValueError("OData: в УНФ не найдены: " + ", ".join(missing))
-    return {"organization": refs["организация"], "counterparty": refs[title],
-            "contract": refs["договор"]}
-
-
-async def _build_job(session: AsyncSession, event: OneCExchangeEvent, payload: dict) -> dict:
-    cards = _missing_cards(payload, "customer")
+    numbered_by_unf = kind == "shipment" and (event.payload or {}).get("unf_numbering")
+    number = payload.get("document_number")
     return {
-        "cards": cards,
         "event_id": event.id,
-        "kind": "shipment",
-        "ref": event_document_ref(event.entity_type, payload["document_id"], payload),
-        "date": _job_date(payload),
-        **_party_refs(payload, "customer", "покупатель"),
-        "warehouse": await _warehouse_ref(session, payload.get("warehouse")),
-        "comment": "; ".join(filter(None, [
-            f"DragonZap: {payload.get('document_number') or event.entity_id}",
-            payload.get("barter_marker"),
-        ])),
-        "lines": _job_lines(payload),
-    }
-
-
-async def _build_dependency_job(session: AsyncSession, event: OneCExchangeEvent) -> dict:
-    payload = await _resolved_payload(session, event)
-    receipt = event.entity_type == "supplier_receipt"
-    cards = _missing_cards(payload, "provider" if receipt else None)
-    if receipt:
-        refs = _party_refs(payload, "provider", "поставщик")
-    else:
-        if not payload.get("_odata_organization_ref"):
-            raise ValueError("OData: в УНФ не найдена организация")
-        refs = {"organization": payload["_odata_organization_ref"]}
-    return {
+        "kind": kind,
         "cards": cards,
-        "event_id": event.id,
-        "kind": "receipt" if receipt else "surplus",
         "ref": event_document_ref(event.entity_type, payload["document_id"], payload),
         # The same number the file exchange gives: both ways lead to one document.
-        "number": event_document_number(event.entity_id),
+        "number": None if numbered_by_unf else event_document_number(event.entity_id),
         "date": _job_date(payload),
-        **refs,
+        "organization": refs["организация"],
+        "counterparty": refs.get("контрагент"),
+        "contract": contract,
         "warehouse": await _warehouse_ref(session, payload.get("warehouse")),
-        "supplier_number": str(payload.get("document_number") or "") if receipt else "",
-        "comment": f"DragonZap: {payload.get('document_number') or event.entity_id}",
-        "lines": _job_lines(
-            payload, price_key="price" if receipt else "cost_price", zero_price=not receipt
-        ),
+        "supplier_number": str(number or "") if kind == "receipt" else "",
+        "comment": "; ".join(filter(None, [
+            f"DragonZap: {number or event.entity_id}", payload.get("barter_marker"),
+        ])),
+        "lines": _job_lines(payload, kind),
     }
 
 
-async def _dependency_jobs(session: AsyncSession, products: set) -> list[dict]:
+async def _prepare_job(session: AsyncSession, event: OneCExchangeEvent) -> tuple:
+    """A job and its resolved payload, or nothing when the event leaves the queue."""
+    from dz_fastapi.services.one_c_enterprise_dispatch import FullyRejectedOrder
+
+    try:
+        payload = await _resolved_payload(session, event)
+        if _needs_exchange(payload):
+            event.payload = {**(event.payload or {}), "odata_skip": True}
+            event.ed_last_error = None
+            return None, None
+        return await _build_job(session, event, payload), payload
+    except FullyRejectedOrder as exc:
+        event.ed_excluded_at = now_moscow()
+        event.ed_exclusion_reason = str(exc)
+        event.ed_last_error = None
+    except (KeyError, TypeError, ValueError) as exc:
+        event.ed_last_error = str(exc)
+    return None, None
+
+
+async def _dependency_jobs(session: AsyncSession, products: set, taken: set) -> list[dict]:
     latest = (
         select(func.max(OneCExchangeEvent.id))
         .where(OneCExchangeEvent.entity_type.in_(("supplier_receipt", "stock_document")),
@@ -301,10 +363,13 @@ async def _dependency_jobs(session: AsyncSession, products: set) -> list[dict]:
     for event in events:
         if len(jobs) >= _DEPENDENCY_LIMIT:
             break
-        if not _is_dependency(event) or not products & _product_ids(event.payload or {}):
+        if event.id in taken or not _is_dependency(event) \
+                or not products & _product_ids(event.payload or {}):
             continue
         try:
-            jobs.append(await _build_dependency_job(session, event))
+            payload = await _resolved_payload(session, event)
+            if not _needs_exchange(payload):
+                jobs.append(await _build_job(session, event, payload))
         except (KeyError, TypeError, ValueError):
             # The file exchange still carries it and reports what is wrong.
             continue
@@ -312,21 +377,47 @@ async def _dependency_jobs(session: AsyncSession, products: set) -> list[dict]:
 
 
 async def write_jobs(session: AsyncSession) -> list[dict]:
+    from dz_fastapi.services.one_c_enterprise_dispatch import (
+        enabled_enterprise_entities,
+        outstanding_production_dependencies,
+    )
+
+    waiting = outstanding_production_dependencies()
+    query = _pending_query().where(
+        _ready(),
+        ~select(1).where(
+            waiting.c.entity_type == OneCExchangeEvent.entity_type,
+            waiting.c.entity_id == OneCExchangeEvent.entity_id,
+        ).exists(),
+    )
+    config = await session.get(OneCEnterpriseConfig, 1)
+    if write_all_enabled():
+        if config is None or not config.enabled:
+            return []
+        query = query.where(
+            OneCExchangeEvent.entity_type.in_(enabled_enterprise_entities(config)),
+            OneCExchangeEvent.id >= (config.first_event_id or 1),
+        )
+    priority = case(
+        {name: index for index, name in enumerate(_KINDS)}, value=OneCExchangeEvent.entity_type
+    )
     events = (await session.scalars(
-        _pending_query().where(_ready()).order_by(OneCExchangeEvent.id).limit(_JOB_LIMIT)
-        .with_for_update(of=OneCExchangeEvent, skip_locked=True)
+        # New documents first, so that retries never hold them back.
+        query.order_by(
+            case((OneCExchangeEvent.ed_last_error.is_(None), true()), else_=false()).desc(),
+            priority, OneCExchangeEvent.id,
+        ).limit(_JOB_LIMIT).with_for_update(of=OneCExchangeEvent, skip_locked=True)
     )).all()
     jobs, products = [], set()
     for event in events:
-        try:
-            payload = await _resolved_payload(session, event)
-            jobs.append(await _build_job(session, event, payload))
-            products |= _product_ids(payload)
-        except (KeyError, TypeError, ValueError) as exc:
-            event.ed_last_error = str(exc)
-    if not jobs:
-        return []
-    return await _dependency_jobs(session, products) + jobs
+        job, payload = await _prepare_job(session, event)
+        if job:
+            jobs.append(job)
+            if job["kind"] == "shipment":
+                products |= _product_ids(payload)
+    if not products:
+        return jobs
+    return await _dependency_jobs(session, products, {job["event_id"] for job in jobs}) + jobs
 
 
 async def apply_write_result(
@@ -360,9 +451,10 @@ async def apply_write_result(
         event.ed_unf_posted = posted
         event.ed_unf_received_at = now
     if not posted or not number:
-        created = f"1С создала накладную № {number}, но не провела. " if number else ""
+        created = f"1С создала документ № {number}, но не провела. " if number else ""
         event.ed_last_error = (created + (error or "1С не подтвердила создание"))[:2000]
-        if number and not dependency:
+        if number and event.entity_type == "shipment" \
+                and (event.payload or {}).get("unf_numbering"):
             await _assign_number(session, event, ref, number)
         return True
     # Message 0 marks a document delivered directly, outside the FTP message queue.

@@ -2,7 +2,7 @@ import pytest
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus, SyncStatus
-from dz_fastapi.models.one_c import OneCExchangeEvent
+from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
 from dz_fastapi.services import one_c_enterprise_dispatch as dispatch
 from dz_fastapi.services import one_c_odata_write as writer
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
@@ -179,3 +179,61 @@ def test_missing_cards_use_the_same_guids_as_the_file_exchange():
     assert payload["items"][0]["autopart"]["_odata_ref"] == cards[0]["ref"]
     assert cards[2]["owner"] == cards[1]["ref"] == payload["customer"]["_odata_ref"]
     assert cards[2]["ref"] == writer._guid("customer-contract", 7)
+
+
+@pytest.mark.asyncio
+async def test_write_all_takes_documents_off_the_file_exchange(test_session, monkeypatch):
+    def event(entity, entity_id, **payload):
+        return OneCExchangeEvent(
+            entity_type=entity, entity_id=entity_id, event_type="posted",
+            idempotency_key=f"all:{entity}:{entity_id}", payload=payload,
+        )
+
+    taken = [event("customer_order", 1), event("supplier_return", 2),
+             event("stock_document", 3, document_type="manual_writeoff")]
+    left = [event("customer_order", 4, odata_skip=True), event("supplier_receipt", 5,
+            unf_origin=True), event("production_wave", 6)]
+    test_session.add_all(taken + left)
+    await test_session.commit()
+
+    def query():
+        return writer.select(OneCExchangeEvent.id).where(writer.odata_write_filter())
+
+    monkeypatch.delenv("ONE_C_ODATA_WRITE_ALL", raising=False)
+    assert (await test_session.scalars(query())).all() == []
+    monkeypatch.setenv("ONE_C_ODATA_WRITE_ALL", "true")
+    assert sorted((await test_session.scalars(query())).all()) == sorted(e.id for e in taken)
+
+
+def test_marked_goods_stay_with_the_file_exchange():
+    assert writer._needs_exchange({"items": [{"marking_codes": ["x"]}]})
+    assert not writer._needs_exchange({"items": [{"autopart": {"oem": "A1"}}]})
+
+
+@pytest.mark.asyncio
+async def test_write_all_queue_puts_new_receipts_before_sales(test_session, monkeypatch):
+    monkeypatch.setenv("ONE_C_ODATA_WRITE_ALL", "true")
+    test_session.add(OneCEnterpriseConfig(id=1, enabled=True, first_event_id=1))
+    for entity, entity_id, error in (
+        ("customer_order", 1, None), ("supplier_receipt", 2, None),
+        ("customer_order", 3, "ошибка"),
+    ):
+        test_session.add(OneCExchangeEvent(
+            entity_type=entity, entity_id=entity_id, event_type="posted",
+            idempotency_key=f"queue:{entity_id}", payload={}, ed_last_error=error,
+        ))
+    await test_session.commit()
+    seen = []
+
+    async def prepare(session, event):
+        seen.append(event.entity_id)
+        return None, None
+
+    monkeypatch.setattr(writer, "_prepare_job", prepare)
+    monkeypatch.setattr(
+        dispatch, "enabled_enterprise_entities",
+        lambda config: ("customer_order", "supplier_receipt"),
+    )
+
+    assert await writer.write_jobs(test_session) == []
+    assert seen == [2, 1]
