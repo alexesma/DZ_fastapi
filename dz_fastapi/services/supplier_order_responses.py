@@ -3993,6 +3993,18 @@ async def _document_receipt_review_reason(
     return None
 
 
+async def _enqueue_posted_receipt_for_one_c(
+    session: AsyncSession, receipt_id: int
+) -> None:
+    """Приход, проведённый из письма, уходит в 1С так же, как проведённый вручную."""
+    from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
+    from dz_fastapi.services.one_c_outbox import enqueue_receipt_event
+
+    await enqueue_receipt_event(
+        session, receipt_id, request_unf_number=unf_numbering_enabled()
+    )
+
+
 async def _append_document_receipt_items(
     session: AsyncSession,
     *,
@@ -4289,6 +4301,7 @@ async def _create_single_document_receipt(
     await session.flush()
     if receipt.posted_at is not None:
         await apply_receipt_to_stock_by_id(session, receipt_id=receipt.id)
+        await _enqueue_posted_receipt_for_one_c(session, receipt.id)
     return receipt, added
 
 
@@ -4884,6 +4897,7 @@ async def _create_or_update_supplier_receipt_from_message(
     await session.flush()
     if receipt.posted_at is not None:
         await apply_receipt_to_stock_by_id(session, receipt_id=receipt.id)
+        await _enqueue_posted_receipt_for_one_c(session, receipt.id)
     return receipt, added_items, created
 
 

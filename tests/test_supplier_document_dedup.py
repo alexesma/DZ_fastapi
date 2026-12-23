@@ -7,6 +7,7 @@ from sqlalchemy import select
 
 from dz_fastapi.models.diadoc import DiadocIncomingDocument
 from dz_fastapi.models.notification import AppNotification
+from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.partner import (
     SupplierOrderMessage,
     SupplierReceipt,
@@ -16,7 +17,10 @@ from dz_fastapi.models.partner import (
 from dz_fastapi.models.user import User, UserRole, UserStatus
 from dz_fastapi.services import supplier_document_dedup as dedup
 from dz_fastapi.services.diadoc_documents import process_diadoc_incoming_document
-from dz_fastapi.services.supplier_order_responses import process_supplier_response_messages
+from dz_fastapi.services.supplier_order_responses import (
+    _create_single_document_receipt,
+    process_supplier_response_messages,
+)
 
 NOW = datetime(2026, 6, 15, tzinfo=timezone.utc)
 
@@ -513,3 +517,34 @@ async def test_linked_item_priced_over_order_is_flagged_and_serialized(
     assert data["items"][0]["order_price"] == Decimal("100.00")
     item.price = Decimal("100.80")
     assert await mark_receipt_price_discrepancies(test_session, receipt_id=receipt.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_email_posted_receipt_is_queued_for_one_c(
+    test_session, created_providers, tmp_path
+):
+    provider = created_providers[0]
+    message = SupplierOrderMessage(
+        provider_id=provider.id, message_type="SHIPPING_DOC", received_at=NOW,
+        source_uid="one-c-1",
+    )
+    test_session.add(message)
+    await test_session.flush()
+    ids = {}
+    for post_now in (True, False):
+        receipt, _ = await _create_single_document_receipt(
+            test_session,
+            provider_id=provider.id,
+            message_row=message,
+            items_payload=[{"oem_number": "A111012010", "received_quantity": 2, "price": 10}],
+            document_number=f"N-{post_now}",
+            document_date=date(2026, 6, 15),
+            post_now=post_now,
+            all_order_items_by_id={},
+        )
+        ids[post_now] = receipt.id
+
+    queued = (await test_session.scalars(select(OneCExchangeEvent.entity_id).where(
+        OneCExchangeEvent.entity_type == "supplier_receipt",
+    ))).all()
+    assert queued == [ids[True]]
