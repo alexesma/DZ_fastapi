@@ -141,6 +141,14 @@ _ARTICLE_TOKEN_RE = re.compile(
 )
 _TEXT_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9._/-]*")
 _INVALID_PARSED_OEM_KEYS = {"NAN", "NONE", "NULL", "NAT"}
+_COLUMN_NUMBER_RE = re.compile(r"\d{1,2}[аa]?(?:\.0)?")
+
+
+def _is_column_number_row(*cells: object) -> bool:
+    values = [str(cell).strip() for cell in cells if cell is not None]
+    return len(values) > 2 and all(_COLUMN_NUMBER_RE.fullmatch(value) for value in values)
+
+
 # Detects the start of a quoted/forwarded reply block in email text.
 # Matches a line of 5+ dashes (common separator) or a standalone
 # "From:"/"Кому:" header line that indicates a forwarded message.
@@ -2383,6 +2391,15 @@ def _parse_supplier_response_attachment(
                 pass
         oem_value = _normalize_oem_key(raw_oem_value)
         if not oem_value or oem_value in _INVALID_PARSED_OEM_KEYS:
+            continue
+        # The printed УПД repeats column numbers ("1", "10", "10а", "11")
+        # under the table header; that row is not a product.
+        if _is_column_number_row(
+            oem_value,
+            *(row.get(column) for column in (
+                gtd_column, country_code_column, country_name_column,
+            ) if column is not None),
+        ):
             continue
         brand_value = None
         if brand_column is not None:

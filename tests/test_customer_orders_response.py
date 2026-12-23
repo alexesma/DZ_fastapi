@@ -374,6 +374,32 @@ def test_parse_supplier_response_attachment_skips_nan_oem_rows():
     assert rows[0].total_price_with_vat == pytest.approx(8343.68)
 
 
+def test_parse_supplier_response_attachment_skips_column_number_row():
+    frame = pd.DataFrame(
+        [
+            ["1", 3, 9, "11", "10", "10а"],
+            ["1", 3, 9, "10702070/081222/3435786", "410", "КОРЕЯ"],
+        ]
+    )
+    buffer = BytesIO()
+    frame.to_excel(buffer, index=False, header=False)
+
+    rows = response_service._parse_supplier_response_attachment(
+        buffer.getvalue(),
+        "uniqom-doc.xlsx",
+        file_payload_type="document",
+        start_row=1,
+        oem_col=1,
+        qty_col=2,
+        total_price_with_vat_col=3,
+        gtd_col=4,
+        country_code_col=5,
+        country_name_col=6,
+    )
+
+    assert [row.gtd_code for row in rows] == ["10702070/081222/3435786"]
+
+
 def test_extract_shipping_document_number_prefers_number_from_filename():
     assert (
         response_service._extract_shipping_document_number(

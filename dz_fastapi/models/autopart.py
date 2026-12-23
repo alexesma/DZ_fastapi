@@ -85,18 +85,57 @@ class TYPE_SEND_METHOD(StrEnum):
     MAIL = "E-mail"
 
 
+# Cyrillic abbreviations stay upper case, proper names keep a capital letter.
+_NAME_ABBREVIATIONS = {
+    "абс", "акб", "акпп", "ат", "ваз", "всм", "гбо", "гбц", "гтц", "гур", "гцс",
+    "гцт", "грм", "двс", "дмрв", "дпдз", "дтож", "камаз", "кп", "кпп", "мк", "мкпп", "мт", "оем",
+    "птф", "рти", "рхх", "рцс", "срс", "тнвд", "тсу", "уаз", "цс", "шрус", "эбу", "эур",
+}
+# "ГАЗ" is a car maker, "газ" is gas: only the written case tells them apart.
+_NAME_UPPER_IF_WRITTEN = {"ГАЗ"}
+_NAME_PROPER = {
+    "веста", "газель", "германия", "гранта", "калина", "китай", "корея", "лада",
+    "ларгус", "нива", "патриот", "приора", "россия", "соболь", "япония",
+}
+_NAME_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]+")
+_NAME_RUN_RE = re.compile(r"[A-Za-z]+|[А-Яа-яЁё]+")
+
+
+def _name_token(token: str) -> str:
+    latin = sum(char.isascii() for char in token)
+    if latin * 2 >= len(token):
+        return token.upper()
+    lower = token.lower()
+    if lower in _NAME_ABBREVIATIONS or token in _NAME_UPPER_IF_WRITTEN:
+        return lower.upper()
+    if lower.startswith("шрус") and len(lower) <= 6:
+        return "ШРУС" + lower[4:]
+    if lower in _NAME_PROPER:
+        return lower.capitalize()
+    return lower
+
+
+def _name_word(match: re.Match) -> str:
+    word = match.group(0)
+    runs = _NAME_RUN_RE.findall(word)
+    # Glued words ("Передняяdongfeng") are cased part by part; a single
+    # look-alike letter from another alphabet follows the rest of the word.
+    if len(runs) > 1 and all(len(run) > 1 for run in runs):
+        return "".join(_name_token(run) for run in runs)
+    return _name_token(word)
+
+
 def change_string(old_string: str) -> str:
     """
     Функция для изменения строки преобразования
     "АВТОЗАПЧАСТЬ ДЛЯ Haval f7" в "Автозапчасть для HAVAL F7"
     """
-    old_string = old_string.capitalize()
-    new_string = ""
-    for char in old_string:
-        if ("A" <= char <= "Z") or ("a" <= char <= "z"):
-            char = char.upper()
-        new_string += char
-    return new_string
+    text = _NAME_WORD_RE.sub(_name_word, old_string)
+    first = _NAME_WORD_RE.search(text)
+    if first:
+        start = first.start()
+        text = text[:start] + text[start].upper() + text[start + 1:]
+    return text
 
 
 def preprocess_oem_number(oem_number: str) -> str:

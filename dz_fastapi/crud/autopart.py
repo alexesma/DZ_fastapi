@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
-from dz_fastapi.api.validators import change_brand_name, change_string
+from dz_fastapi.api.validators import change_brand_name
 from dz_fastapi.core.constants import PERCENT_MIN_BALANS_FOR_ORDER
 from dz_fastapi.core.db import AsyncSession
 from dz_fastapi.core.time import now_moscow
@@ -28,6 +28,7 @@ from dz_fastapi.models.autopart import (
     AutoPartTurnoverSummary,
     Category,
     StorageLocation,
+    change_string,
     preprocess_oem_number,
 )
 from dz_fastapi.models.brand import Brand
@@ -96,7 +97,7 @@ class CRUDAutopart(CRUDBase[AutoPart, AutoPartCreate, AutoPartUpdate]):
             # These are M2M IDs, not AutoPart columns — must be popped
             category_ids = autopart_data.pop("category_ids", None)
             storage_location_ids = autopart_data.pop("storage_location_ids", None)
-            autopart_data["name"] = await change_string(autopart_data["name"])
+            autopart_data["name"] = change_string(autopart_data["name"])
             autopart = AutoPart(**autopart_data)
             # Keep the shared Brand ORM object outside the nested insert
             # savepoint. A failed insert must not expire it for the remaining
