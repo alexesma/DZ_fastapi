@@ -55,3 +55,12 @@ def test_document_key_lookup_and_unknown_500_not_missing(bridge):
     assert [row["event_id"] for row in body["missing"]] == [2]
     assert body["items"][0]["number"] == "НФ-001"
     assert calls == [ref1, ref2, ref3]
+
+
+def test_history_cursor_does_not_skip_unprocessed_jobs(bridge):
+    jobs = [{"event_id": 21}, {"event_id": 22}, {"event_id": 23}]
+    bridge.api = Mock(side_effect=[{"items": []}, {"items": jobs, "next_after_id": 0}])
+    bridge.reconcile = Mock(side_effect=[{"applied": 0, "processed": 0},
+                                         {"applied": 1, "processed": 1}])
+    bridge.reconcile_pages(float("inf"))
+    assert (bridge.state_dir / "cursor.txt").read_text() == "21"

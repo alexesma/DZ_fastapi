@@ -69,6 +69,12 @@ class Bridge:
                 service = "UNF OData" if base == UNF else "DragonZap"
                 message = f"{service} rejected authorization ({exc.code})"
                 raise AuthenticationError(message) from None
+            LOG.warning("%s request %s failed: HTTP %s", "UNF" if base == UNF else "DragonZap",
+                        path.split("(", 1)[0], exc.code)
+            raise
+        except (URLError, TimeoutError, ConnectionError) as exc:
+            LOG.warning("%s request %s failed: %s", "UNF" if base == UNF else "DragonZap",
+                        path.split("(", 1)[0], type(exc).__name__)
             raise
 
     def api(self, path, params=None, body=None):
@@ -181,9 +187,13 @@ class Bridge:
                     "total": row.get("СуммаДокумента"), "lines": lines,
                 }}
 
-    def reconcile(self, jobs, seen):
+    def reconcile(self, jobs, seen, deadline=None):
         observed, missing = [], []
+        processed = 0
         for job in jobs:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            processed += 1
             if job["event_id"] in seen:
                 continue
             seen.add(job["event_id"])
@@ -202,29 +212,36 @@ class Bridge:
                     ValueError, KeyError) as exc:
                 LOG.warning("Document %s check deferred: %s %s", job["event_id"],
                             type(exc).__name__, getattr(exc, "code", ""))
-        return self.api("observations", body={"items": observed, "missing": missing})
+        result = self.api("observations", body={"items": observed, "missing": missing})
+        return {**result, "processed": processed}
 
-    def reconcile_pages(self):
+    def reconcile_pages(self, deadline):
         cursor_path = self.state_dir / "cursor.txt"
         cursor = int(cursor_path.read_text().strip() or "0") if cursor_path.exists() else 0
         seen = set()
         # Recent delivered documents get confirmation promptly, while the
         # historical cursor sweeps older failures and already verified records.
         recent = self.api("pending", {"recent": "true", "limit": 12})
-        result = self.reconcile(recent["items"], seen)
+        result = self.reconcile(recent["items"], seen, min(deadline, time.monotonic() + 20))
+        LOG.info("Recent observations accepted: %s", result["applied"])
+        if time.monotonic() >= deadline:
+            return
         page = self.api("pending", {
             "after_id": cursor, "limit": 18, "include_reconciled": "true",
         })
-        historical = self.reconcile(page["items"], seen)
+        historical = self.reconcile(page["items"], seen, deadline)
+        processed = historical["processed"]
+        next_cursor = page["next_after_id"] if processed == len(page["items"]) else (
+            page["items"][processed - 1]["event_id"] if processed else cursor
+        )
         temporary = cursor_path.with_suffix(".tmp")
-        temporary.write_text(str(page["next_after_id"]))
+        temporary.write_text(str(next_cursor))
         temporary.replace(cursor_path)
-        LOG.info("Observations accepted: recent=%s historical=%s", result["applied"],
-                 historical["applied"])
+        LOG.info("Historical observations accepted: %s", historical["applied"])
 
     def cycle(self, deadline):
         self.odata("Document_РасходнаяНакладная", {"$top": 1, "$select": "Ref_Key,Number,Posted"})
-        self.reconcile_pages()
+        self.reconcile_pages(min(deadline, time.monotonic() + 35))
         # Round-robin pages with a time budget; one transient source failure must
         # not starve other collections. No concurrent OData requests.
         for _ in range(3):
@@ -235,6 +252,8 @@ class Bridge:
                 if time.monotonic() >= deadline:
                     break
                 for job in self.api(endpoint)["items"]:
+                    if time.monotonic() >= deadline:
+                        break
                     try:
                         result = handler(job)
                         LOG.info("%s page complete=%s next=%s", job["kind"],
