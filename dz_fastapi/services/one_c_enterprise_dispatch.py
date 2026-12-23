@@ -91,6 +91,11 @@ from dz_fastapi.services.one_c_outbox import (
     latest_exchange_event,
     resolve_snapshot_nomenclature,
 )
+from dz_fastapi.services.one_c_technical_receipts import (
+    current_technical_payload,
+    sync_technical_receipts,
+    technical_receipt_id,
+)
 from dz_fastapi.services.one_c_production_dependencies import (
     outstanding_production_dependencies,
     production_wait_reason,
@@ -627,6 +632,9 @@ async def _build_current_payload(
                 }}
         return payload
     if event.entity_type == ENTITY_STOCK_DOCUMENT:
+        receipt_id = technical_receipt_id(event.entity_type, event.entity_id)
+        if receipt_id is not None:
+            return await current_technical_payload(session, event, receipt_id)
         document = await session.get(StockDocument, event.entity_id)
         if document is None:
             raise ValueError("Складской документ удалён")
@@ -850,6 +858,8 @@ async def _ensure_configured_events(
             )
         )
     created: list[int] = []
+    if config.send_stock_documents:
+        created += await sync_technical_receipts(session)
     for model, entity_type, date_field, ready_filter, builder in specs:
         if len(created) >= limit:
             break
