@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.services.one_c_outbox import ENTITY_RECEIPT, ENTITY_SHIPMENT, ENTITY_STOCK_DOCUMENT
 from dz_fastapi.services.one_c_technical_receipts import TECHNICAL_ID_BASE
+from dz_fastapi.services.one_c_vat_invoices import vat_invoice_states
 
 
 def _state(event: OneCExchangeEvent) -> dict:
@@ -56,11 +57,12 @@ async def receipt_one_c_states(session: AsyncSession, receipts: list) -> dict[in
     events = await session.scalars(
         select(OneCExchangeEvent).where(OneCExchangeEvent.id.in_(latest))
     )
-    return {
+    states = {
         (event.entity_id - TECHNICAL_ID_BASE if event.entity_type == ENTITY_STOCK_DOCUMENT
          else event.entity_id): _state(event)
         for event in events.all()
     }
+    return await _with_vat_invoices(session, ENTITY_RECEIPT, states)
 
 
 async def shipment_one_c_states(session: AsyncSession, ids: list[int]) -> dict[int, dict]:
@@ -78,4 +80,11 @@ async def shipment_one_c_states(session: AsyncSession, ids: list[int]) -> dict[i
     events = await session.scalars(
         select(OneCExchangeEvent).where(OneCExchangeEvent.id.in_(latest))
     )
-    return {event.entity_id: _state(event) for event in events.all()}
+    states = {event.entity_id: _state(event) for event in events.all()}
+    return await _with_vat_invoices(session, ENTITY_SHIPMENT, states)
+
+
+async def _with_vat_invoices(session: AsyncSession, kind: str, states: dict) -> dict:
+    for source_id, invoice in (await vat_invoice_states(session, kind, states)).items():
+        states[source_id]["vat_invoice"] = invoice
+    return states

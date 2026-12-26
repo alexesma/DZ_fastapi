@@ -129,6 +129,8 @@ class OneCEnterpriseConfig(Base):
     batch_size = Column(Integer, nullable=False, default=1)
     first_event_id = Column(Integer, nullable=True)
     activation_mode = Column(String(20), nullable=False, default="new")
+    # С какой даты документов агент создаёт счета-фактуры; пусто — не создаёт.
+    vat_invoices_since = Column(Date, nullable=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
 
@@ -245,6 +247,26 @@ class OneCInvoice(Base):
     requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
     paid = Column(Numeric(14, 2), nullable=True)
     paid_checked_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class OneCVatInvoice(Base):
+    """Счёт-фактура в УНФ по реализации или поступлению."""
+
+    __tablename__ = "onecvatinvoice"
+
+    kind = Column(String(20), nullable=False)
+    source_id = Column(Integer, nullable=False)
+    # последнее обработанное событие обмена этого документа
+    event_id = Column(Integer, nullable=False)
+    status = Column(String(12), nullable=False)
+    number = Column(String(32), nullable=True)
+    date = Column(String(32), nullable=True)
+    error = Column(String(500), nullable=True)
+    checked_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+    __table_args__ = (
+        UniqueConstraint("kind", "source_id", name="uq_onecvatinvoice_source"),
+    )
 
 
 class OneCCorrection(Base):

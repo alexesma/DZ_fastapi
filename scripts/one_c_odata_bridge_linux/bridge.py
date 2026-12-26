@@ -60,6 +60,16 @@ DEFAULTS = (
 )
 
 
+VAT_INVOICES = {
+    "Document_РасходнаяНакладная": ("Document_СчетФактура", "Продажа"),
+    "Document_ПриходнаяНакладная": ("Document_СчетФактураПолученный", "Поступление"),
+}
+
+
+def vat_total(document):
+    return round(sum(line.get("СуммаНДС") or 0 for line in document.get("Запасы") or []), 2)
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -205,6 +215,102 @@ class Bridge:
         return {**header, "Комментарий": job["comment"], "Запасы": lines,
                 "ДокументОснование": order["Ref_Key"],
                 "ДокументОснование_Type": "StandardODATA.Document_ЗаказПокупателя"}
+
+    def vat_invoices(self):
+        """Issue or register an invoice for every posted sale and purchase."""
+        try:
+            jobs = self.api("vat-invoice-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        entered = {}  # invoices already in UNF, read once per cycle
+        for job in jobs:
+            try:
+                result = self.vat_invoice(job, entered)
+            except HTTPError as exc:
+                result = {"status": "error",
+                          "error": "1С отклонила счёт-фактуру: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"status": "error", "error": str(exc)}
+            self.api("vat-invoice-result", body={
+                "kind": job["kind"], "source_id": job["source_id"],
+                "event_id": job["event_id"], **result})
+            LOG.info("VAT invoice %s %s: %s %s", job["kind"], job["source_id"],
+                     result["status"], result.get("number") or "")
+
+    def entered_invoices(self, collection, entered):
+        """UNF filters invoices unreliably and never by basis, so read them all."""
+        if collection not in entered:
+            entered[collection] = {
+                row["ДокументОснование"]: row for row in self.everything(collection, {
+                    "$select": "Number,Date,DeletionMark,ДокументОснование"})
+                if not row["DeletionMark"]}
+        return entered[collection]
+
+    def vat_invoice(self, job, entered):
+        basis_collection = job["basis_collection"]
+        if basis_collection not in VAT_INVOICES:
+            raise ValueError("Unexpected invoice basis")
+        collection, operation = VAT_INVOICES[basis_collection]
+        ref = str(UUID(job["ref"]))
+        entity = f"{collection}(guid'{ref}')"
+        ours = self.document(collection, ref)
+        basis = None if job["remove"] else self.document(basis_collection, job["basis_ref"])
+        reason = None
+        if basis is None or basis["DeletionMark"] or not basis["Posted"]:
+            reason = "Документ отменён"
+        elif basis.get("НалогообложениеНДС") != "ОблагаетсяНДС" or not vat_total(basis):
+            reason = "Без НДС"
+        elif collection.endswith("Полученный") and not basis.get("НомерВходящегоДокумента"):
+            reason = "Нет номера документа поставщика"
+        if reason:
+            if ours is None or ours["DeletionMark"]:
+                return {"status": "skipped", "error": reason}
+            if ours["Posted"]:
+                self.send(f"{entity}/Unpost")
+            self.send(entity, {"DeletionMark": True}, method="PATCH")
+            return {"status": "removed", "number": ours["Number"], "error": reason}
+        if ours is None:
+            # the accountant may have entered one by hand: never make a second one
+            row = self.entered_invoices(collection, entered).get(basis["Ref_Key"])
+            if row:
+                return {"status": "done", "number": row["Number"], "date": row["Date"]}
+        body = self.vat_invoice_body(basis, basis_collection, operation)
+        if ours is None:
+            # a sales invoice carries the number of the sale, as printed in the UPD
+            if operation == "Продажа":
+                body["Number"] = basis["Number"]
+            self.send(collection, {**body, "Ref_Key": ref})
+        else:
+            if ours["Posted"]:
+                self.send(f"{entity}/Unpost")
+            self.send(entity, {**body, "DeletionMark": False}, method="PATCH")
+        self.send(f"{entity}/Post?PostingModeOperational=false")
+        row = self.document(collection, ref)
+        if not row["Posted"]:
+            raise ValueError("1С не провела счёт-фактуру")
+        return {"status": "done", "number": row["Number"], "date": row["Date"]}
+
+    @staticmethod
+    def vat_invoice_body(basis, basis_collection, operation):
+        link = {"ДокументОснование": basis["Ref_Key"],
+                "ДокументОснование_Type": "StandardODATA." + basis_collection}
+        body = {
+            **{key: basis[key] for key in (
+                "Date", "Организация_Key", "Контрагент_Key", "Договор_Key",
+                "ВалютаДокумента_Key", "Курс", "Кратность", "СуммаДокумента") if key in basis},
+            "ВидОперации": operation, "КодВидаОперации": "01",
+            "СуммаНДСДокумента": vat_total(basis), **link,
+            "ДокументыОснования": [{"LineNumber": "1", **link}],
+        }
+        if operation == "Поступление":
+            body.update({
+                "НомерВходящегоДокумента": basis["НомерВходящегоДокумента"],
+                "ДатаВходящегоДокумента": basis.get("ДатаВходящегоДокумента") or basis["Date"],
+                "ДатаПолучения": basis["Date"], "НДСПредъявленКВычету": True,
+            })
+        return body
 
     def expenses(self):
         """Delivery costs: UNF adds them to the cost of the received goods."""
@@ -553,6 +659,7 @@ class Bridge:
             self.revise_documents()
             self.invoices()
             self.corrections()
+            self.vat_invoices()
             self.payments()
             self.acts()
             self.expenses()
