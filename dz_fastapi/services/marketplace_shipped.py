@@ -6,11 +6,11 @@
 
 import logging
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from dz_fastapi.crud.brand import brand_crud
-from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.autopart import AutoPart, StorageLocation
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
@@ -18,6 +18,7 @@ from dz_fastapi.models.inventory import (
     ShipmentDocumentStatus,
     ShipmentPackage,
     ShipmentPackageItem,
+    StockByLocation,
 )
 from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
 from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
@@ -49,9 +50,19 @@ async def _shipment_of(session, order_id: int):
 
 async def _own_donor(session, autopart_id: int, warehouse_id: int, quantity: int) -> int | None:
     """Наша же деталь под другой карточкой: DZ-двойник или кросс нашего бренда."""
-    from dz_fastapi.services.ozon_auto_stock import cross_group, part_available
+    from dz_fastapi.services.ozon_auto_stock import cross_group
 
-    if (await part_available(session, autopart_id, warehouse_id) or 0) >= quantity:
+    # Товар уже уехал: смотрим то, что лежит на полке. Открытые складские
+    # заказы списанию не помеха, хотя «свободный» остаток они и занимают.
+    async def on_shelf(part_id):
+        return await session.scalar(
+            select(func.coalesce(func.sum(StockByLocation.quantity), 0))
+            .join(StorageLocation, StorageLocation.id == StockByLocation.storage_location_id)
+            .where(StockByLocation.autopart_id == part_id,
+                   StorageLocation.warehouse_id == warehouse_id)
+        )
+
+    if await on_shelf(autopart_id) >= quantity:
         return None
     brand = await session.scalar(select(Brand).where(Brand.name == "DRAGONZAP"))
     if brand is None:
@@ -69,9 +80,9 @@ async def _own_donor(session, autopart_id: int, warehouse_id: int, quantity: int
     for part_id in group:
         if part_id == autopart_id or parts.get(part_id) not in ours:
             continue
-        free = await part_available(session, part_id, warehouse_id) or 0
-        if free > best:
-            best_id, best = part_id, free
+        found = await on_shelf(part_id)
+        if found > best:
+            best_id, best = part_id, found
     return best_id
 
 
