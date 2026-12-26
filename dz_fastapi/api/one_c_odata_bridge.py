@@ -31,7 +31,12 @@ from dz_fastapi.services.one_c_inbound_documents import (
     import_unf_document,
 )
 from dz_fastapi.services.one_c_inbound_returns import import_ready_returns
-from dz_fastapi.services.one_c_invoices import apply_invoice_result, invoice_jobs
+from dz_fastapi.services.one_c_invoices import (
+    apply_invoice_result,
+    apply_payments,
+    invoice_jobs,
+    payment_jobs,
+)
 from dz_fastapi.services.one_c_number_authority import unf_numbering_enabled
 from dz_fastapi.services.one_c_odata_balances import (
     balance_jobs,
@@ -459,6 +464,29 @@ async def receive_invoice_result(
     body: InvoiceResult, session: AsyncSession = Depends(get_session),
 ):
     await apply_invoice_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+class PaymentRow(BaseModel):
+    order_id: int
+    paid: float
+
+
+class PaymentResult(BaseModel):
+    rows: list[PaymentRow] = Field(max_length=500)
+
+
+@router.get("/payment-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_payment_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await payment_jobs(session)}
+
+
+@router.post("/payment-result", dependencies=[Depends(require_bridge_token)])
+async def receive_payment_result(
+    body: PaymentResult, session: AsyncSession = Depends(get_session),
+):
+    await apply_payments(session, [row.model_dump() for row in body.rows])
     await session.commit()
     return {"complete": True}
 

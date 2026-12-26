@@ -243,6 +243,8 @@ class OneCInvoice(Base):
     amount = Column(Numeric(14, 2), nullable=True)
     error = Column(String(500), nullable=True)
     requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+    paid = Column(Numeric(14, 2), nullable=True)
+    paid_checked_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class OneCCorrection(Base):

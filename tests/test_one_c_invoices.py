@@ -8,7 +8,9 @@ from dz_fastapi.models.partner import Customer, CustomerOrder
 from dz_fastapi.services.one_c_invoice_print import amount_in_words, render_invoice
 from dz_fastapi.services.one_c_invoices import (
     apply_invoice_result,
+    apply_payments,
     invoice_jobs,
+    payment_jobs,
     request_invoice,
     serialize,
 )
@@ -41,6 +43,12 @@ async def test_invoice_is_asked_for_an_order_known_to_unf(test_session):
     assert serialize(invoice)["status"] == "done"
     assert serialize(invoice)["number"] == "СЧ-1"
     assert await invoice_jobs(test_session) == []
+
+    assert (await payment_jobs(test_session))[0]["refs"] == [invoice.ref, "order-ref"]
+    await apply_payments(test_session, [{"order_id": order.id, "paid": 50}])
+    assert serialize(invoice)["paid"] == 50
+    # только что проверяли: повторно не спрашиваем
+    assert await payment_jobs(test_session) == []
 
     # в заказе нет строк на сумму счёта: бумагу с другой суммой не печатаем
     with pytest.raises(ValueError, match="изменился"):

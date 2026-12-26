@@ -206,6 +206,27 @@ class Bridge:
                 "ДокументОснование": order["Ref_Key"],
                 "ДокументОснование_Type": "StandardODATA.Document_ЗаказПокупателя"}
 
+    def payments(self):
+        """How much of every issued invoice is already paid."""
+        try:
+            jobs = self.api("payment-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        if not jobs:
+            return
+        paid = {}
+        for row in self.everything(
+                "AccumulationRegister_ОплатаСчетовИЗаказов/Turnovers("
+                "Dimensions='СчетНаОплату')"):
+            paid[row["СчетНаОплату"]] = (row.get("СуммаОплатыTurnover") or 0) + (
+                row.get("СуммаАвансаTurnover") or 0)
+        self.api("payment-result", body={"rows": [
+            {"order_id": job["order_id"],
+             "paid": round(sum(paid.get(ref, 0) for ref in job["refs"]), 2)}
+            for job in jobs]})
+
     def corrections(self):
         """Create correction documents; UNF gives them their numbers."""
         try:
@@ -330,6 +351,7 @@ class Bridge:
             self.revise_documents()
             self.invoices()
             self.corrections()
+            self.payments()
         except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
             LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
                         getattr(exc, "code", ""))

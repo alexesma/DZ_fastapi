@@ -4,15 +4,19 @@
 всегда совпадает с заказом.
 """
 
+from datetime import timedelta
+from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.one_c import OneCExchangeEvent, OneCInvoice
 
 _JOB_LIMIT = 3
+PAYMENT_REFRESH = timedelta(minutes=30)
+_PAYMENT_LIMIT = 500
 
 
 async def _order_event(session: AsyncSession, order_id: int) -> OneCExchangeEvent | None:
@@ -37,6 +41,10 @@ def serialize(invoice: OneCInvoice | None) -> dict:
         "status": invoice.status, "number": invoice.number, "date": invoice.date,
         "amount": None if invoice.amount is None else float(invoice.amount),
         "error": invoice.error,
+        "paid": None if invoice.paid is None else float(invoice.paid),
+        "paid_checked_at": (
+            invoice.paid_checked_at.isoformat() if invoice.paid_checked_at else None
+        ),
     }
 
 
@@ -87,4 +95,33 @@ async def apply_invoice_result(session: AsyncSession, result: dict) -> None:
     invoice.status = "error" if error or not invoice.number else "done"
     invoice.error = (error or "1С не вернула номер счёта")[:500] \
         if invoice.status == "error" else None
+    await session.flush()
+
+
+async def payment_jobs(session: AsyncSession) -> list[dict]:
+    """Выставленные и ещё не оплаченные счета, которые пора проверить."""
+    stale = now_moscow() - PAYMENT_REFRESH
+    invoices = (await session.scalars(
+        select(OneCInvoice).where(
+            OneCInvoice.number.is_not(None),
+            or_(OneCInvoice.paid.is_(None), OneCInvoice.paid < OneCInvoice.amount),
+            or_(OneCInvoice.paid_checked_at.is_(None), OneCInvoice.paid_checked_at < stale),
+        ).order_by(OneCInvoice.paid_checked_at.asc().nulls_first()).limit(_PAYMENT_LIMIT)
+    )).all()
+    jobs = []
+    for invoice in invoices:
+        event = await _order_event(session, invoice.customer_order_id)
+        # money may be entered against the invoice or against its order
+        refs = [invoice.ref] + ([event.ed_unf_ref] if event else [])
+        jobs.append({"order_id": invoice.customer_order_id, "refs": refs})
+    return jobs
+
+
+async def apply_payments(session: AsyncSession, rows: list[dict]) -> None:
+    for row in rows:
+        invoice = await invoice_for(session, row["order_id"])
+        if invoice is None:
+            continue
+        invoice.paid = Decimal(str(row["paid"]))
+        invoice.paid_checked_at = now_moscow()
     await session.flush()
