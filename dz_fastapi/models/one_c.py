@@ -269,6 +269,19 @@ class OneCVatInvoice(Base):
     )
 
 
+class OneCOpeningDebt(Base):
+    """Начальные долги: один документ УНФ, повторная отправка его заменяет."""
+
+    __tablename__ = "onecopeningdebt"
+
+    status = Column(String(12), nullable=False, default="draft")
+    on_date = Column(Date, nullable=False)
+    rows = Column(JSON, nullable=False, default=list)
+    number = Column(String(32), nullable=True)
+    error = Column(String(2000), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
 class OneCCorrection(Base):
     """Корректировка реализации или поступления, отправляемая в УНФ."""
 

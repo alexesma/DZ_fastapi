@@ -66,6 +66,13 @@ VAT_INVOICES = {
 }
 
 
+EMPTY_REF = "00000000-0000-0000-0000-000000000000"
+DEBT_ACCOUNTS = {
+    "customer": "СчетУчетаРасчетовСПокупателем_Key",
+    "supplier": "СчетУчетаРасчетовСПоставщиком_Key",
+}
+
+
 def vat_total(document):
     return round(sum(line.get("СуммаНДС") or 0 for line in document.get("Запасы") or []), 2)
 
@@ -312,6 +319,100 @@ class Bridge:
             })
         return body
 
+    def opening_debts(self):
+        """One document with what everybody owed on the start date."""
+        try:
+            jobs = self.api("opening-debt-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        for job in jobs:
+            try:
+                result = self.opening_debt(job)
+            except HTTPError as exc:
+                result = {"error": "1С отклонила долги: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("opening-debt-result", body={"id": job["id"], **result})
+            LOG.info("Opening debts: %s %s", result.get("number"), result.get("error", ""))
+
+    def living(self, collection, params=None):
+        # UNF refuses most catalogue filters (ИНН, owner) and gets DeletionMark
+        # wrong, so everything is read and compared here
+        return [row for row in self.everything(collection, params) if not row["DeletionMark"]]
+
+    def opening_debt(self, job):
+        organizations = self.living("Catalog_Организации")
+        if len(organizations) != 1:
+            raise ValueError("В 1С должна быть ровно одна организация")
+        organization = organizations[0]["Ref_Key"]
+        parties, problems = {}, []
+        for card in self.living("Catalog_Контрагенты"):
+            parties.setdefault(card.get("ИНН"), []).append(card)
+        contracts = self.living("Catalog_ДоговорыКонтрагентов")
+        for row in job["rows"]:
+            found = parties.get(row["inn"], [])
+            account = DEBT_ACCOUNTS[row["kind"].split("_")[0]]
+            if len(found) > 1:
+                problems.append(f"{row['name']} (ИНН {row['inn']}): в 1С несколько карточек")
+            elif found and found[0].get(account) == EMPTY_REF:
+                problems.append(f"{row['name']} (ИНН {row['inn']}): в карточке 1С "
+                                "не заполнены счета расчётов")
+        if problems:
+            raise ValueError("; ".join(sorted(set(problems))))
+        tables = {"РасчетыСПокупателями": [], "РасчетыСПоставщиками": []}
+        for row in job["rows"]:
+            side, kind = row["kind"].split("_")
+            role = "customer" if side == "customer" else "provider"
+            party, contract = self.debt_party(
+                row, role, parties.get(row["inn"]), contracts, organization)
+            table = tables["РасчетыСПокупателями" if role == "customer" else "РасчетыСПоставщиками"]
+            table.append({
+                "LineNumber": str(len(table) + 1), "Контрагент_Key": party,
+                "Договор_Key": contract, "ПризнакАванса": kind == "advance",
+                "Сумма": row["amount"], "СуммаВал": row["amount"],
+            })
+        ref = str(UUID(job["ref"]))
+        collection = "Document_ВводНачальныхОстатков"
+        entity = f"{collection}(guid'{ref}')"
+        body = {
+            "Date": job["date"], "Организация_Key": organization,
+            "РазделУчета": "РасчетыСПоставщикамиИПокупателями",
+            "Комментарий": "DragonZap: начальные долги", **tables,
+        }
+        current = self.document(collection, ref)
+        if current is None:
+            self.send(collection, {**body, "Ref_Key": ref})
+        else:
+            if current["Posted"]:
+                self.send(f"{entity}/Unpost")
+            self.send(entity, {**body, "DeletionMark": False}, method="PATCH")
+        self.send(f"{entity}/Post?PostingModeOperational=false")
+        row = self.document(collection, ref)
+        if not row["Posted"]:
+            raise ValueError("1С не провела документ долгов")
+        return {"number": row["Number"]}
+
+    def debt_party(self, row, role, found, contracts, organization):
+        """The counterparty and its contract, created when 1C does not have them."""
+        if found:
+            party = found[0]["Ref_Key"]
+        else:
+            party = str(uuid5(NAMESPACE_URL, f"dragonzap:party:{row['inn']}"))
+            self.ensure_card({"kind": "counterparty", "ref": party, "name": row["name"],
+                              "role": role, "inn": row["inn"], "kpp": ""})
+        wanted = "СПокупателем" if role == "customer" else "СПоставщиком"
+        for item in contracts:
+            if (item["Owner"] == party and item["ВидДоговора"] == wanted
+                    and item["Организация_Key"] == organization):
+                return party, item["Ref_Key"]
+        contract = str(uuid5(NAMESPACE_URL, f"dragonzap:contract:{row['inn']}:{role}"))
+        self.ensure_card({"kind": "contract", "ref": contract, "name": "Основной договор",
+                          "role": role, "owner": party, "organization": organization,
+                          "number": "", "date": ""})
+        return party, contract
+
     def expenses(self):
         """Delivery costs: UNF adds them to the cost of the received goods."""
         try:
@@ -337,15 +438,13 @@ class Bridge:
         inn = job["carrier_inn"]
         if not inn.isdigit():
             raise ValueError("Неверный ИНН перевозчика")
-        parties = [row for row in self.odata(
-            "Catalog_Контрагенты", {"$filter": f"ИНН eq '{inn}'"}) if not row["DeletionMark"]]
+        parties = [row for row in self.living("Catalog_Контрагенты") if row.get("ИНН") == inn]
         if len(parties) != 1:
             raise ValueError(f"Перевозчик с ИНН {inn}: в 1С найдено карточек {len(parties)}")
-        contracts = [row for row in self.odata(
-            "Catalog_ДоговорыКонтрагентов",
-            {"$filter": f"Owner_Key eq guid'{parties[0]['Ref_Key']}'"})
-            if not row["DeletionMark"] and row["ВидДоговора"] == "СПоставщиком"
-            and row["Организация_Key"] == basis["Организация_Key"]]
+        contracts = [row for row in self.living("Catalog_ДоговорыКонтрагентов")
+                     if row["Owner"] == parties[0]["Ref_Key"]
+                     and row["ВидДоговора"] == "СПоставщиком"
+                     and row["Организация_Key"] == basis["Организация_Key"]]
         if not contracts:
             raise ValueError("Заведите в 1С договор с поставщиком услуг для перевозчика")
         ref = str(UUID(job["ref"]))
@@ -660,6 +759,7 @@ class Bridge:
             self.invoices()
             self.corrections()
             self.vat_invoices()
+            self.opening_debts()
             self.payments()
             self.acts()
             self.expenses()

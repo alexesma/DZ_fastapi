@@ -33,8 +33,19 @@ def upgrade() -> None:
         sa.Column("checked_at", sa.DateTime(timezone=True), nullable=False),
         sa.UniqueConstraint("kind", "source_id", name="uq_onecvatinvoice_source"),
     )
+    op.create_table(
+        "onecopeningdebt",
+        sa.Column("id", sa.Integer(), primary_key=True),
+        sa.Column("status", sa.String(12), nullable=False),
+        sa.Column("on_date", sa.Date(), nullable=False),
+        sa.Column("rows", sa.JSON(), nullable=False),
+        sa.Column("number", sa.String(32), nullable=True),
+        sa.Column("error", sa.String(2000), nullable=True),
+        sa.Column("requested_at", sa.DateTime(timezone=True), nullable=False),
+    )
 
 
 def downgrade() -> None:
+    op.drop_table("onecopeningdebt")
     op.drop_table("onecvatinvoice")
     op.drop_column("oncenterpriseconfig", "vat_invoices_since")
