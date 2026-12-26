@@ -2,7 +2,7 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.diadoc import DiadocOutgoingDocument
@@ -10,6 +10,7 @@ from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentItem,
     ShipmentDocumentStatus,
+    StockByLocation,
 )
 from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.partner import CustomerExternalReference
@@ -352,3 +353,36 @@ async def test_correction_without_number_gets_one_from_our_series_on_posting(
     )
     assert posted.status_code == 200, posted.text
     assert posted.json()["doc_number"] == "КР-000001"
+
+
+@pytest.mark.asyncio
+async def test_correction_moves_stock_both_ways(
+    async_client, test_session, created_autopart, created_customers, created_storage,
+):
+    shipment, row = await _shipment(
+        test_session, created_autopart.id, created_customers[0].id
+    )
+    shipment_id, row_id, part_id = shipment.id, row.id, created_autopart.id
+
+    async def stock():
+        test_session.expire_all()
+        return await test_session.scalar(
+            select(func.coalesce(func.sum(StockByLocation.quantity), 0))
+            .where(StockByLocation.autopart_id == part_id)
+        )
+
+    async def correct(number, quantity):
+        draft = await async_client.post(
+            "/inventory/shipment-corrections",
+            json=_payload(shipment_id, row_id, number, quantity, "100.00"),
+        )
+        assert draft.status_code == 200, draft.text
+        posted = await async_client.post(
+            f"/inventory/shipment-corrections/{draft.json()['id']}/post"
+        )
+        assert posted.status_code == 200, posted.text
+
+    await correct("STOCK-1", 3)
+    assert await stock() == 2
+    await correct("STOCK-2", 4)
+    assert await stock() == 1

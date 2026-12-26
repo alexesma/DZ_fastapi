@@ -289,6 +289,9 @@ async def post_correction(
                 "Поправьте «следующий номер» в настройке нумерации."
             )
         doc.doc_number = own_number
+    from dz_fastapi.services.shipment_correction_stock import apply_correction_stock
+
+    await apply_correction_stock(session, doc)
     doc.status = ShipmentCorrectionStatus.POSTED
     doc.posted_at = now_moscow()
     await session.flush()

@@ -3234,6 +3234,19 @@ async def confirm_return_from_customer(
             raise ValueError(f"Не удалось определить autopart для строки возврата #{item.id}")
 
         item.autopart_id = int(autopart_id)
+        if source_item is not None:
+            from dz_fastapi.services.shipment_correction_stock import (
+                corrected_quantity,
+                returned_quantity,
+            )
+
+            corrected = await corrected_quantity(session, source_item.id)
+            if corrected is not None and (
+                await returned_quantity(session, source_item.id) + qty > corrected
+            ):
+                raise ValueError(
+                    "Этот товар уже вернулся на склад по корректировке реализации (УКД)"
+                )
         rows = await select_return_marking_codes(
             session, item, scans.get(item.id, []), to_supplier=False
         )
