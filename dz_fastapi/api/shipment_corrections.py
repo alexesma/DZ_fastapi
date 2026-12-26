@@ -42,7 +42,7 @@ async def list_shipment_corrections(
 async def create_shipment_correction(
     payload: ShipmentCorrectionSave,
     session: AsyncSession = Depends(get_session),
-    user: User = Depends(require_admin),
+    user: User = Depends(get_current_user),
 ):
     try:
         return _out(await save_correction(session, payload, user_id=user.id))
@@ -66,7 +66,7 @@ async def update_shipment_correction(
     correction_id: int,
     payload: ShipmentCorrectionSave,
     session: AsyncSession = Depends(get_session),
-    _: User = Depends(require_admin),
+    _: User = Depends(get_current_user),
 ):
     try:
         return _out(await save_correction(
@@ -82,7 +82,7 @@ async def update_shipment_correction(
 async def post_shipment_correction(
     correction_id: int,
     session: AsyncSession = Depends(get_session),
-    _: User = Depends(require_admin),
+    _: User = Depends(get_current_user),
 ):
     try:
         return _out(await post_correction(session, correction_id))

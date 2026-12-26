@@ -1,9 +1,11 @@
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
 from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.partner import Customer, CustomerOrder
+from dz_fastapi.services.one_c_invoice_print import amount_in_words, render_invoice
 from dz_fastapi.services.one_c_invoices import (
     apply_invoice_result,
     invoice_jobs,
@@ -39,3 +41,19 @@ async def test_invoice_is_asked_for_an_order_known_to_unf(test_session):
     assert serialize(invoice)["status"] == "done"
     assert serialize(invoice)["number"] == "СЧ-1"
     assert await invoice_jobs(test_session) == []
+
+    # в заказе нет строк на сумму счёта: бумагу с другой суммой не печатаем
+    with pytest.raises(ValueError, match="изменился"):
+        await render_invoice(test_session, order.id)
+    invoice.amount = Decimal("0")
+    html = await render_invoice(test_session, order.id)
+    assert "СЧ-1" in html and "data:image/png;base64," in html
+
+
+def test_amount_is_written_in_words():
+    assert amount_in_words(Decimal("21001.50")) == (
+        "Двадцать одна тысяча один рубль 50 копеек"
+    )
+    assert amount_in_words(Decimal("2000012")) == (
+        "Два миллиона двенадцать рублей 00 копеек"
+    )

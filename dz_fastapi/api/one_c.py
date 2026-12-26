@@ -22,7 +22,7 @@ from typing import Literal, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -95,6 +95,7 @@ from dz_fastapi.services.one_c_exchange import (
     reset_shipments_sync_status,
 )
 from dz_fastapi.services.one_c_exchange_cadence import exchange_cadence
+from dz_fastapi.services.one_c_invoice_print import render_invoice
 from dz_fastapi.services.one_c_invoices import invoice_for, request_invoice
 from dz_fastapi.services.one_c_invoices import serialize as serialize_invoice
 from dz_fastapi.services.one_c_mapping_check import (
@@ -1641,3 +1642,15 @@ async def create_order_invoice(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
     return serialize_invoice(invoice)
+
+
+@router.get("/invoices/{order_id}/print", summary="Печатная форма счёта на оплату")
+async def print_order_invoice(
+    order_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+):
+    try:
+        return HTMLResponse(await render_invoice(session, order_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

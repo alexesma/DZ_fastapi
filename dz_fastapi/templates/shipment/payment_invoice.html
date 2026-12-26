@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Счёт на оплату № {{ number }}</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  body { font: 12px/1.35 Arial, sans-serif; color: #000; margin: 0; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  header img { width: 190px; }
+  header div { text-align: right; font-size: 11px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border: 1px solid #000; padding: 3px 5px; vertical-align: top; }
+  h1 { font-size: 17px; border-bottom: 2px solid #000; padding-bottom: 6px; margin: 16px 0 10px; }
+  .parties td { border: 0; padding: 2px 4px; }
+  .num { text-align: right; white-space: nowrap; }
+  .totals { margin: 8px 0; text-align: right; font-weight: bold; }
+  .sign { margin-top: 36px; display: flex; gap: 40px; }
+  .sign div { flex: 1; border-bottom: 1px solid #000; padding-bottom: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <img src="{{ logo }}" alt="DragonZap">
+  <div>{{ seller.phone or '' }}<br>{{ seller.email or '' }}<br>{{ seller.website or '' }}</div>
+</header>
+<table>
+  <tr>
+    <td rowspan="2" colspan="2">{{ seller.bank_name or '' }}<br><small>Банк получателя</small></td>
+    <td>БИК</td><td>{{ seller.bank_bik or '' }}</td>
+  </tr>
+  <tr><td>Сч. №</td><td>{{ seller.bank_corr_account or '' }}</td></tr>
+  <tr>
+    <td>ИНН {{ seller.inn or '' }}</td><td>КПП {{ seller.kpp or '' }}</td>
+    <td rowspan="2">Сч. №</td><td rowspan="2">{{ seller.bank_account or '' }}</td>
+  </tr>
+  <tr><td colspan="2">{{ seller.full_name or seller.short_name or '' }}<br><small>Получатель</small></td></tr>
+</table>
+<h1>Счёт на оплату № {{ number }} от {{ date|join('.') }}</h1>
+<table class="parties">
+  <tr><td>Поставщик:</td><td><b>{{ seller.full_name or seller.short_name or '' }}, ИНН {{ seller.inn or '' }}, КПП {{ seller.kpp or '' }}, {{ seller.legal_address or '' }}</b></td></tr>
+  <tr><td>Покупатель:</td><td><b>{{ buyer.name }}{% if buyer.inn %}, ИНН {{ buyer.inn }}{% endif %}{% if buyer.kpp %}, КПП {{ buyer.kpp }}{% endif %}{% if buyer.address %}, {{ buyer.address }}{% endif %}</b></td></tr>
+  <tr><td>Основание:</td><td>Заказ № {{ order_number }}</td></tr>
+</table>
+<table>
+  <tr><th>№</th><th>Товар</th><th>Кол-во</th><th>Ед.</th><th>Цена</th><th>Сумма</th></tr>
+  {% for row in rows %}
+  <tr>
+    <td class="num">{{ loop.index }}</td><td>{{ row.name }}</td>
+    <td class="num">{{ row.quantity }}</td><td>шт</td>
+    <td class="num">{{ row.price }}</td><td class="num">{{ row.amount }}</td>
+  </tr>
+  {% endfor %}
+</table>
+<div class="totals">
+  Итого: {{ total }}<br>
+  {% if vat %}В том числе НДС {{ vat_rate }}%: {{ vat }}<br>{% else %}Без НДС<br>{% endif %}
+  Всего к оплате: {{ total }}
+</div>
+<p>Всего наименований {{ rows|length }}, на сумму {{ total }} руб.<br><b>{{ total_words }}</b></p>
+<div class="sign">
+  <div>Руководитель ______________ {{ seller.director_name or '' }}</div>
+  <div>Бухгалтер ______________ {{ seller.accountant_name or '' }}</div>
+</div>
+</body>
+</html>
