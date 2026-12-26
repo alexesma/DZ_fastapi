@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dz_fastapi.api.deps import require_admin
+from dz_fastapi.api.deps import get_current_user, require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.diadoc import DiadocOutgoingDocument
@@ -74,6 +74,13 @@ from dz_fastapi.services.one_c_reconciliation import (
     render_act,
     request_act,
     serialize_act,
+)
+from dz_fastapi.services.receipt_expenses import (
+    add_expense,
+    apply_expense_result,
+    expense_jobs,
+    receipt_expenses,
+    serialize_expense,
 )
 from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER, record_relay_heartbeat
 
@@ -497,6 +504,57 @@ async def receive_payment_result(
     await apply_payments(session, [row.model_dump() for row in body.rows])
     await session.commit()
     return {"complete": True}
+
+
+class ExpenseResult(BaseModel):
+    id: int
+    number: str | None = Field(default=None, max_length=32)
+    error: str | None = Field(default=None, max_length=2000)
+
+
+@router.get("/expense-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_expense_jobs(session: AsyncSession = Depends(get_session)):
+    items = await expense_jobs(session)
+    await session.commit()
+    return {"items": items}
+
+
+@router.post("/expense-result", dependencies=[Depends(require_bridge_token)])
+async def receive_expense_result(
+    body: ExpenseResult, session: AsyncSession = Depends(get_session),
+):
+    await apply_expense_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+class ExpenseRequest(BaseModel):
+    amount: Decimal = Field(gt=0, lt=100000000)
+    carrier_inn: str = Field(pattern=r"^(\d{10}|\d{12})$")
+    vat_included: bool = True
+
+
+@router.get("/receipts/{receipt_id}/expenses")
+async def list_expenses(
+    receipt_id: int, session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+):
+    return {"items": await receipt_expenses(session, receipt_id)}
+
+
+@router.post("/receipts/{receipt_id}/expenses")
+async def create_expense(
+    receipt_id: int, body: ExpenseRequest, session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+):
+    try:
+        row = await add_expense(session, receipt_id, **body.model_dump())
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return serialize_expense(row)
 
 
 class ActRow(BaseModel):

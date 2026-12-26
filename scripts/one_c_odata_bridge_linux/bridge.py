@@ -206,6 +206,107 @@ class Bridge:
                 "ДокументОснование": order["Ref_Key"],
                 "ДокументОснование_Type": "StandardODATA.Document_ЗаказПокупателя"}
 
+    def expenses(self):
+        """Delivery costs: UNF adds them to the cost of the received goods."""
+        try:
+            jobs = self.api("expense-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        for job in jobs:
+            try:
+                result = self.expense(job)
+            except HTTPError as exc:
+                result = {"error": "1С отклонила расходы: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("expense-result", body={"id": job["id"], **result})
+            LOG.info("Expense %s: number=%s", job["id"], result.get("number"))
+
+    def expense(self, job):
+        basis = self.document("Document_ПриходнаяНакладная", job["basis_ref"])
+        if basis is None or basis["DeletionMark"] or not basis["Posted"]:
+            raise ValueError("Поступление в 1С не найдено или не проведено")
+        inn = job["carrier_inn"]
+        if not inn.isdigit():
+            raise ValueError("Неверный ИНН перевозчика")
+        parties = [row for row in self.odata(
+            "Catalog_Контрагенты", {"$filter": f"ИНН eq '{inn}'"}) if not row["DeletionMark"]]
+        if len(parties) != 1:
+            raise ValueError(f"Перевозчик с ИНН {inn}: в 1С найдено карточек {len(parties)}")
+        contracts = [row for row in self.odata(
+            "Catalog_ДоговорыКонтрагентов",
+            {"$filter": f"Owner_Key eq guid'{parties[0]['Ref_Key']}'"})
+            if not row["DeletionMark"] and row["ВидДоговора"] == "СПоставщиком"
+            and row["Организация_Key"] == basis["Организация_Key"]]
+        if not contracts:
+            raise ValueError("Заведите в 1С договор с поставщиком услуг для перевозчика")
+        ref = str(UUID(job["ref"]))
+        collection = "Document_ДополнительныеРасходы"
+        row = self.document(collection, ref)
+        if row is None:
+            self.send(collection, {**self.expense_body(
+                basis, job, contracts[0], self.delivery_service(basis),
+                self.odata("Catalog_СтавкиНДС")), "Ref_Key": ref})
+        if row is None or not row["Posted"]:
+            self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
+        return {"number": self.document(collection, ref)["Number"]}
+
+    def delivery_service(self, basis):
+        ref = "7e570000-0000-4000-8000-000000000010"
+        if self.document("Catalog_Номенклатура", ref) is None:
+            self.send("Catalog_Номенклатура", {
+                "Ref_Key": ref, "Description": "Доставка товаров (расходы на приобретение)",
+                "НаименованиеПолное": "Доставка товаров", "ТипНоменклатуры": "Услуга",
+                "ЕдиницаИзмерения_Key": basis["Запасы"][0]["ЕдиницаИзмерения"],
+                "ВидСтавкиНДС": "Общая"})
+        return ref
+
+    def expense_body(self, basis, job, contract, service, rates):
+        amount = job["amount"]
+        first = basis["Запасы"][0]
+        rate = first["СтавкаНДС_Key"] if job["vat_included"] else self.vat_rate_ref(rates, None)
+        percent = next((float(item["Ставка"]) for item in rates
+                        if item["Ref_Key"] == rate and not item["НеОблагается"]), 0)
+        vat = round(amount * percent / (100 + percent), 2)
+        total = sum(line["Всего"] for line in basis["Запасы"])
+        if total <= 0:
+            raise ValueError("В поступлении 1С нет суммы для распределения")
+        goods, left = [], amount
+        for number, line in enumerate(basis["Запасы"], start=1):
+            share = (round(left, 2) if number == len(basis["Запасы"])
+                     else round(amount * line["Всего"] / total, 2))
+            left -= share
+            goods.append({
+                **{key: line[key] for key in (
+                    "Номенклатура_Key", "Характеристика_Key", "Партия_Key", "Количество",
+                    "ЕдиницаИзмерения", "ЕдиницаИзмерения_Type", "Цена", "Сумма",
+                    "СтавкаНДС_Key", "СуммаНДС", "Всего") if key in line},
+                "LineNumber": str(number), "ДокументПоступления": basis["Ref_Key"],
+                "ДокументПоступления_Type": "StandardODATA.Document_ПриходнаяНакладная",
+                "СуммаРасходов": share,
+                "СуммаРасходовБезНДС": round(share - share * percent / (100 + percent), 2),
+                "СтруктурнаяЕдиница_Key": basis["СтруктурнаяЕдиница_Key"],
+            })
+        return {
+            **{key: basis[key] for key in (
+                "Организация_Key", "ВалютаДокумента_Key", "Курс", "Кратность",
+                "СтруктурнаяЕдиница_Key", "НалогообложениеНДС")},
+            "Date": max(basis["Date"], time.strftime(
+                "%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 10800))),
+            "Контрагент_Key": contract["Owner_Key"], "Договор_Key": contract["Ref_Key"],
+            "СуммаВключаетНДС": True, "СуммаДокумента": amount, "Комментарий": job["comment"],
+            "Расходы": [{
+                "LineNumber": "1", "Номенклатура_Key": service, "Количество": 1,
+                "ЕдиницаИзмерения": first["ЕдиницаИзмерения"],
+                "ЕдиницаИзмерения_Type": first["ЕдиницаИзмерения_Type"],
+                "Цена": amount, "Сумма": amount, "СтавкаНДС_Key": rate, "СуммаНДС": vat,
+                "Всего": amount,
+            }],
+            "Запасы": goods,
+        }
+
     def acts(self):
         """Collect the figures of the reconciliation acts people asked for."""
         try:
@@ -402,6 +503,7 @@ class Bridge:
             self.corrections()
             self.payments()
             self.acts()
+            self.expenses()
         except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
             LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
                         getattr(exc, "code", ""))

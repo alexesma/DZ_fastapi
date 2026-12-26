@@ -276,6 +276,25 @@ class OneCFinanceSnapshot(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
 
+class SupplierReceiptExpense(Base):
+    """Доставка и прочие расходы, входящие в себестоимость поступления."""
+
+    __tablename__ = "supplierreceiptexpense"
+
+    receipt_id = Column(
+        Integer, ForeignKey("supplierreceipt.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    amount = Column(Numeric(14, 2), nullable=False)
+    carrier_inn = Column(String(12), nullable=False)
+    vat_included = Column(Boolean, nullable=False, default=True)
+    status = Column(String(12), nullable=False, default="pending")
+    ref = Column(String(36), nullable=False)
+    number = Column(String(32), nullable=True)
+    error = Column(String(500), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
 class OneCReconciliation(Base):
     """Акт сверки: цифры собирает агент из регистров УНФ."""
 
