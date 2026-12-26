@@ -28,7 +28,10 @@ async def test_control_lists_only_what_needs_a_person(test_session):
         _event(2, ed_last_error="УНФ не провела", ed_unf_posted=False, **sent),
         _event(3, **sent),
         _event(4),
-        _event(5, ed_unf_posted=True, ed_unf_received_at=now, **sent),
+        _event(5, ed_unf_posted=True, **{**sent, "ed_sent_at": now}),
+        # перепроверен сегодня, но отправлен давно
+        _event(7, ed_unf_posted=True, ed_unf_received_at=now,
+               **{**sent, "ed_sent_at": now - timedelta(days=2)}),
         _event(6, ed_excluded_at=now, ed_exclusion_reason="заведён вручную"),
     ])
     await test_session.flush()

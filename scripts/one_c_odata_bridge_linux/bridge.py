@@ -212,26 +212,44 @@ class Bridge:
                 raise ValueError("Документ в УНФ помечен на удаление")
             patch = self.revision_patch(row, job["lines"])
             if not (row["Posted"] and self.same_lines(row, patch)):
-                was_posted = row["Posted"]
-                if was_posted:
-                    self.send(f"{entity}/Unpost")
-                try:
-                    self.send(entity, patch, method="PATCH")
-                except HTTPError:
-                    # Nothing changed: give the accountant back the posted document.
-                    if was_posted:
-                        self.send(f"{entity}/Post?PostingModeOperational=false")
-                    raise
-                try:
-                    self.send(f"{entity}/Post?PostingModeOperational=false")
-                except HTTPError as exc:
-                    error = "изменён, но не проведён. " + odata_error(exc)
+                error = self.rewrite(entity, row, patch)
                 row = self.document(collection, ref)
             done = bool(row["Posted"]) and self.same_lines(row, patch)
         else:
             raise ValueError("Unknown revision kind")
         return {"ref": ref, "number": row["Number"], "date": row["Date"],
                 "posted": row["Posted"], "done": done, "error": error}
+
+    def rewrite(self, entity, row, patch):
+        """Replace the lines of a document and post it; returns the posting error.
+
+        UNF refuses to unpost a receipt whose goods are already shipped, but it
+        can post it again with the new lines, so the document stays posted.
+        """
+        post = f"{entity}/Post?PostingModeOperational=false"
+        was_posted, in_place = row["Posted"], False
+        if was_posted:
+            try:
+                self.send(f"{entity}/Unpost")
+            except HTTPError:
+                in_place = True
+        try:
+            self.send(entity, patch, method="PATCH")
+        except HTTPError:
+            # Nothing changed: give the accountant back the posted document.
+            if was_posted and not in_place:
+                self.send(post)
+            raise
+        try:
+            self.send(post)
+        except HTTPError as exc:
+            if not in_place:
+                return "изменён, но не проведён. " + odata_error(exc)
+            # The posted movements still match the old lines: put them back.
+            self.send(entity, {key: row[key] for key in patch if key in row}, method="PATCH")
+            self.send(post)
+            return "изменение не проведено, оставлена прежняя версия. " + odata_error(exc)
+        return None
 
     def revision_patch(self, row, wanted):
         """New goods section built on the lines UNF already has in this document."""

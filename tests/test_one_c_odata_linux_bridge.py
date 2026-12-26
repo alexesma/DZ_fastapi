@@ -182,6 +182,35 @@ def test_changed_document_that_cannot_be_posted_is_not_done(bridge):
     assert result["done"] is False and "не проведён" in result["error"]
 
 
+def test_document_that_cannot_be_unposted_is_posted_again_in_place(bridge):
+    unf = FakeUnf(bridge, order_lines())
+    unf.fail = "Unpost"
+    result = bridge.revise_document(unf.job(quantity=2))
+    assert unf.calls == ["Unpost", "PATCH", "Post"]
+    assert result["done"] is True and result["error"] is None
+
+
+def test_in_place_change_that_cannot_be_posted_is_rolled_back(bridge):
+    unf = FakeUnf(bridge, order_lines())
+    before, failed = list(unf.row["Запасы"]), []
+    plain_send = unf.send
+
+    def send(path, body=None, method="POST"):
+        action = "PATCH" if method == "PATCH" else path.split("/")[-1].split("?")[0]
+        if action == "Unpost" or (action == "Post" and not failed):
+            if action == "Post":
+                failed.append(action)
+            unf.calls.append(action)
+            raise HTTPError(UNF, 500, "Error", None, None)
+        plain_send(path, body, method)
+
+    bridge.send = send
+    result = bridge.revise_document(unf.job(quantity=2))
+    assert unf.calls == ["Unpost", "PATCH", "Post", "PATCH", "Post"]
+    assert result["done"] is False and "прежняя версия" in result["error"]
+    assert unf.row["Posted"] is True and unf.row["Запасы"] == before
+
+
 def test_invoice_lines_are_written_off_the_warehouse_that_has_the_goods(bridge):
     main, orders = str(uuid4()), str(uuid4())
     row = {"СтруктурнаяЕдиница_Key": main, "ПоложениеСклада": "ВШапке", "Запасы": [

@@ -152,9 +152,11 @@ async def control_summary(session: AsyncSession) -> dict[str, Any]:
         "counts": {
             "problems": await count(problem),
             "waiting": await count(waiting),
+            # по дате отправки: сверка обновляет ответ УНФ и у старых документов
             "done_today": await count(
+                *scope,
                 OneCExchangeEvent.ed_unf_posted.is_(True),
-                OneCExchangeEvent.ed_unf_received_at
+                OneCExchangeEvent.ed_sent_at
                 >= now.replace(hour=0, minute=0, second=0, microsecond=0),
             ),
             "excluded": await count(*scope, OneCExchangeEvent.ed_excluded_at.is_not(None)),
