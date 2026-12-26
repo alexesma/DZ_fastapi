@@ -13,7 +13,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -124,13 +124,25 @@ async def exchange_health(
         OneCExchangeEvent.ed_message_no.is_(None),
         OneCExchangeEvent.ed_last_error.is_(None),
     )
-    waiting, oldest_waiting = (
-        await session.execute(
-            select(func.count(OneCExchangeEvent.id), func.min(OneCExchangeEvent.created_at)).where(
-                *waiting_filter
-            )
+    waiting = await session.scalar(
+        select(func.count(OneCExchangeEvent.id)).where(*waiting_filter)
+    )
+    # Повторная отправка старого документа (выравнивание, отмена) не делает его
+    # ждущим с даты создания.
+    oldest_waiting = await session.scalar(
+        select(func.min(OneCExchangeEvent.created_at)).where(
+            *waiting_filter,
+            ~func.coalesce(
+                OneCExchangeEvent.payload["unf_revision"].as_boolean(), false()
+            ),
         )
-    ).one()
+    )
+    # Прямая доставка через OData не проходит через файлы обмена.
+    delivered_directly = await session.scalar(
+        select(func.max(OneCExchangeEvent.ed_sent_at)).where(
+            OneCExchangeEvent.ed_message_no == 0
+        )
+    )
     category = enterprise_error_category()
     error_groups = (
         await session.execute(
@@ -191,7 +203,7 @@ async def exchange_health(
     if enabled:
         recent_progress = any(
             age is not None and age < STALL_MINUTES
-            for age in (pending_minutes, ack_age)
+            for age in (pending_minutes, ack_age, _minutes(delivered_directly, now))
         )
         if pending_minutes is not None and pending_minutes >= STALL_MINUTES:
             reasons.append(
@@ -212,7 +224,7 @@ async def exchange_health(
             reasons.append(
                 f"Документы ждут отправки {_duration(waiting_minutes)}, а обмен не движется"
             )
-        if (pending or waiting or posting_wait_count) and (
+        if (pending or waiting or posting_wait_count) and not recent_progress and (
             peer_age is not None and peer_age >= STALL_MINUTES
         ):
             reasons.append(f"От узла УНФ нет новых сообщений {_duration(peer_age)}")

@@ -3,8 +3,9 @@ from datetime import timedelta
 import pytest
 
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.one_c import OneCExchangeEvent
+from dz_fastapi.models.one_c import OneCEnterpriseConfig, OneCExchangeEvent
 from dz_fastapi.services.one_c_control import control_summary
+from dz_fastapi.services.one_c_exchange_health import exchange_health
 
 
 def _event(entity_id, **values):
@@ -48,3 +49,20 @@ async def test_control_lists_only_what_needs_a_person(test_session):
     assert result["counts"] == {
         "problems": 3, "waiting": 1, "done_today": 1, "excluded": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_requeued_old_documents_do_not_look_like_a_stall(test_session):
+    long_ago = now_moscow() - timedelta(days=21)
+    test_session.add(OneCEnterpriseConfig(
+        id=1, enabled=True, send_shipments=True, first_event_id=1,
+    ))
+    requeued = _event(20, created_at=long_ago)
+    requeued.payload = {"unf_revision": True}
+    test_session.add(requeued)
+    await test_session.flush()
+
+    health = await exchange_health(test_session, {})
+
+    assert health["waiting_events"] == 1
+    assert health["stalled"] is False
