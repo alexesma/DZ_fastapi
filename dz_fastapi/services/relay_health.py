@@ -91,7 +91,9 @@ async def check_email_relay_health(session: AsyncSession) -> dict[str, object]:
             payload={
                 "notification_type": RELAY_OFFLINE_NOTIFICATION_TYPE,
                 "pending_count": pending_count,
-                "oldest_pending_at": oldest_pending_at.isoformat(),
+                "oldest_pending_at": (
+                    oldest_pending_at.isoformat() if oldest_pending_at else None
+                ),
                 "last_seen_at": last_seen_at.isoformat() if last_seen_at else None,
                 "timeout_seconds": RELAY_HEARTBEAT_TIMEOUT_SECONDS,
             },
