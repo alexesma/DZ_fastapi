@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime
 from typing import Any, Optional
 
@@ -40,6 +41,36 @@ _ENTITY_BY_OBJECT = {
     "Документ.СписаниеТоваров": "stock_document",
     "Документ.СписаниеЗапасов": "stock_document",
 }
+
+
+# УНФ хранит оба вида одним документом (накладная), и при его изменении
+# присылает «удаление» второго вида с тем же идентификатором.
+_SAME_UNF_DOCUMENT = {
+    "ВозвратТоваровПоставщику": "shipment",
+    "РеализацияТоваровУслуг": "supplier_return",
+    "ВозвратТоваровОтПокупателя": "supplier_receipt",
+    "ПоступлениеТоваровУслуг": "customer_return",
+}
+_DELETED_REF = re.compile(r":(\w+)Ссылка>([0-9a-fA-F-]{36})<")
+
+
+async def _is_paired_deletion(session: AsyncSession, document: dict, cache: dict) -> bool:
+    if document.get("object_type") != "УдалениеОбъекта":
+        return False
+    found = _DELETED_REF.findall(document.get("xml") or "")
+    for object_name, ref in found:
+        entity_type = _SAME_UNF_DOCUMENT.get(object_name)
+        if entity_type is None:
+            return False
+        if entity_type not in cache:
+            events = (await session.scalars(select(OneCExchangeEvent).where(
+                OneCExchangeEvent.entity_type == entity_type,
+            ))).all()
+            by_ref, _ = _key_maps(events, entity_type)
+            cache[entity_type] = set(by_ref) | {e.ed_unf_ref for e in events if e.ed_unf_ref}
+        if ref not in cache[entity_type]:
+            return False
+    return bool(found)
 
 
 def _parse_date(value: Optional[str]) -> Optional[datetime]:
@@ -121,8 +152,11 @@ async def apply_inbox(
         maps[entity_type] = _key_maps(await _sent_events(session, entity_type), entity_type)
 
     received = now_moscow()
+    paired: dict[str, set] = {}
     for entry in inbox:
         for document in entry.get("foreign") or []:
+            if await _is_paired_deletion(session, document, paired):
+                continue
             outcome["foreign"] += await _journal_foreign(
                 session, entry, document, document.get("reason") or "unknown_type"
             )
