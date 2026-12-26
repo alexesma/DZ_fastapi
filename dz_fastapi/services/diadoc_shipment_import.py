@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from dz_fastapi.core.time import MOSCOW_TZ, now_moscow
 from dz_fastapi.crud.brand import brand_crud
@@ -1112,6 +1113,7 @@ async def relink_shipment_lines(
     shipment: ShipmentDocument,
     *,
     brand_index: Optional[BrandIndex] = None,
+    keep_parts: bool = False,
 ) -> int:
     """Привязывает строки реализации без связи к позициям заказов клиента.
 
@@ -1147,13 +1149,46 @@ async def relink_shipment_lines(
             )
         taken.add(ordered["item_id"])
         item.customer_order_item_id = ordered["item_id"]
-        if autopart_id is not None:
+        if autopart_id is not None and not (keep_parts and item.autopart_id):
             if item.autopart_id != autopart_id:
                 item.reserve_id = None
             item.autopart_id = int(autopart_id)
             item.import_match = "order"
         linked += 1
     await session.flush()
+    return linked
+
+
+async def relink_recent_shipments(session: AsyncSession, *, days: int = 30) -> int:
+    """Довязывает недавние реализации к заказам клиентов.
+
+    При загрузке УПД заказ может быть ещё не обработан, а без связи с заказом
+    отгруженное выглядит неотгруженным. Номенклатуру строк не меняем.
+    """
+    shipments = (
+        await session.scalars(
+            select(ShipmentDocument)
+            .options(selectinload(ShipmentDocument.items))
+            .where(
+                ShipmentDocument.status == ShipmentDocumentStatus.IMPORTED,
+                ShipmentDocument.customer_id.is_not(None),
+                ShipmentDocument.doc_date >= now_moscow() - timedelta(days=days),
+                ShipmentDocument.items.any(
+                    ShipmentDocumentItem.customer_order_item_id.is_(None)
+                ),
+            )
+            .order_by(ShipmentDocument.doc_date, ShipmentDocument.id)
+        )
+    ).all()
+    if not shipments:
+        return 0
+    brand_index = await load_brand_index(session)
+    linked = 0
+    for shipment in shipments:
+        linked += await relink_shipment_lines(
+            session, shipment, brand_index=brand_index, keep_parts=True
+        )
+    await session.commit()
     return linked
 
 

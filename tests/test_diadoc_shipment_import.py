@@ -654,3 +654,45 @@ async def test_match_endpoint_returns_updated_card(test_session, tmp_path, async
     )
     assert response.status_code == 200, response.text
     assert not response.json()["import_review"]
+
+
+async def test_recent_shipment_is_linked_later_without_changing_its_part(test_session):
+    from datetime import timedelta
+
+    from dz_fastapi.core.time import now_moscow
+    from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+    from dz_fastapi.services.diadoc_shipment_import import relink_recent_shipments
+
+    brand = Brand(name="TOYOTA")
+    customer = Customer(name="Клиент", inn="7700000010")
+    test_session.add_all([brand, customer])
+    await test_session.flush()
+    ordered = AutoPart(brand_id=brand.id, oem_number="A1", name="Заказанная")
+    sent = AutoPart(brand_id=brand.id, oem_number="A2", name="Отгруженная")
+    test_session.add_all([ordered, sent])
+    await test_session.flush()
+    order = CustomerOrder(customer_id=customer.id, received_at=now_moscow() - timedelta(hours=1))
+    test_session.add(order)
+    await test_session.flush()
+    item = CustomerOrderItem(
+        order_id=order.id, oem="A1", brand="TOYOTA",
+        requested_qty=2, ship_qty=2, autopart_id=ordered.id,
+    )
+    shipment = ShipmentDocument(
+        doc_number="7", doc_date=now_moscow(), status=ShipmentDocumentStatus.IMPORTED,
+        customer_id=customer.id, sync_status=SyncStatus.SYNCED,
+    )
+    test_session.add_all([item, shipment])
+    await test_session.flush()
+    line = ShipmentDocumentItem(
+        document_id=shipment.id, autopart_id=sent.id, quantity=2,
+        price=Decimal("10"), customer_oem="A1",
+    )
+    test_session.add(line)
+    await test_session.commit()
+    item_id, part_id, line_id = item.id, sent.id, line.id
+
+    assert await relink_recent_shipments(test_session) == 1
+    test_session.expire_all()
+    saved = await test_session.get(ShipmentDocumentItem, line_id)
+    assert (saved.customer_order_item_id, saved.autopart_id) == (item_id, part_id)

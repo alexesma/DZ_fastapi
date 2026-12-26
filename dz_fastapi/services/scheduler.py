@@ -2053,9 +2053,13 @@ async def expire_supplier_document_remainders_task(app: FastAPI):
 
 async def refresh_fulfillment_states_task(app: FastAPI):
     from dz_fastapi.services.customer_order_closing import refresh_open_fulfillment_states
+    from dz_fastapi.services.diadoc_shipment_import import relink_recent_shipments
 
     async with app.state.session_factory() as session:
         try:
+            linked = await relink_recent_shipments(session)
+            if linked:
+                logger.info("Shipment lines linked to orders: %s", linked)
             changed = await refresh_open_fulfillment_states(session)
             if changed:
                 logger.info("Fulfillment states refreshed: %s", changed)
@@ -2075,6 +2079,9 @@ async def close_wholesale_orders_task(app: FastAPI):
     ) as trace:
         async with app.state.session_factory() as session:
             try:
+                from dz_fastapi.services.diadoc_shipment_import import relink_recent_shipments
+
+                await relink_recent_shipments(session)
                 stats = await run_evening_closing(session)
                 from dz_fastapi.services.stock_order_expiry import close_expired_stock_orders
 
