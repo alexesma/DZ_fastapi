@@ -133,6 +133,7 @@ from dz_fastapi.services.marking_receipt_check import (
     check_receipts_marking_local,
 )
 from dz_fastapi.services.notifications import create_notification
+from dz_fastapi.services.one_c_corrections import correction_state
 from dz_fastapi.services.one_c_opening_balance import MAIN_WAREHOUSE_NAME
 from dz_fastapi.services.one_c_receipt_state import receipt_one_c_states
 from dz_fastapi.services.stock_order_packages import (
@@ -2366,8 +2367,11 @@ async def list_supplier_receipt_corrections_endpoint(
     current_user: User = Depends(get_current_user),
 ):
     rows = await list_corrections(session, provider_id=provider_id, status=status)
+    state = await correction_state(session, "receipt", [row.id for row in rows])
     return [
-        SupplierReceiptCorrectionResponse.model_validate(serialize_correction(row))
+        SupplierReceiptCorrectionResponse.model_validate(
+            {**serialize_correction(row), **state.get(row.id, {})}
+        )
         for row in rows
     ]
 

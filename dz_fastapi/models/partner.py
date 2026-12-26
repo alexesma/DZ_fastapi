@@ -1824,6 +1824,8 @@ class SupplierReceiptCorrectionItem(Base):
     quantity_before = Column(Integer, nullable=True)
     quantity_after = Column(Integer, nullable=False)
     quantity_delta = Column(Integer, nullable=True)
+    price_before = Column(DECIMAL(10, 2), nullable=True)
+    price_after = Column(DECIMAL(10, 2), nullable=True)
 
     correction = relationship("SupplierReceiptCorrection", back_populates="items")
     receipt_item = relationship("SupplierReceiptItem")

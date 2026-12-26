@@ -8,7 +8,7 @@ from enum import StrEnum, unique
 
 from sqlalchemy import DECIMAL, CheckConstraint, Column, Date, DateTime
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy import ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import relationship
 
 from dz_fastapi.core.db import Base
@@ -79,7 +79,11 @@ class ShipmentCorrection(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint("doc_number", name="uq_shipmentcorrection_number"),
+        # «б/н» носят все черновики и проведённые, ждущие номера из 1С.
+        Index(
+            "uq_shipmentcorrection_number", "doc_number", unique=True,
+            postgresql_where=text("doc_number <> 'б/н'"),
+        ),
     )
 
 

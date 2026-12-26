@@ -245,6 +245,25 @@ class OneCInvoice(Base):
     requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
 
+class OneCCorrection(Base):
+    """Корректировка реализации или поступления, отправляемая в УНФ."""
+
+    __tablename__ = "onecorrectiondocument"
+
+    kind = Column(String(10), nullable=False)
+    correction_id = Column(Integer, nullable=False)
+    status = Column(String(12), nullable=False, default="pending")
+    ref = Column(String(36), nullable=False)
+    number = Column(String(32), nullable=True)
+    date = Column(String(32), nullable=True)
+    error = Column(String(500), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+    __table_args__ = (
+        UniqueConstraint("kind", "correction_id", name="uq_onecorrectiondocument_source"),
+    )
+
+
 class OneCFinanceSnapshot(Base):
     """Последние расчёты и продажи из УНФ для показа на странице обмена."""
 

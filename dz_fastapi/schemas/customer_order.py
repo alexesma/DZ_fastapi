@@ -963,6 +963,7 @@ class SupplierReceiptResponse(BaseModel):
 class SupplierReceiptCorrectionInputItem(BaseModel):
     receipt_item_id: int
     quantity_after: int = Field(ge=0)
+    price_after: Optional[Decimal] = Field(default=None, gt=0, lt=100000000)
 
 
 class SupplierReceiptCorrectionSave(BaseModel):
@@ -979,6 +980,8 @@ class SupplierReceiptCorrectionItemResponse(BaseModel):
     quantity_before: Optional[int] = None
     quantity_after: int
     quantity_delta: Optional[int] = None
+    price_before: Optional[Decimal] = None
+    price_after: Optional[Decimal] = None
     oem_number: Optional[str] = None
     brand_name: Optional[str] = None
 
@@ -1003,6 +1006,9 @@ class SupplierReceiptCorrectionResponse(BaseModel):
     source_subject: Optional[str] = None
     source_preview: Optional[str] = None
     source_received_at: Optional[datetime] = None
+    one_c_status: Optional[str] = None
+    one_c_number: Optional[str] = None
+    one_c_error: Optional[str] = None
     attachments: List[SupplierReceiptCorrectionAttachmentResponse] = Field(default_factory=list)
     items: List[SupplierReceiptCorrectionItemResponse] = Field(default_factory=list)
 

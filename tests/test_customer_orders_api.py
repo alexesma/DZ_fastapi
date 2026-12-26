@@ -2252,20 +2252,22 @@ async def test_supplier_receipt_correction_preserves_original_and_reverses_stock
     ))).scalars().all()
     assert len(correction_movements) == 1
     assert correction_movements[0].quantity == -2
-    invalid = await async_client.post(
+    # the supplier may also correct the quantity upwards
+    increased = await async_client.post(
         "/customer-orders/supplier-receipts/corrections",
         json={
             "receipt_id": receipt["id"],
             "items": [{"receipt_item_id": item_id, "quantity_after": 3}],
         },
     )
-    assert invalid.status_code == 201, invalid.text
-    rejected = await async_client.post(
-        f"/customer-orders/supplier-receipts/corrections/{invalid.json()['id']}/post"
+    assert increased.status_code == 201, increased.text
+    applied = await async_client.post(
+        f"/customer-orders/supplier-receipts/corrections/{increased.json()['id']}/post"
     )
-    assert rejected.status_code == 400
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["items"][0]["quantity_delta"] == -1
     await test_session.refresh(stock)
-    assert stock.quantity == 2
+    assert stock.quantity == 3
 
 
 @pytest.mark.asyncio

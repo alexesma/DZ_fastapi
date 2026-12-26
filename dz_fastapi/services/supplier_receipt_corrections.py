@@ -24,6 +24,7 @@ from dz_fastapi.models.partner import (
     SupplierReceiptCorrectionItem,
 )
 from dz_fastapi.services.inventory_stock import _apply_stock_delta
+from dz_fastapi.services.one_c_corrections import request_correction
 from dz_fastapi.services.supplier_workflow import _refresh_receipt_links
 
 _CORRECTION_RE = re.compile(
@@ -161,6 +162,7 @@ async def save_correction_draft(
             SupplierReceiptCorrectionItem(
                 receipt_item_id=int(payload["receipt_item_id"]),
                 quantity_after=int(payload["quantity_after"]),
+                price_after=payload.get("price_after"),
             )
         )
     await session.commit()
@@ -208,16 +210,40 @@ async def post_correction(session: AsyncSession, *, correction_id: int):
         ).scalar_one()
         net_before = int(original.received_quantity or 0) - int(previous_delta or 0)
         after = int(row.quantity_after)
-        if after < 0 or after > net_before:
-            raise ValueError(
-                f"Строка {original.id}: исправленное количество должно быть от 0 до {net_before}"
+        if after < 0:
+            raise ValueError(f"Строка {original.id}: количество не может быть отрицательным")
+        previous_price = (
+            await session.execute(
+                select(SupplierReceiptCorrectionItem.price_after)
+                .join(SupplierReceiptCorrection)
+                .where(
+                    SupplierReceiptCorrectionItem.receipt_item_id == original.id,
+                    SupplierReceiptCorrectionItem.price_after.is_not(None),
+                    SupplierReceiptCorrection.posted_at.is_not(None),
+                )
+                .order_by(SupplierReceiptCorrection.posted_at.desc())
+                .limit(1)
             )
+        ).scalar_one_or_none()
+        price_before = original.price if previous_price is None else previous_price
+        row.price_before = price_before
+        if row.price_after is None:
+            row.price_after = price_before
+        repriced = row.price_after != price_before
         delta = net_before - after
         row.quantity_before = net_before
         row.quantity_delta = delta
-        if not delta:
+        if not delta and not repriced:
             continue
         changed = True
+        if repriced:
+            # Себестоимость остатка партии меняется вместе с ценой поставщика.
+            for lot in (await session.execute(
+                select(StockLot).where(StockLot.source_receipt_item_id == original.id)
+            )).scalars():
+                lot.cost_price = row.price_after
+        if not delta:
+            continue
         stock_order_item = (
             await session.execute(
                 select(StockOrderItem)
@@ -284,7 +310,25 @@ async def post_correction(session: AsyncSession, *, correction_id: int):
                 f"Строка {original.id} содержит коды маркировки; "
                 "обработайте КСФ вручную с проверкой кодов"
             )
-        left = delta
+        if delta < 0:
+            # Поставщик привёз больше: приходуем излишек в последнюю партию.
+            if lots:
+                lot = lots[-1]
+                lot.remaining_quantity -= delta
+                lot.initial_quantity -= delta
+                await _apply_stock_delta(
+                    session,
+                    autopart_id=lot.autopart_id,
+                    storage_location_id=lot.storage_location_id,
+                    quantity_delta=-delta,
+                    movement_type=MovementType.SUPPLIER_CORRECTION,
+                    reference_id=correction.id,
+                    reference_type="supplier_receipt_correction",
+                    stock_lot_id=lot.id,
+                    notes=f"КСФ {correction.document_number or correction.id}, "
+                          f"приход {receipt.id}",
+                )
+        left = max(delta, 0)
         for lot in lots:
             taken = min(int(lot.remaining_quantity or 0), left)
             if not taken:
@@ -315,10 +359,11 @@ async def post_correction(session: AsyncSession, *, correction_id: int):
             else:
                 await session.delete(label)
     if not changed:
-        raise ValueError("В КСФ нет уменьшения количества")
+        raise ValueError("В КСФ нет изменения количества или цены")
     correction.posted_at = now_moscow()
     correction.status = "posted"
     await session.flush()
+    await request_correction(session, "receipt", correction.id)
     await _refresh_receipt_links(
         session,
         supplier_order_item_ids={
@@ -365,6 +410,8 @@ def serialize_correction(correction):
                 "quantity_before": row.quantity_before,
                 "quantity_after": row.quantity_after,
                 "quantity_delta": row.quantity_delta,
+                "price_before": row.price_before,
+                "price_after": row.price_after,
                 "oem_number": row.receipt_item.oem_number if row.receipt_item else None,
                 "brand_name": row.receipt_item.brand_name if row.receipt_item else None,
             }

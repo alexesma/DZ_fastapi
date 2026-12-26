@@ -19,6 +19,7 @@ from dz_fastapi.models.diadoc import DiadocOutgoingDocument
 from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
 from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.user import User
+from dz_fastapi.services.one_c_corrections import apply_correction_result, correction_jobs
 from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
@@ -458,6 +459,29 @@ async def receive_invoice_result(
     body: InvoiceResult, session: AsyncSession = Depends(get_session),
 ):
     await apply_invoice_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+class CorrectionResult(BaseModel):
+    id: int
+    number: str | None = Field(default=None, max_length=32)
+    date: str | None = Field(default=None, max_length=32)
+    error: str | None = Field(default=None, max_length=2000)
+
+
+@router.get("/correction-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_correction_jobs(session: AsyncSession = Depends(get_session)):
+    jobs = await correction_jobs(session)
+    await session.commit()
+    return {"items": jobs}
+
+
+@router.post("/correction-result", dependencies=[Depends(require_bridge_token)])
+async def receive_correction_result(
+    body: CorrectionResult, session: AsyncSession = Depends(get_session),
+):
+    await apply_correction_result(session, body.model_dump(mode="json"))
     await session.commit()
     return {"complete": True}
 

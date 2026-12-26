@@ -262,7 +262,10 @@ async def post_correction(
                 "После создания черновика реализация уже корректировалась. "
                 "Создайте новый черновик с актуальными количествами."
             )
-    if doc.doc_number == DRAFT_NUMBER:
+    from dz_fastapi.services.one_c_corrections import corrections_go_to_one_c, request_correction
+
+    # С обменом номер даёт 1С: до её ответа корректировка остаётся «б/н».
+    if doc.doc_number == DRAFT_NUMBER and not await corrections_go_to_one_c(session):
         # Порядковый номер выдаём при проведении: черновики номера не расходуют.
         from dz_fastapi.services.document_numbering import (
             KIND_SHIPMENT_CORRECTION,
@@ -292,5 +295,6 @@ async def post_correction(
     from dz_fastapi.services.one_c_outbox import enqueue_shipment_correction_event
 
     await enqueue_shipment_correction_event(session, doc.id)
+    await request_correction(session, "shipment", doc.id)
     await session.commit()
     return await get_correction(session, doc.id)

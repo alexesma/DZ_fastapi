@@ -60,4 +60,7 @@ class ShipmentCorrectionOut(BaseModel):
     diadoc_outgoing_document_id: int | None
     created_at: datetime
     posted_at: datetime | None
+    one_c_status: str | None = None
+    one_c_number: str | None = None
+    one_c_error: str | None = None
     items: list[ShipmentCorrectionItemOut]

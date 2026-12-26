@@ -28,6 +28,11 @@ COLLECTIONS = {
     "Document_ОприходованиеЗапасов", "Document_СписаниеЗапасов",
     "Document_ЗаказПокупателя", "Document_ЗаказПоставщику",
 }
+# Correction document -> the collection of the document it corrects.
+CORRECTIONS = {
+    "Document_КорректировкаРеализации": "Document_РасходнаяНакладная",
+    "Document_КорректировкаПоступления": "Document_ПриходнаяНакладная",
+}
 LOG = logging.getLogger("one-c-bridge")
 AUTH_FAILURES = {401, 402, 403}
 # Seconds between checks for queued documents while background work goes on.
@@ -201,6 +206,121 @@ class Bridge:
                 "ДокументОснование": order["Ref_Key"],
                 "ДокументОснование_Type": "StandardODATA.Document_ЗаказПокупателя"}
 
+    def corrections(self):
+        """Create correction documents; UNF gives them their numbers."""
+        try:
+            jobs = self.api("correction-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        for job in jobs:
+            try:
+                result = self.correction(job)
+            except HTTPError as exc:
+                result = {"error": "1С отклонила корректировку: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("correction-result", body={"id": job["id"], **result})
+            LOG.info("Correction %s (%s): number=%s", job["id"], job["kind"],
+                     result.get("number"))
+
+    def correction(self, job):
+        collection = job["collection"]
+        if CORRECTIONS.get(collection) != job["basis_collection"]:
+            raise ValueError("Unexpected correction collection")
+        basis = self.document(job["basis_collection"], job["basis_ref"])
+        if basis is None or basis["DeletionMark"] or not basis["Posted"]:
+            raise ValueError("Исходный документ в 1С не найден или не проведён")
+        ref = str(UUID(job["ref"]))
+        entity = f"{collection}(guid'{ref}')"
+        row = self.document(collection, ref)
+        if row is None:
+            self.send(collection, {**self.correction_body(basis, job), "Ref_Key": ref})
+        elif not row["Posted"]:
+            self.send(entity, self.correction_body(basis, job), method="PATCH")
+        if row is None or not row["Posted"]:
+            self.send(f"{entity}/Post?PostingModeOperational=false")
+        row = self.document(collection, ref)
+        if not row["Posted"]:
+            raise ValueError("1С не провела корректировку")
+        return {"number": row["Number"], "date": row["Date"]}
+
+    @staticmethod
+    def correction_body(basis, job):
+        """Changed lines as "before and after", everything else from the basis."""
+        if not basis.get("СуммаВключаетНДС"):
+            raise ValueError("Сумма исходного документа в 1С не включает НДС")
+        sale = job["kind"] == "shipment"
+        unused = list(basis.get("Запасы") or [])
+        lines = []
+        for number, change in enumerate(job["lines"], start=1):
+            same = [line for line in unused if change["product"] in (
+                line.get("Номенклатура_Key"), line.get("Номенклатура"))]
+            if not same:
+                raise ValueError("В исходном документе 1С нет строки корректировки")
+            source = next((line for line in same if change["price_before"] is not None
+                           and float(line["Цена"]) == change["price_before"]), same[0])
+            unused.remove(source)
+            price_before = change["price_before"]
+            if price_before is None:
+                price_before = float(source["Цена"])
+            price_after = change["price_after"]
+            if price_after is None:
+                price_after = price_before
+            full = float(source.get("Всего") or source["Сумма"])
+            share = float(source.get("СуммаНДС") or 0) / full if full else 0
+            line = {key: source[key] for key in (
+                "ЕдиницаИзмерения", "ЕдиницаИзмерения_Type", "СтавкаНДС_Key", "КлючСвязи",
+                "Характеристика_Key",
+            ) if key in source}
+            warehouse = source.get("СтруктурнаяЕдиница_Key")
+            if not warehouse or warehouse == str(UUID(int=0)):
+                warehouse = basis["СтруктурнаяЕдиница_Key"]
+            line.update({
+                "LineNumber": str(number), "Номенклатура_Key": change["product"],
+                "СтруктурнаяЕдиница_Key": warehouse,
+                "СтавкаНДСДоИзменения_Key": source.get("СтавкаНДС_Key"),
+                "ЕстьВДокументеРеализации" if sale else "ЕстьВДокументеПоступления": True,
+            })
+            if sale:
+                line["НомерСтрокиДокументаОснования"] = str(source["LineNumber"])
+            for suffix, quantity, price in (
+                ("", change["quantity_after"], price_after),
+                ("ДоИзменения", change["quantity_before"], price_before),
+                ("ДоКорректировки", change["quantity_before"], price_before),
+            ):
+                total = round(quantity * price, 2)
+                line.update({
+                    "Количество" + suffix: quantity, "Цена" + suffix: price,
+                    "Сумма" + suffix: total, "Всего" + suffix: total,
+                    "СуммаНДС" + suffix: round(total * share, 2),
+                })
+            lines.append(line)
+        date = job["date"]
+        if date <= basis["Date"]:
+            date = basis["Date"][:11] + "23:59:00"
+        body = {key: basis[key] for key in (
+            "Организация_Key", "Контрагент_Key", "Договор_Key", "ВалютаДокумента_Key",
+            "Кратность", "Курс", "НалогообложениеНДС", "СуммаВключаетНДС",
+            "СтруктурнаяЕдиница_Key", "Подразделение_Key", "Ответственный_Key",
+        ) if key in basis}
+        body.update({
+            "Date": date, "Комментарий": job["comment"], "ОтражатьВУчете": True,
+            "СуммаДокумента": round(sum(line["Всего"] for line in lines), 2),
+            "Запасы": lines, "ДокументОснование": basis["Ref_Key"],
+            "ДокументОснование_Type": "StandardODATA." + job["basis_collection"],
+        })
+        if sale:
+            body["ЭтоУниверсальныйДокумент"] = True
+            if job.get("number"):
+                body["Number"] = job["number"]
+        else:
+            body["НомерВходящегоДокумента"] = job["supplier_number"]
+            if job.get("supplier_date"):
+                body["ДатаВходящегоДокумента"] = job["supplier_date"] + "T00:00:00"
+        return body
+
     def deliver(self):
         """A person waits for queued documents: they go ahead of background work."""
         if time.monotonic() - self.delivered_at < DELIVERY_INTERVAL:
@@ -209,6 +329,7 @@ class Bridge:
             self.write_documents()
             self.revise_documents()
             self.invoices()
+            self.corrections()
         except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
             LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
                         getattr(exc, "code", ""))

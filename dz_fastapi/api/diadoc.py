@@ -2196,6 +2196,11 @@ async def create_diadoc_outbound_document_from_shipment_correction(
             await session.commit()
             return _outgoing_document_to_out(existing)
         integration, client = await get_diadoc_client_for_session(session)
+        number = await session.scalar(
+            select(ShipmentCorrection.doc_number).where(ShipmentCorrection.id == correction_id)
+        )
+        if number == "б/н":
+            raise ValueError("Номер УКД ещё не получен из 1С: повторите через минуту")
         correction_payload = await build_formalized_diadoc_payload_from_shipment_correction(
             session,
             client=client,
