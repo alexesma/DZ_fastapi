@@ -3,7 +3,7 @@
 from enum import StrEnum, unique
 from uuid import uuid4
 
-from sqlalchemy import JSON, Boolean, Column, DateTime
+from sqlalchemy import JSON, Boolean, Column, Date, DateTime
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
@@ -274,6 +274,21 @@ class OneCFinanceSnapshot(Base):
     kind = Column(String(32), nullable=False, unique=True)
     data = Column(JSON, nullable=False, default=dict)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
+class OneCReconciliation(Base):
+    """Акт сверки: цифры собирает агент из регистров УНФ."""
+
+    __tablename__ = "onecreconciliation"
+
+    party_ref = Column(String(36), nullable=False)
+    party_name = Column(String(255), nullable=False)
+    date_from = Column(Date, nullable=False)
+    date_to = Column(Date, nullable=False)
+    status = Column(String(12), nullable=False, default="pending")
+    data = Column(JSON, nullable=True)
+    error = Column(String(500), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
 
 class OneCODataCatalogState(Base):

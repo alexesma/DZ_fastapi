@@ -2,12 +2,13 @@
 
 import hmac
 import os
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,7 +18,7 @@ from dz_fastapi.core.db import get_session
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.diadoc import DiadocOutgoingDocument
 from dz_fastapi.models.inventory import ShipmentDocument, ShipmentDocumentStatus
-from dz_fastapi.models.one_c import OneCExchangeEvent
+from dz_fastapi.models.one_c import OneCExchangeEvent, OneCReconciliation
 from dz_fastapi.models.user import User
 from dz_fastapi.services.one_c_corrections import apply_correction_result, correction_jobs
 from dz_fastapi.services.one_c_document_map import current_unf_answer
@@ -67,6 +68,13 @@ from dz_fastapi.services.one_c_odata_revision import (
     revision_jobs,
 )
 from dz_fastapi.services.one_c_odata_write import apply_write_result, write_jobs
+from dz_fastapi.services.one_c_reconciliation import (
+    act_jobs,
+    apply_act_result,
+    render_act,
+    request_act,
+    serialize_act,
+)
 from dz_fastapi.services.relay_health import ODATA_BRIDGE_WORKER, record_relay_heartbeat
 
 router = APIRouter(prefix="/odata-bridge", tags=["1c"])
@@ -489,6 +497,75 @@ async def receive_payment_result(
     await apply_payments(session, [row.model_dump() for row in body.rows])
     await session.commit()
     return {"complete": True}
+
+
+class ActRow(BaseModel):
+    date: str | None = Field(default=None, max_length=32)
+    number: str | None = Field(default=None, max_length=64)
+    type: str | None = Field(default=None, max_length=100)
+    debit: float = 0
+    credit: float = 0
+
+
+class ActResult(BaseModel):
+    id: int
+    opening: float = 0
+    rows: list[ActRow] = Field(default_factory=list, max_length=5000)
+    error: str | None = Field(default=None, max_length=2000)
+
+
+@router.get("/act-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_act_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await act_jobs(session)}
+
+
+@router.post("/act-result", dependencies=[Depends(require_bridge_token)])
+async def receive_act_result(body: ActResult, session: AsyncSession = Depends(get_session)):
+    await apply_act_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+class ActRequest(BaseModel):
+    party_ref: str = Field(max_length=36)
+    party_name: str = Field(max_length=255)
+    date_from: date
+    date_to: date
+
+
+@router.post("/acts")
+async def create_act(
+    body: ActRequest, session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    try:
+        act = await request_act(session, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return serialize_act(act)
+
+
+@router.get("/acts/{act_id}")
+async def get_act(
+    act_id: int, session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    act = await session.get(OneCReconciliation, act_id)
+    if act is None:
+        raise HTTPException(status_code=404, detail="Акт не найден")
+    return serialize_act(act)
+
+
+@router.get("/acts/{act_id}/print")
+async def print_act(
+    act_id: int, session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    try:
+        return HTMLResponse(await render_act(session, act_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 class CorrectionResult(BaseModel):

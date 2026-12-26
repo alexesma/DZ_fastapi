@@ -206,6 +206,55 @@ class Bridge:
                 "ДокументОснование": order["Ref_Key"],
                 "ДокументОснование_Type": "StandardODATA.Document_ЗаказПокупателя"}
 
+    def acts(self):
+        """Collect the figures of the reconciliation acts people asked for."""
+        try:
+            jobs = self.api("act-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        for job in jobs:
+            try:
+                result = self.act(job)
+            except HTTPError as exc:
+                result = {"error": "1С не отдала расчёты: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("act-result", body={"id": job["id"], **result})
+
+    def act(self, job):
+        ref = str(UUID(job["party_ref"]))
+        start = f"datetime'{job['date_from']}T00:00:00'"
+        end = f"datetime'{job['date_to']}T23:59:59'"
+        quote_mark = "'"
+        condition = ("Condition='Контрагент_Key eq guid" + quote_mark * 2 + ref
+                     + quote_mark * 3)
+        opening, totals = 0, {}
+        # a positive amount means the party owes us
+        for register, sign in (("РасчетыСПокупателями", 1), ("РасчетыСПоставщиками", -1)):
+            name = f"AccumulationRegister_{register}"
+            for row in self.everything(f"{name}/Balance(Period={start},{condition})"):
+                opening += sign * row["СуммаBalance"]
+            for row in self.everything(
+                    f"{name}/Turnovers(StartPeriod={start},EndPeriod={end},"
+                    f"{condition},Dimensions='Контрагент,Документ')"):
+                entry = totals.setdefault((row.get("Документ_Type"), row["Документ"]), [0, 0])
+                received = row.get("СуммаReceipt") or 0
+                spent = row.get("СуммаExpense") or 0
+                entry[0] += received if sign > 0 else spent
+                entry[1] += spent if sign > 0 else received
+        rows = []
+        for (kind, document), (debit, credit) in totals.items():
+            if not debit and not credit:
+                continue
+            collection = (kind or "").replace("StandardODATA.", "")
+            row = self.document(collection, document) if collection else None
+            rows.append({"date": (row or {}).get("Date"), "number": (row or {}).get("Number"),
+                         "type": collection, "debit": round(debit, 2),
+                         "credit": round(credit, 2)})
+        return {"opening": round(opening, 2), "rows": rows}
+
     def payments(self):
         """How much of every issued invoice is already paid."""
         try:
@@ -352,6 +401,7 @@ class Bridge:
             self.invoices()
             self.corrections()
             self.payments()
+            self.acts()
         except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
             LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
                         getattr(exc, "code", ""))

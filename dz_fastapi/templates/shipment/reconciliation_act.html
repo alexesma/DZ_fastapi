@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Акт сверки {{ party }}</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  body { font: 12px/1.35 Arial, sans-serif; color: #000; margin: 0; }
+  header { display: flex; justify-content: space-between; align-items: center; }
+  header img { height: 46px; }
+  h1 { font-size: 17px; text-align: center; margin: 16px 0 6px; }
+  p { margin: 6px 0; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+  th, td { border: 1px solid #000; padding: 3px 6px; }
+  .num { text-align: right; white-space: nowrap; }
+  .total td { font-weight: bold; }
+  .signs { display: flex; gap: 30px; margin-top: 30px; }
+  .signs div { flex: 1; }
+</style>
+</head>
+<body>
+<header>
+  <img src="{{ logo }}" alt="DragonZap">
+  <div>{{ seller.phone or '' }}<br>{{ seller.email or '' }}</div>
+</header>
+<h1>Акт сверки взаимных расчётов<br>за период с {{ date_from }} по {{ date_to }}</h1>
+<p>между <b>{{ seller.full_name or seller.short_name or '' }}</b>, ИНН {{ seller.inn or '' }},
+и <b>{{ party }}</b>. Составлен {{ made }} по данным учёта {{ seller.short_name or seller.full_name or '' }}.</p>
+<table>
+  <tr><th>Дата</th><th>Документ</th><th>Номер</th><th>Дебет</th><th>Кредит</th></tr>
+  <tr class="total">
+    <td colspan="3">Сальдо на {{ date_from }}</td>
+    <td class="num">{% if opening_side == 'us' %}{{ opening }}{% endif %}</td>
+    <td class="num">{% if opening_side == 'them' %}{{ opening }}{% endif %}</td>
+  </tr>
+  {% for row in rows %}
+  <tr>
+    <td>{{ row.date }}</td><td>{{ row.title }}</td><td>{{ row.number }}</td>
+    <td class="num">{{ row.debit }}</td><td class="num">{{ row.credit }}</td>
+  </tr>
+  {% endfor %}
+  <tr class="total"><td colspan="3">Обороты за период</td>
+    <td class="num">{{ debit }}</td><td class="num">{{ credit }}</td></tr>
+  <tr class="total">
+    <td colspan="3">Сальдо на {{ date_to }}</td>
+    <td class="num">{% if closing_side == 'us' %}{{ closing }}{% endif %}</td>
+    <td class="num">{% if closing_side == 'them' %}{{ closing }}{% endif %}</td>
+  </tr>
+</table>
+<p><b>
+  {% if closing_side == 'none' %}На {{ date_to }} задолженности нет.
+  {% elif closing_side == 'us' %}На {{ date_to }} задолженность в пользу {{ seller.short_name or seller.full_name }}: {{ closing }} ({{ closing_words }}).
+  {% else %}На {{ date_to }} задолженность в пользу {{ party }}: {{ closing }} ({{ closing_words }}).
+  {% endif %}
+</b></p>
+<div class="signs">
+  <div>От {{ seller.short_name or seller.full_name or '' }}<br><br>______________ {{ seller.director_name or '' }}<br><br>М.П.</div>
+  <div>От {{ party }}<br><br>______________<br><br>М.П.</div>
+</div>
+</body>
+</html>
