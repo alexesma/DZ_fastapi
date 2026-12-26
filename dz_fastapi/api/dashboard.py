@@ -32,6 +32,7 @@ from dz_fastapi.models.partner import (
     Customer,
     CustomerOrder,
     CustomerOrderItem,
+    TYPE_ORDER_ITEM_STATUS,
     Order,
     OrderItem,
     PriceList,
@@ -75,6 +76,8 @@ ADDRESSABLE_REJECT_CODES = frozenset(
         "NONPOSITIVE_OFFER",
         "OFFER_MATCH_DIAGNOSTIC",
         "PARTIAL_STOCK",
+        # Предложение было и заказ поставщику ушёл — он не привёз.
+        "SUPPLIER_NOT_RECEIVED",
     }
 )
 
@@ -306,6 +309,51 @@ async def get_order_dynamics(
         0,
     )
 
+    # Что из спроса надо было купить у поставщиков под клиента.
+    customer_supplier_qty_expr = func.coalesce(
+        func.sum(
+            case(
+                (
+                    (CustomerOrderItem.status == CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER)
+                    | (CustomerOrderItem.reject_reason_code == "SUPPLIER_NOT_RECEIVED"),
+                    CustomerOrderItem.requested_qty,
+                ),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    # Что из закупки сделано под заказ клиента, а не на склад.
+    supplier_client_qty_expr = func.coalesce(
+        func.sum(
+            case(
+                (
+                    (
+                        func.coalesce(SupplierOrder.source_type, "")
+                        == ORDER_TRACKING_SOURCE.CUSTOMER_ORDER.value
+                    )
+                    | SupplierOrderItem.customer_order_item_id.is_not(None),
+                    SupplierOrderItem.quantity,
+                ),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    site_client_qty_expr = func.coalesce(
+        func.sum(
+            case(
+                (
+                    Order.source_type == ORDER_TRACKING_SOURCE.CUSTOMER_ORDER.value,
+                    OrderItem.quantity,
+                ),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    site_item_active = OrderItem.status != TYPE_ORDER_ITEM_STATUS.CANCELLED
+
     customer_daily_stmt = (
         select(
             customer_day.label("day"),
@@ -315,11 +363,15 @@ async def get_order_dynamics(
                 "quantity"
             ),
             customer_addressable_qty_expr.label("addressable_quantity"),
+            customer_supplier_qty_expr.label("supplier_demand_quantity"),
             customer_sum_expr.label("total_sum"),
         )
         .select_from(CustomerOrder)
         .join(CustomerOrderItem, CustomerOrderItem.order_id == CustomerOrder.id)
-        .where(CustomerOrder.received_at >= start_at)
+        .where(
+            CustomerOrder.received_at >= start_at,
+            CustomerOrder.deleted_at.is_(None),
+        )
         .group_by(customer_day)
         .order_by(customer_day.asc())
     )
@@ -331,6 +383,7 @@ async def get_order_dynamics(
             func.coalesce(func.sum(SupplierOrderItem.quantity), 0).label(
                 "quantity"
             ),
+            supplier_client_qty_expr.label("client_quantity"),
             supplier_sum_expr.label("total_sum"),
         )
         .select_from(SupplierOrder)
@@ -348,11 +401,12 @@ async def get_order_dynamics(
             func.count(func.distinct(Order.id)).label("order_count"),
             func.count(OrderItem.id).label("position_count"),
             func.coalesce(func.sum(OrderItem.quantity), 0).label("quantity"),
+            site_client_qty_expr.label("client_quantity"),
             site_order_sum_expr.label("total_sum"),
         )
         .select_from(Order)
         .join(OrderItem, OrderItem.order_id == Order.id)
-        .where(Order.created_at >= start_at)
+        .where(Order.created_at >= start_at, site_item_active)
         .group_by(site_order_day)
         .order_by(site_order_day.asc())
     )
@@ -370,7 +424,10 @@ async def get_order_dynamics(
         .select_from(CustomerOrder)
         .join(Customer, Customer.id == CustomerOrder.customer_id)
         .join(CustomerOrderItem, CustomerOrderItem.order_id == CustomerOrder.id)
-        .where(CustomerOrder.received_at >= start_at)
+        .where(
+            CustomerOrder.received_at >= start_at,
+            CustomerOrder.deleted_at.is_(None),
+        )
         .group_by(Customer.id, Customer.name)
         .order_by(func.sum(CustomerOrderItem.requested_qty).desc())
     )
@@ -453,7 +510,7 @@ async def get_order_dynamics(
             .select_from(Order)
             .join(Provider, Provider.id == Order.provider_id)
             .join(OrderItem, OrderItem.order_id == Order.id)
-            .where(Order.created_at >= start_at, source_filter)
+            .where(Order.created_at >= start_at, source_filter, site_item_active)
             .group_by(Provider.id, Provider.name)
         )
 
@@ -490,6 +547,8 @@ async def get_order_dynamics(
                         "position_count": 0,
                         "quantity": 0,
                         "addressable_quantity": 0,
+                        "supplier_demand_quantity": 0,
+                        "client_quantity": 0,
                         "total_sum": 0.0,
                     },
                 )
@@ -501,6 +560,8 @@ async def get_order_dynamics(
                 item["addressable_quantity"] += int(
                     getattr(row, "addressable_quantity", 0) or 0
                 )
+                for key in ("supplier_demand_quantity", "client_quantity"):
+                    item[key] += int(getattr(row, key, 0) or 0)
                 item["total_sum"] += float(row.total_sum or 0)
         return result
 
@@ -525,6 +586,10 @@ async def get_order_dynamics(
                 "customer_addressable_qty": customer_values.get(
                     "addressable_quantity", 0
                 ),
+                "customer_supplier_qty": customer_values.get(
+                    "supplier_demand_quantity", 0
+                ),
+                "supplier_client_qty": supplier_values.get("client_quantity", 0),
                 "customer_sum": customer_values.get("total_sum", 0.0),
                 "supplier_order_count": supplier_values.get("order_count", 0),
                 "supplier_position_count": supplier_values.get(
@@ -573,12 +638,13 @@ async def get_order_dynamics(
     )
     supplier_qty = sum(int(row["supplier_qty"]) for row in daily)
     supplier_sum = sum(float(row["supplier_sum"]) for row in daily)
-    # Делим на адресуемый спрос: закупка не может покрыть позиции, которых
-    # нет ни в одном источнике. Значение выше 100% нормально — часть
-    # закупки идёт на склад, а не под конкретный клиентский заказ.
+    customer_supplier_qty = sum(int(row["customer_supplier_qty"]) for row in daily)
+    supplier_client_qty = sum(int(row["supplier_client_qty"]) for row in daily)
+    # Только закупка под клиентов против спроса, который шёл к поставщикам:
+    # свой склад и пополнение склада в это отношение не входят.
     purchase_coverage_pct = (
-        round((supplier_qty / customer_addressable_qty) * 100.0, 1)
-        if customer_addressable_qty > 0
+        round((supplier_client_qty / customer_supplier_qty) * 100.0, 1)
+        if customer_supplier_qty > 0
         else None
     )
     return {
@@ -588,6 +654,8 @@ async def get_order_dynamics(
             "customer_order_count": customer_order_count,
             "customer_qty": customer_qty,
             "customer_addressable_qty": customer_addressable_qty,
+            "customer_supplier_qty": customer_supplier_qty,
+            "supplier_client_qty": supplier_client_qty,
             "customer_sum": customer_sum,
             "supplier_order_count": supplier_order_count,
             "supplier_qty": supplier_qty,
@@ -735,7 +803,10 @@ async def get_order_margin(
         .join(CustomerOrder, CustomerOrder.id == CustomerOrderItem.order_id)
         .join(Customer, Customer.id == CustomerOrder.customer_id)
         .outerjoin(AutoPart, AutoPart.id == CustomerOrderItem.autopart_id)
-        .where(CustomerOrder.received_at >= start_at)
+        .where(
+            CustomerOrder.received_at >= start_at,
+            CustomerOrder.deleted_at.is_(None),
+        )
         .order_by(CustomerOrder.received_at.asc())
     )
     order_rows = (await session.execute(stmt)).all()

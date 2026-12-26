@@ -78,6 +78,8 @@ class DashboardDailyOrderRow(BaseModel):
     customer_position_count: int = 0
     customer_qty: int = 0
     customer_addressable_qty: int = 0
+    customer_supplier_qty: int = 0
+    supplier_client_qty: int = 0
     customer_sum: float = 0.0
     supplier_order_count: int = 0
     supplier_position_count: int = 0
@@ -98,6 +100,8 @@ class DashboardOrderDynamicsSummary(BaseModel):
     customer_order_count: int = 0
     customer_qty: int = 0
     customer_addressable_qty: int = 0
+    customer_supplier_qty: int = 0
+    supplier_client_qty: int = 0
     customer_sum: float = 0.0
     supplier_order_count: int = 0
     supplier_qty: int = 0

@@ -34,6 +34,7 @@ async def test_order_dynamics_aggregates_daily_and_partner_totals(
     )
     supplier_order = SupplierOrder(
         provider_id=created_providers[0].id,
+        source_type="CUSTOMER_ORDER",
         created_at=created_at,
     )
     site_order = Order(
@@ -72,6 +73,15 @@ async def test_order_dynamics_aggregates_daily_and_partner_totals(
                 quantity=4,
                 price=80,
             ),
+            # Строка ушла поставщику, и под неё куплено 4 из 5 нужных.
+            CustomerOrderItem(
+                order_id=customer_order.id,
+                oem="OEM-3",
+                brand="BRAND",
+                requested_qty=5,
+                requested_price=10,
+                status=CUSTOMER_ORDER_ITEM_STATUS.SUPPLIER,
+            ),
             OrderItem(
                 order_id=site_order.id,
                 oem_number="OEM-SITE",
@@ -90,21 +100,22 @@ async def test_order_dynamics_aggregates_daily_and_partner_totals(
 
     assert result["summary"] == {
         "customer_order_count": 1,
-        "customer_qty": 5,
-        # Из 5 шт. адресуемы только 2: строка NO_OFFER не в счёт.
-        "customer_addressable_qty": 2,
-        "customer_sum": 650.0,
+        "customer_qty": 10,
+        # Строка NO_OFFER в адресуемый спрос не входит.
+        "customer_addressable_qty": 7,
+        "customer_supplier_qty": 5,
+        "supplier_client_qty": 4,
+        "customer_sum": 700.0,
         "supplier_order_count": 2,
         "supplier_qty": 10,
         "supplier_sum": 620.0,
-        # Покрытие считается от адресуемого спроса: 10 / 2 = 500%,
-        # а не 10 / 5 = 200% по всему спросу.
-        "purchase_coverage_pct": 500.0,
+        # Закуплено под клиентов 4 из 5; 6 шт. на склад в расчёт не входят.
+        "purchase_coverage_pct": 80.0,
     }
     populated_day = next(
         row for row in result["daily"] if row["customer_order_count"]
     )
-    assert populated_day["customer_position_count"] == 2
+    assert populated_day["customer_position_count"] == 3
     assert populated_day["supplier_position_count"] == 2
     assert result["customers"][0]["partner_name"] == created_customers[0].name
     assert result["suppliers"][0]["partner_name"] == created_providers[0].name
