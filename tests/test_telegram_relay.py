@@ -216,3 +216,34 @@ def test_telegram_outage_hides_token_and_pauses(monkeypatch):
     # пауза: следующий проход даже не забирает сообщения
     assert process_telegram_once(client, config) == 0
     assert client.claims == 1
+
+
+@pytest.mark.asyncio
+async def test_server_delivers_queue_and_keeps_message_on_network_failure(
+    test_session: AsyncSession, monkeypatch
+):
+    import aiohttp
+
+    from dz_fastapi.services import telegram_delivery
+
+    rows = [
+        await enqueue_telegram_message(test_session, chat_id="-1", text=text)
+        for text in ("первое", "второе")
+    ]
+    ids = [row.id for row in rows]
+
+    async def fake_send(client, row):
+        if row.text == "второе":
+            raise aiohttp.ClientConnectionError("down")
+        return 200, ""
+
+    monkeypatch.setattr(telegram_delivery, "_send", fake_send)
+    result = await telegram_delivery.deliver_telegram_outbox(test_session)
+
+    assert result == {"sent": 1, "failed": 1}
+    for row in rows:
+        await test_session.refresh(row)
+    assert [row.id for row in rows] == ids
+    assert rows[0].status == TELEGRAM_OUTBOX_STATUS.SENT
+    assert rows[1].status == TELEGRAM_OUTBOX_STATUS.PENDING
+    assert rows[1].attempts == 0

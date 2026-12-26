@@ -145,6 +145,10 @@ from dz_fastapi.services.supplier_order_responses import (
     process_supplier_response_messages,
 )
 from dz_fastapi.services.supplier_workflow import mark_auto_refused_supplier_items
+from dz_fastapi.services.telegram_delivery import (
+    deliver_telegram_outbox,
+    server_delivery_enabled,
+)
 from dz_fastapi.services.watchlist import send_watchlist_daily_notifications
 from dz_fastapi.services.watchlist_site import check_watchlist_site
 from dz_fastapi.services.wb_orders import run_wb_orders_task
@@ -1337,6 +1341,19 @@ def start_scheduler(app: FastAPI):
         max_instances=1,
         coalesce=True,
     )
+
+    if server_delivery_enabled():
+        scheduler.add_job(
+            func=deliver_telegram_outbox_task,
+            trigger="interval",
+            args=[app],
+            id="deliver_telegram_outbox",
+            name="Deliver Telegram messages",
+            minutes=1,
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
 
     # ── 15. Синхронизация статусов треккинга ──────────────────────────────
     # Только ночь 01–06 МСК — каждые 30 мин.
@@ -2704,6 +2721,13 @@ async def cleanup_tracking_orders_task(app: FastAPI):
                     f"Текст ошибки: {e}"
                 ),
             )
+
+
+async def deliver_telegram_outbox_task(app: FastAPI):
+    async with app.state.session_factory() as session:
+        result = await deliver_telegram_outbox(session)
+    if result["sent"] or result["failed"]:
+        logger.info("Telegram delivery: %s", result)
 
 
 async def sync_site_tracking_statuses_task(app: FastAPI):

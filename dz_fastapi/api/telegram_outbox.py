@@ -10,6 +10,7 @@ from dz_fastapi.schemas.telegram_outbox import (
     TelegramOutboxMarkErrorIn,
     TelegramOutboxOut,
 )
+from dz_fastapi.services.telegram_delivery import server_delivery_enabled
 from dz_fastapi.services.telegram_outbox import (
     claim_pending_telegram_outbox,
     list_pending_telegram_outbox,
@@ -27,6 +28,8 @@ async def telegram_outbox_pending(
     _: None = Depends(require_email_relay),
     session: AsyncSession = Depends(get_session),
 ):
+    if server_delivery_enabled():  # очередь отправляет сам сервер
+        return []
     rows = await list_pending_telegram_outbox(session, limit=limit)
     return [serialize_telegram_outbox_for_relay(row) for row in rows]
 
@@ -39,6 +42,8 @@ async def telegram_outbox_claim(
     _: None = Depends(require_email_relay),
     session: AsyncSession = Depends(get_session),
 ):
+    if server_delivery_enabled():  # очередь отправляет сам сервер
+        return []
     rows = await claim_pending_telegram_outbox(
         session,
         worker=worker,
