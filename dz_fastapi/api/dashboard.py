@@ -29,10 +29,10 @@ from dz_fastapi.models.autopart import AutoPart, AutoPartPriceHistory
 from dz_fastapi.models.partner import (
     CUSTOMER_ORDER_ITEM_STATUS,
     ORDER_TRACKING_SOURCE,
+    TYPE_ORDER_ITEM_STATUS,
     Customer,
     CustomerOrder,
     CustomerOrderItem,
-    TYPE_ORDER_ITEM_STATUS,
     Order,
     OrderItem,
     PriceList,

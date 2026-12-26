@@ -2127,7 +2127,9 @@ async def _load_reserved_supplier_stock(
                 CustomerOrderItem.id == StockOrderItem.customer_order_item_id,
             )
             .where(
-                StockOrder.status != STOCK_ORDER_STATUS.ERROR,
+                StockOrder.status.not_in(
+                    (STOCK_ORDER_STATUS.ERROR, STOCK_ORDER_STATUS.CANCELLED)
+                ),
                 StockOrderItem.autopart_id.in_(set(own_by_part)),
                 StockOrder.created_at >= min(price_since.values()),
             )

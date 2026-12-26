@@ -158,6 +158,7 @@ class STOCK_ORDER_STATUS(StrEnum):
     COMPLETED = "COMPLETED"
     DISPATCHED = "DISPATCHED"  # Отгружено — товар физически ушёл, сток списан
     ERROR = "ERROR"
+    CANCELLED = "CANCELLED"  # снят: вышел срок, товар не держим
 
 
 @unique

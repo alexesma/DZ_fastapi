@@ -10,6 +10,7 @@ from dz_fastapi.core.time import MOSCOW_TZ
 from dz_fastapi.models.autopart import AutoPart, preprocess_oem_number
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.partner import (
+    STOCK_ORDER_STATUS,
     TYPE_PRICES,
     Customer,
     CustomerOrder,
@@ -402,6 +403,7 @@ class CRUDStockOrder:
                 .joinedload(SupplierReceipt.provider),
                 selectinload(StockOrder.packages),
             )
+            .where(StockOrder.status != STOCK_ORDER_STATUS.CANCELLED)
             .order_by(StockOrder.created_at.desc())
         )
         if customer_id is not None:

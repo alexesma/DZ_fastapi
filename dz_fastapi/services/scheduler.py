@@ -145,10 +145,7 @@ from dz_fastapi.services.supplier_order_responses import (
     process_supplier_response_messages,
 )
 from dz_fastapi.services.supplier_workflow import mark_auto_refused_supplier_items
-from dz_fastapi.services.telegram_delivery import (
-    deliver_telegram_outbox,
-    server_delivery_enabled,
-)
+from dz_fastapi.services.telegram_delivery import deliver_telegram_outbox, server_delivery_enabled
 from dz_fastapi.services.watchlist import send_watchlist_daily_notifications
 from dz_fastapi.services.watchlist_site import check_watchlist_site
 from dz_fastapi.services.wb_orders import run_wb_orders_task
@@ -2079,6 +2076,9 @@ async def close_wholesale_orders_task(app: FastAPI):
         async with app.state.session_factory() as session:
             try:
                 stats = await run_evening_closing(session)
+                from dz_fastapi.services.stock_order_expiry import close_expired_stock_orders
+
+                trace.details["stock_orders"] = await close_expired_stock_orders(session)
                 trace.details.update(
                     {k: v for k, v in stats.items() if k != "changed_order_ids"}
                 )
