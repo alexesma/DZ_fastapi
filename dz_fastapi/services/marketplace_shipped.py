@@ -9,6 +9,9 @@ import logging
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
+from dz_fastapi.crud.brand import brand_crud
+from dz_fastapi.models.autopart import AutoPart
+from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
     ShipmentDocumentItem,
@@ -17,7 +20,7 @@ from dz_fastapi.models.inventory import (
     ShipmentPackageItem,
 )
 from dz_fastapi.models.ozon import OzonFulfillment, OzonRecord
-from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem
+from dz_fastapi.models.partner import CustomerOrder, CustomerOrderItem, StockOrderItem
 from dz_fastapi.models.wb import WbOrder
 from dz_fastapi.models.yandex import YandexOrder
 
@@ -44,6 +47,48 @@ async def _shipment_of(session, order_id: int):
     )).first()
 
 
+async def _own_donor(session, autopart_id: int, warehouse_id: int, quantity: int) -> int | None:
+    """Наша же деталь под другой карточкой: DZ-двойник или кросс нашего бренда."""
+    from dz_fastapi.services.ozon_auto_stock import cross_group, part_available
+
+    if (await part_available(session, autopart_id, warehouse_id) or 0) >= quantity:
+        return None
+    brand = await session.scalar(select(Brand).where(Brand.name == "DRAGONZAP"))
+    if brand is None:
+        return None
+    ours = {row.id for row in await brand_crud.get_all_synonyms_bi_directional(brand, session)}
+    ours.add(brand.id)
+    group = await cross_group(session, autopart_id)
+    parts = dict((await session.execute(
+        select(AutoPart.id, AutoPart.brand_id).where(AutoPart.id.in_(group))
+    )).all())
+    # Чужой бренд отгружаем строго тем же, что заказали.
+    if parts.get(autopart_id) not in ours:
+        return None
+    best_id, best = None, quantity - 1
+    for part_id in group:
+        if part_id == autopart_id or parts.get(part_id) not in ours:
+            continue
+        free = await part_available(session, part_id, warehouse_id) or 0
+        if free > best:
+            best_id, best = part_id, free
+    return best_id
+
+
+async def _use_own_analogues(session, order_id: int, warehouse_id: int) -> None:
+    from dz_fastapi.services.ozon_price_receipt import use_part
+
+    items = (await session.scalars(
+        select(StockOrderItem)
+        .join(CustomerOrderItem, CustomerOrderItem.id == StockOrderItem.customer_order_item_id)
+        .where(CustomerOrderItem.order_id == order_id, StockOrderItem.picked_quantity == 0)
+    )).all()
+    for item in items:
+        donor = await _own_donor(session, item.autopart_id, warehouse_id, item.quantity)
+        if donor:
+            await use_part(session, item, donor)
+
+
 async def _boxed_draft(session, order_id: int, warehouse_id: int) -> int:
     """Отобрать заказ и положить его в непроведённую реализацию с одной коробкой."""
     from dz_fastapi.core.time import now_moscow
@@ -52,6 +97,7 @@ async def _boxed_draft(session, order_id: int, warehouse_id: int) -> int:
 
     if await _has_marked_goods(session, order_id):
         raise ValueError("Маркированный товар: отсканируйте коды и соберите вручную")
+    await _use_own_analogues(session, order_id, warehouse_id)
     await _pick_posting(session, order_id, None)
     items = (await session.scalars(
         select(CustomerOrderItem).where(CustomerOrderItem.order_id == order_id)
