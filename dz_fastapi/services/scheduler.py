@@ -241,6 +241,7 @@ PARTSSOFT_DOCUMENT_SYNC_ENABLED = os.getenv(
     "PARTSSOFT_DOCUMENT_SYNC_ENABLED", "1"
 ).strip().lower() in {"1", "true", "yes", "on"}
 _partssoft_product_sync_lock = asyncio.Lock()
+PARTSSOFT_PRODUCT_OUTBOX_BATCH = int(os.getenv("PARTSSOFT_PRODUCT_OUTBOX_BATCH", "100"))
 
 
 def _env_int_with_min(
@@ -625,7 +626,7 @@ async def process_partssoft_product_outbox_task(app: FastAPI):
         job_name="Send local product changes to Parts-Soft",
     ) as trace:
         async with new_session_from_app(app) as session:
-            result = await process_product_outbox(session, limit=25)
+            result = await process_product_outbox(session, limit=PARTSSOFT_PRODUCT_OUTBOX_BATCH)
             trace.details.update(result)
             if result.get("processed"):
                 logger.info("Parts-Soft product outbox processed: %s", result)

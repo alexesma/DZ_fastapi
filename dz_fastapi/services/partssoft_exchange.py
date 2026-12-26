@@ -207,6 +207,9 @@ async def enqueue_all_local_products(session: AsyncSession) -> int:
     return len(autoparts)
 
 
+MAX_PRODUCT_ATTEMPTS = 20
+
+
 async def process_product_outbox(session: AsyncSession, limit: int = 25) -> dict[str, Any]:
     now = now_moscow()
     rows = list(
@@ -222,8 +225,14 @@ async def process_product_outbox(session: AsyncSession, limit: int = 25) -> dict
                         ),
                     ),
                     PartsSoftProductOutbox.available_at <= now,
+                    # Что сайт не принял за MAX_PRODUCT_ATTEMPTS раз, ждёт новой правки.
+                    PartsSoftProductOutbox.attempts < MAX_PRODUCT_ATTEMPTS,
                 )
-                .order_by(PartsSoftProductOutbox.updated_at.asc())
+                # Сначала карточки, которые на сайте уже есть: там видны старые данные.
+                .order_by(
+                    PartsSoftProductOutbox.external_product_id.is_(None),
+                    PartsSoftProductOutbox.updated_at.asc(),
+                )
                 .limit(limit)
                 .with_for_update(skip_locked=True)
             )
