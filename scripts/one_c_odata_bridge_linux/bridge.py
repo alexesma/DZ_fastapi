@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 API = "https://dragonzap.online/api/1c/odata-bridge/"
 UNF = "http://172.22.37.40/1R104480/1R104480_UNF30_qwfnkms98e/odata/standard.odata/"
@@ -307,6 +307,58 @@ class Bridge:
             "Запасы": goods,
         }
 
+    def prices(self):
+        """Write our prices with one price-setting document per batch."""
+        try:
+            jobs = self.api("price-jobs")["items"]
+        except HTTPError as exc:
+            if exc.code != 404:  # the application is not updated yet
+                raise
+            return
+        for job in jobs:
+            try:
+                result = {"written": self.price_batch(job)}
+            except HTTPError as exc:
+                result = {"error": "1С отклонила цены: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("price-result", body={"id": job["id"], "offset": job["offset"], **result})
+            LOG.info("Prices %s from %s: written=%s", job["id"], job["offset"],
+                     result.get("written"))
+
+    def price_batch(self, job):
+        kinds = [row["Ref_Key"] for row in self.odata("Catalog_ВидыЦен")
+                 if row["Description"] == job["kind"]]
+        if len(kinds) != 1:
+            raise ValueError(f"Вид цен «{job['kind']}» в 1С не найден")
+        # goods UNF has never received have no card yet: they are skipped
+        units = {row["Ref_Key"]: row["ЕдиницаИзмерения_Key"] for row in self.everything(
+            "Catalog_Номенклатура", {"$select": "Ref_Key,ЕдиницаИзмерения_Key",
+                                     "$orderby": "Ref_Key"})}
+        rows = [line for line in job["lines"] if line["ref"] in units]
+        if not rows:
+            return 0
+        collection = "Document_УстановкаЦенНоменклатуры"
+        ref = str(uuid5(NAMESPACE_URL, f"dragonzap:prices:{job['id']}:{job['offset']}"))
+        existing = self.document(collection, ref)
+        if existing is None:
+            self.send(collection, {
+                "Ref_Key": ref, "Date": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() + 10800)),
+                "Комментарий": "Цены из прайса DragonZap",
+                "ЗаписыватьНовыеЦеныПоверхУстановленных": True,
+                "Запасы": [{
+                    "LineNumber": str(number), "Номенклатура_Key": line["ref"],
+                    "ВидЦены_Key": kinds[0], "Цена": line["price"],
+                    "ЕдиницаИзмерения": units[line["ref"]],
+                    "ЕдиницаИзмерения_Type":
+                        "StandardODATA.Catalog_КлассификаторЕдиницИзмерения",
+                } for number, line in enumerate(rows, start=1)],
+            })
+        if existing is None or not existing["Posted"]:
+            self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
+        return len(rows)
+
     def acts(self):
         """Collect the figures of the reconciliation acts people asked for."""
         try:
@@ -504,6 +556,7 @@ class Bridge:
             self.payments()
             self.acts()
             self.expenses()
+            self.prices()
         except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
             LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
                         getattr(exc, "code", ""))

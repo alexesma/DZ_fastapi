@@ -68,6 +68,13 @@ from dz_fastapi.services.one_c_odata_revision import (
     revision_jobs,
 )
 from dz_fastapi.services.one_c_odata_write import apply_write_result, write_jobs
+from dz_fastapi.services.one_c_prices import (
+    apply_price_result,
+    latest_export,
+    price_jobs,
+    request_export,
+    serialize_export,
+)
 from dz_fastapi.services.one_c_reconciliation import (
     act_jobs,
     apply_act_result,
@@ -555,6 +562,44 @@ async def create_expense(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
     return serialize_expense(row)
+
+
+class PriceResult(BaseModel):
+    id: int
+    offset: int = Field(ge=0)
+    written: int = Field(default=0, ge=0)
+    error: str | None = Field(default=None, max_length=2000)
+
+
+@router.get("/price-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_price_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await price_jobs(session)}
+
+
+@router.post("/price-result", dependencies=[Depends(require_bridge_token)])
+async def receive_price_result(body: PriceResult, session: AsyncSession = Depends(get_session)):
+    await apply_price_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+@router.get("/prices")
+async def get_price_export(
+    session: AsyncSession = Depends(get_session), _: User = Depends(require_admin),
+):
+    return serialize_export(await latest_export(session))
+
+
+@router.post("/prices")
+async def create_price_export(
+    session: AsyncSession = Depends(get_session), _: User = Depends(require_admin),
+):
+    try:
+        export = await request_export(session)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return serialize_export(export)
 
 
 class ActRow(BaseModel):

@@ -295,6 +295,20 @@ class SupplierReceiptExpense(Base):
     requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
 
+class OneCPriceExport(Base):
+    """Выгрузка наших цен в УНФ порциями по одному документу установки цен."""
+
+    __tablename__ = "onecpriceexport"
+
+    status = Column(String(12), nullable=False, default="pending")
+    lines = Column(JSON, nullable=False, default=list)
+    total = Column(Integer, nullable=False, default=0)
+    processed = Column(Integer, nullable=False, default=0)
+    written = Column(Integer, nullable=False, default=0)
+    error = Column(String(500), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
 class OneCReconciliation(Base):
     """Акт сверки: цифры собирает агент из регистров УНФ."""
 
