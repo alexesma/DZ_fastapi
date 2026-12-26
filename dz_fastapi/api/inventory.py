@@ -160,10 +160,12 @@ from dz_fastapi.schemas.inventory import (
 )
 from dz_fastapi.services.credit_control import CreditLimitExceeded
 from dz_fastapi.services.customer_assembly import validate_assembly_quantity
+from dz_fastapi.services.inventory_one_c import send_inventory_differences
 from dz_fastapi.services.inventory_stock import _apply_stock_delta as apply_stock_delta
 from dz_fastapi.services.inventory_stock import _consume_fifo as consume_stock_fifo
 from dz_fastapi.services.inventory_stock import _create_stock_lot as create_stock_lot
 from dz_fastapi.services.inventory_stock import (
+    _infer_autopart_cost_price,
     approve_return_from_customer,
     approve_return_to_supplier,
     backfill_opening_balance_lots,
@@ -187,6 +189,7 @@ from dz_fastapi.services.inventory_stock import (
     unpost_stock_document,
 )
 from dz_fastapi.services.one_c_receipt_state import shipment_one_c_states
+from dz_fastapi.services.ozon_price_receipt import own_price
 from dz_fastapi.services.production_groups import (
     delete_material_override,
     list_production_groups,
@@ -995,6 +998,7 @@ async def complete_inventory_session(
             status_code=400, detail="Сеанс уже завершён или отменён"
         )
 
+    differences = []
     for item in inv_session.items:
         if item.actual_qty is None:
             item.actual_qty = item.expected_qty
@@ -1002,6 +1006,31 @@ async def complete_inventory_session(
             item.counted_at = now_moscow()
 
         if apply_adjustments:
+            current = (await session.execute(
+                select(StockByLocation.quantity).where(
+                    StockByLocation.autopart_id == item.autopart_id,
+                    StockByLocation.storage_location_id
+                    == item.storage_location_id,
+                )
+            )).scalar_one_or_none() or 0
+            delta = int(item.actual_qty) - int(current)
+            if delta:
+                cost = await _infer_autopart_cost_price(
+                    session,
+                    autopart_id=item.autopart_id,
+                    storage_location_id=item.storage_location_id,
+                ) if delta > 0 else None
+                if delta > 0 and not cost:
+                    cost = await own_price(session, item.autopart_id)
+                differences.append({
+                    "autopart_id": item.autopart_id,
+                    "location_id": item.storage_location_id,
+                    "warehouse_id": getattr(
+                        item.storage_location, "warehouse_id", None
+                    ),
+                    "delta": delta,
+                    "cost": cost,
+                })
             await reconcile_stock_absolute(
                 session,
                 autopart_id=item.autopart_id,
@@ -1011,6 +1040,7 @@ async def complete_inventory_session(
                 notes=f"Инвентаризация «{inv_session.name}»",
             )
 
+    await send_inventory_differences(session, inv_session, differences)
     inv_session.status = InventoryStatus.COMPLETED
     inv_session.finished_at = now_moscow()
     await session.commit()

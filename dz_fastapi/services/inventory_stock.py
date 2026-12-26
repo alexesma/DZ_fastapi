@@ -1999,6 +1999,12 @@ async def unpost_stock_document(
     ):
         raise ValueError("Документ создан автовыпуском. Требуется корректировка выпуска.")
 
+    if (doc.reason or "").startswith("Инвентаризация #"):
+        raise ValueError(
+            "Документ создан инвентаризацией. Для исправления проведите "
+            "новую инвентаризацию."
+        )
+
     if doc.doc_type == StockDocumentType.MANUAL_WRITEOFF:
         raise ValueError(
             "Распроведение списания не поддерживается автоматически. "

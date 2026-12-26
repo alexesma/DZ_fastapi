@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.models.autopart import AutoPart, StorageLocation
-from dz_fastapi.models.inventory import StockByLocation, StockLot
+from dz_fastapi.models.inventory import StockByLocation, StockDocument, StockLot
 
 
 async def _sbl_qty(
@@ -146,6 +146,15 @@ async def test_api_inventory_complete_shortage_creates_fifo_inventory_movement(
     assert mv_resp.status_code == 200, mv_resp.text
     inv_movements = mv_resp.json()
     assert inv_movements, "Expected inventory movements after shortage"
+    document = (
+        await test_session.execute(
+            select(StockDocument).where(
+                StockDocument.reason == f"Инвентаризация #{session_id}"
+            )
+        )
+    ).scalar_one()
+    assert document.doc_type == "manual_writeoff"
+    assert [row.quantity for row in document.items] == [4]
     assert any(m["quantity"] < 0 for m in inv_movements)
     assert any(m["stock_lot_id"] is not None for m in inv_movements)
 
