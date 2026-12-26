@@ -37,7 +37,7 @@ PY
 trap notify_failure ERR
 
 # Освобождаем место заранее: оставляем на одну копию меньше, чем храним.
-ls -1t "$DATA"/db-*.dump 2>/dev/null | tail -n +"$KEEP" | xargs -r rm -f
+{ ls -1t "$DATA"/db-*.dump 2>/dev/null || true; } | tail -n +"$KEEP" | xargs -r rm -f
 free_gb=$(df --output=avail -BG "$DATA" | tail -1 | tr -dc 0-9)
 if [ "$free_gb" -lt "$MIN_FREE_GB" ]; then
     echo "$(date -Is) мало места: ${free_gb} ГБ"
