@@ -22,3 +22,15 @@ async def test_deleting_the_other_kind_of_our_document_is_not_foreign(test_sessi
     assert await _is_paired_deletion(test_session, _notice("ВозвратТоваровОтПокупателя"), {})
     # удаление самого поступления по-прежнему показываем
     assert not await _is_paired_deletion(test_session, _notice("ПоступлениеТоваровУслуг"), {})
+
+
+@pytest.mark.asyncio
+async def test_return_notice_for_our_shipment_is_not_foreign(test_session):
+    test_session.add(OneCExchangeEvent(
+        entity_type="shipment", entity_id=2, event_type="posted",
+        idempotency_key="paired-shipment", payload={"document_id": 2}, ed_unf_ref=REF,
+    ))
+    await test_session.flush()
+
+    assert await _is_paired_deletion(test_session, _notice("ВозвратТоваровОтПокупателя"), {})
+    assert not await _is_paired_deletion(test_session, _notice("РеализацияТоваровУслуг"), {})

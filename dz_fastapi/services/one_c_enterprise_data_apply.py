@@ -43,13 +43,13 @@ _ENTITY_BY_OBJECT = {
 }
 
 
-# УНФ хранит оба вида одним документом (накладная), и при его изменении
-# присылает «удаление» второго вида с тем же идентификатором.
-_SAME_UNF_DOCUMENT = {
-    "ВозвратТоваровПоставщику": "shipment",
-    "РеализацияТоваровУслуг": "supplier_return",
-    "ВозвратТоваровОтПокупателя": "supplier_receipt",
-    "ПоступлениеТоваровУслуг": "customer_return",
+# УНФ хранит продажи, приходы и возвраты одним видом документа (накладная) и при
+# его изменении присылает «удаление» другого вида с тем же идентификатором.
+_INVOICE_KINDS = {
+    "РеализацияТоваровУслуг": "shipment",
+    "ПоступлениеТоваровУслуг": "supplier_receipt",
+    "ВозвратТоваровОтПокупателя": "customer_return",
+    "ВозвратТоваровПоставщику": "supplier_return",
 }
 _DELETED_REF = re.compile(r":(\w+)Ссылка>([0-9a-fA-F-]{36})<")
 
@@ -59,16 +59,23 @@ async def _is_paired_deletion(session: AsyncSession, document: dict, cache: dict
         return False
     found = _DELETED_REF.findall(document.get("xml") or "")
     for object_name, ref in found:
-        entity_type = _SAME_UNF_DOCUMENT.get(object_name)
-        if entity_type is None:
+        own = _INVOICE_KINDS.get(object_name)
+        if own is None:
             return False
-        if entity_type not in cache:
-            events = (await session.scalars(select(OneCExchangeEvent).where(
-                OneCExchangeEvent.entity_type == entity_type,
-            ))).all()
-            by_ref, _ = _key_maps(events, entity_type)
-            cache[entity_type] = set(by_ref) | {e.ed_unf_ref for e in events if e.ed_unf_ref}
-        if ref not in cache[entity_type]:
+        # Парное — это ссылка на наш документ другого вида; удаление
+        # документа того вида, что назван в уведомлении, настоящее.
+        for entity_type in _INVOICE_KINDS.values():
+            if entity_type == own:
+                continue
+            if entity_type not in cache:
+                events = (await session.scalars(select(OneCExchangeEvent).where(
+                    OneCExchangeEvent.entity_type == entity_type,
+                ))).all()
+                by_ref, _ = _key_maps(events, entity_type)
+                cache[entity_type] = set(by_ref) | {e.ed_unf_ref for e in events if e.ed_unf_ref}
+            if ref in cache[entity_type]:
+                break
+        else:
             return False
     return bool(found)
 
