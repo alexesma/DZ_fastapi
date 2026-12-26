@@ -8,7 +8,6 @@ from typing import AsyncIterator
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from dz_fastapi.api.auth import router as auth_router
@@ -55,6 +54,7 @@ from dz_fastapi.api.settings import router as settings_router
 from dz_fastapi.api.shipment_corrections import router as shipment_corrections_router
 from dz_fastapi.api.telegram_outbox import router as telegram_outbox_router
 from dz_fastapi.api.trips import router as trips_router
+from dz_fastapi.api.uploads import mount_uploads
 from dz_fastapi.api.watchlist import router as watchlist_router
 from dz_fastapi.api.wb import router as wb_router
 from dz_fastapi.api.webchat import router as webchat_router
@@ -189,11 +189,7 @@ async def health():
 
 uploads_dir = os.path.abspath(get_upload_dir())
 
-app.mount(
-    "/uploads",
-    StaticFiles(directory=uploads_dir),
-    name="uploads",
-)
+mount_uploads(app, uploads_dir)
 # CORS настройка!
 app.add_middleware(
     CORSMiddleware,
