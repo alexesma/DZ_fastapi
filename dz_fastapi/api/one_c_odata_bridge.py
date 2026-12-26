@@ -68,6 +68,13 @@ from dz_fastapi.services.one_c_odata_revision import (
     revision_jobs,
 )
 from dz_fastapi.services.one_c_odata_write import apply_write_result, write_jobs
+from dz_fastapi.services.one_c_opening_debts import (
+    apply_debt_result,
+    debt_jobs,
+    debts,
+    save_debts,
+    send_debts,
+)
 from dz_fastapi.services.one_c_prices import (
     apply_price_result,
     latest_export,
@@ -81,6 +88,12 @@ from dz_fastapi.services.one_c_reconciliation import (
     render_act,
     request_act,
     serialize_act,
+)
+from dz_fastapi.services.one_c_vat_invoices import (
+    apply_vat_invoice_result,
+    set_vat_invoices_since,
+    vat_invoice_jobs,
+    vat_invoice_overview,
 )
 from dz_fastapi.services.receipt_expenses import (
     add_expense,
@@ -562,6 +575,118 @@ async def create_expense(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.commit()
     return serialize_expense(row)
+
+
+class VatInvoiceResult(BaseModel):
+    kind: Literal["shipment", "supplier_receipt"]
+    source_id: int
+    event_id: int
+    status: Literal["done", "skipped", "removed", "error"]
+    number: str | None = Field(default=None, max_length=32)
+    date: str | None = Field(default=None, max_length=32)
+    error: str | None = Field(default=None, max_length=2000)
+
+
+@router.get("/vat-invoice-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_vat_invoice_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await vat_invoice_jobs(session)}
+
+
+@router.post("/vat-invoice-result", dependencies=[Depends(require_bridge_token)])
+async def receive_vat_invoice_result(
+    body: VatInvoiceResult, session: AsyncSession = Depends(get_session),
+):
+    await apply_vat_invoice_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+class VatInvoiceSettings(BaseModel):
+    since: date | None = None
+
+
+@router.get("/vat-invoices")
+async def get_vat_invoices(
+    session: AsyncSession = Depends(get_session), _: User = Depends(require_admin),
+):
+    return await vat_invoice_overview(session)
+
+
+@router.put("/vat-invoices")
+async def put_vat_invoices(
+    body: VatInvoiceSettings, session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    try:
+        await set_vat_invoices_since(session, body.since)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return await vat_invoice_overview(session)
+
+
+class OpeningDebtRow(BaseModel):
+    inn: str = Field(pattern=r"^(\d{10}|\d{12})$")
+    name: str = Field(default="", max_length=100)
+    kind: Literal["customer_debt", "customer_advance", "supplier_debt", "supplier_advance"]
+    amount: Decimal = Field(gt=0, lt=1000000000)
+
+
+class OpeningDebts(BaseModel):
+    on_date: date
+    rows: list[OpeningDebtRow] = Field(max_length=2000)
+
+
+class OpeningDebtResult(BaseModel):
+    id: int
+    number: str | None = Field(default=None, max_length=32)
+    error: str | None = Field(default=None, max_length=20000)
+
+
+@router.get("/opening-debt-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_opening_debt_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await debt_jobs(session)}
+
+
+@router.post("/opening-debt-result", dependencies=[Depends(require_bridge_token)])
+async def receive_opening_debt_result(
+    body: OpeningDebtResult, session: AsyncSession = Depends(get_session),
+):
+    await apply_debt_result(session, body.model_dump(mode="json"))
+    await session.commit()
+    return {"complete": True}
+
+
+@router.get("/opening-debts")
+async def get_opening_debts(
+    session: AsyncSession = Depends(get_session), _: User = Depends(require_admin),
+):
+    return await debts(session)
+
+
+@router.put("/opening-debts")
+async def put_opening_debts(
+    body: OpeningDebts, session: AsyncSession = Depends(get_session),
+    _: User = Depends(require_admin),
+):
+    try:
+        result = await save_debts(session, body.on_date, [row.model_dump() for row in body.rows])
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return result
+
+
+@router.post("/opening-debts/send")
+async def post_opening_debts(
+    session: AsyncSession = Depends(get_session), _: User = Depends(require_admin),
+):
+    try:
+        result = await send_debts(session)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return result
 
 
 class PriceResult(BaseModel):
