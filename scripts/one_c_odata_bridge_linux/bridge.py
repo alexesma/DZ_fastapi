@@ -169,7 +169,9 @@ class Bridge:
         row = self.document(collection, ref)
         if row is None:
             self.send(collection, {**body, "Ref_Key": ref,
-                                   "Date": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                                   # the container clock is UTC, UNF keeps Moscow time
+                                   "Date": time.strftime("%Y-%m-%dT%H:%M:%S",
+                                                         time.gmtime(time.time() + 10800))})
         else:
             self.send(f"{collection}(guid'{ref}')", body, method="PATCH")
         self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
