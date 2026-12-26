@@ -23,6 +23,7 @@ from dz_fastapi.services.one_c_document_map import current_unf_answer
 from dz_fastapi.services.one_c_enterprise_data_apply import _apply_source_result, _parse_date
 from dz_fastapi.services.one_c_enterprise_data_export import event_document_ref
 from dz_fastapi.services.one_c_enterprise_dispatch import lock_enterprise_dispatch
+from dz_fastapi.services.one_c_finance import finance_jobs, finance_report, store_finance
 from dz_fastapi.services.one_c_inbound_documents import (
     auto_import_enabled,
     import_ready_documents,
@@ -397,6 +398,45 @@ class InboundPage(BaseModel):
     scan: UUID
     offset: int = Field(ge=0)
     rows: list[InboundRow] = Field(max_length=INBOUND_PAGE_SIZE)
+
+
+class FinanceRow(BaseModel):
+    ref: UUID
+    name: str = Field(max_length=500)
+    customer_debt: Decimal = Decimal("0")
+    customer_advance: Decimal = Decimal("0")
+    supplier_debt: Decimal = Decimal("0")
+    supplier_advance: Decimal = Decimal("0")
+    sales: Decimal = Decimal("0")
+    cost: Decimal = Decimal("0")
+    paid_in: Decimal = Decimal("0")
+    paid_out: Decimal = Decimal("0")
+
+
+class FinancePage(BaseModel):
+    month_start: str = Field(max_length=32)
+    rows: list[FinanceRow] = Field(max_length=5000)
+
+
+@router.get("/finance-jobs", dependencies=[Depends(require_bridge_token)])
+async def get_finance_jobs(session: AsyncSession = Depends(get_session)):
+    return {"items": await finance_jobs(session)}
+
+
+@router.post("/finance-page", dependencies=[Depends(require_bridge_token)])
+async def receive_finance_page(body: FinancePage, session: AsyncSession = Depends(get_session)):
+    await store_finance(
+        session, body.month_start, [row.model_dump(mode="json") for row in body.rows]
+    )
+    await session.commit()
+    return {"complete": True}
+
+
+@router.get("/finance")
+async def get_finance(
+    session: AsyncSession = Depends(get_session), _: User = Depends(require_admin),
+):
+    return await finance_report(session)
 
 
 @router.get("/inbound-jobs", dependencies=[Depends(require_bridge_token)])

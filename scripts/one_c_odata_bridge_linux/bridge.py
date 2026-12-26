@@ -550,6 +550,52 @@ class Bridge:
                         "scan": job["scan"] or str(uuid4()), "offset": job["offset"],
                         "rows": normalized})
 
+    def everything(self, collection, params=None):
+        rows = []
+        while True:
+            page = self.odata(collection, {**(params or {}), "$top": 1000, "$skip": len(rows)})
+            rows.extend(page)
+            if len(page) < 1000:
+                return rows
+
+    def finance_page(self, job):
+        """Debts, this month's sales and payments of every counterparty."""
+        start = f"datetime'{job['month_start']}'"
+        totals = {}
+
+        def add(ref, key, value):
+            if ref and ref != str(UUID(int=0)) and value:
+                row = totals.setdefault(ref, {})
+                row[key] = row.get(key, 0) + value
+
+        for register, side in (("РасчетыСПокупателями", "customer"),
+                               ("РасчетыСПоставщиками", "supplier")):
+            for row in self.everything(f"AccumulationRegister_{register}/Balance"):
+                kind = "advance" if row["ТипРасчетов"] == "Аванс" else "debt"
+                amount = row["СуммаBalance"]
+                add(row["Контрагент_Key"], f"{side}_{kind}",
+                    abs(amount) if kind == "advance" else amount)
+        sales = self.everything(
+            f"AccumulationRegister_Продажи/Turnovers(StartPeriod={start},"
+            "Dimensions='Контрагент')")
+        for row in sales:
+            add(row["Контрагент_Key"], "sales", row["СуммаTurnover"])
+            add(row["Контрагент_Key"], "cost", row["СебестоимостьTurnover"])
+        for collection, key in (("Document_ПоступлениеНаСчет", "paid_in"),
+                                ("Document_ПоступлениеВКассу", "paid_in"),
+                                ("Document_РасходСоСчета", "paid_out"),
+                                ("Document_РасходИзКассы", "paid_out")):
+            for row in self.everything(collection, {
+                    "$filter": f"Posted eq true and Date ge {start}", "$orderby": "Ref_Key"}):
+                add(row.get("Контрагент_Key"), key, row.get("СуммаДокумента") or 0)
+        rows = []
+        for ref, values in totals.items():
+            card = self.document("Catalog_Контрагенты", ref)
+            rows.append({"ref": ref, "name": (card or {}).get("Description") or ref,
+                         **{key: round(value, 2) for key, value in values.items()}})
+        return self.api("finance-page",
+                        body={"month_start": job["month_start"], "rows": rows})
+
     def inbound_page(self, job):
         collection = job["collection"]
         if collection not in COLLECTIONS:
@@ -677,10 +723,17 @@ class Bridge:
             progress = False
             for endpoint, handler in (("catalog-jobs", self.catalog_page),
                                       ("inbound-jobs", self.inbound_page),
-                                      ("balance-jobs", self.balance_page)):
+                                      ("balance-jobs", self.balance_page),
+                                      ("finance-jobs", self.finance_page)):
                 if time.monotonic() >= deadline:
                     break
-                for job in self.api(endpoint)["items"]:
+                try:
+                    queued = self.api(endpoint)["items"]
+                except HTTPError as exc:
+                    if exc.code != 404:  # the application is not updated yet
+                        raise
+                    continue
+                for job in queued:
                     self.deliver()
                     if time.monotonic() >= deadline:
                         break

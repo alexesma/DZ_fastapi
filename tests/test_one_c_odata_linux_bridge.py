@@ -299,3 +299,27 @@ def test_queued_documents_go_ahead_of_background_work(bridge):
     bridge.deliver()
 
     bridge.write_documents.assert_called_once()
+
+
+def test_finance_page_sums_debts_sales_and_payments(bridge):
+    ref = str(uuid4())
+
+    def odata(collection, params=None):
+        if "РасчетыСПокупателями" in collection:
+            return [{"Контрагент_Key": ref, "ТипРасчетов": "Долг", "СуммаBalance": 100},
+                    {"Контрагент_Key": ref, "ТипРасчетов": "Аванс", "СуммаBalance": -30}]
+        if "Продажи" in collection:
+            return [{"Контрагент_Key": ref, "СуммаTurnover": 200, "СебестоимостьTurnover": 150}]
+        if collection == "Document_ПоступлениеНаСчет":
+            return [{"Контрагент_Key": ref, "СуммаДокумента": 40}]
+        return []
+
+    bridge.odata = odata
+    bridge.document = lambda *_: {"Description": "Клиент"}
+    bridge.api = Mock(return_value={})
+    bridge.finance_page({"month_start": "2026-12-01T00:00:00"})
+
+    assert bridge.api.call_args.kwargs["body"]["rows"] == [{
+        "ref": ref, "name": "Клиент", "customer_debt": 100, "customer_advance": 30,
+        "sales": 200, "cost": 150, "paid_in": 40,
+    }]

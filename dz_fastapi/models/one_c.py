@@ -227,6 +227,16 @@ class OneCExchangeBatchItem(Base):
     )
 
 
+class OneCFinanceSnapshot(Base):
+    """Последние расчёты и продажи из УНФ для показа на странице обмена."""
+
+    __tablename__ = "onecfinancesnapshot"
+
+    kind = Column(String(32), nullable=False, unique=True)
+    data = Column(JSON, nullable=False, default=dict)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
+
+
 class OneCODataCatalogState(Base):
     """The last complete catalogue scan remains usable during a new scan."""
 
