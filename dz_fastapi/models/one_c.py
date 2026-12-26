@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy import JSON, Boolean, Column, DateTime
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy import ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 
 from dz_fastapi.core.db import Base
@@ -225,6 +225,24 @@ class OneCExchangeBatchItem(Base):
     __table_args__ = (
         UniqueConstraint("batch_id", "event_id", name="uq_onec_exchange_batch_event"),
     )
+
+
+class OneCInvoice(Base):
+    """Счёт на оплату в УНФ по заказу клиента из программы."""
+
+    __tablename__ = "onecinvoice"
+
+    customer_order_id = Column(
+        Integer, ForeignKey("customerorder.id", ondelete="CASCADE"),
+        nullable=False, unique=True,
+    )
+    status = Column(String(12), nullable=False, default="pending")
+    ref = Column(String(36), nullable=False)
+    number = Column(String(32), nullable=True)
+    date = Column(String(32), nullable=True)
+    amount = Column(Numeric(14, 2), nullable=True)
+    error = Column(String(500), nullable=True)
+    requested_at = Column(DateTime(timezone=True), nullable=False, default=now_moscow)
 
 
 class OneCFinanceSnapshot(Base):

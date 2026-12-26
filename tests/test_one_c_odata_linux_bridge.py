@@ -323,3 +323,13 @@ def test_finance_page_sums_debts_sales_and_payments(bridge):
         "ref": ref, "name": "Клиент", "customer_debt": 100, "customer_advance": 30,
         "sales": 200, "cost": 150, "paid_in": 40,
     }]
+
+
+def test_invoice_repeats_the_buyer_order(bridge):
+    order = {"Ref_Key": "order", "Контрагент_Key": "partner", "СуммаДокумента": 80,
+             "Запасы": [{"Номенклатура": "card", "Количество": 1, "Цена": 80}]}
+    body = bridge.invoice_body(order, {"comment": "Заказ 1"})
+    assert body["ДокументОснование"] == "order" and body["Контрагент_Key"] == "partner"
+    assert body["Запасы"] == [
+        {"Номенклатура_Key": "card", "Количество": 1, "Цена": 80, "LineNumber": "1"}
+    ]

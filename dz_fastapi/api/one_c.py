@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from dz_fastapi.api.deps import require_admin
+from dz_fastapi.api.deps import get_current_user, require_admin
 from dz_fastapi.api.one_c_odata_bridge import router as odata_bridge_router
 from dz_fastapi.core.config import settings
 from dz_fastapi.core.db import get_session
@@ -95,6 +95,8 @@ from dz_fastapi.services.one_c_exchange import (
     reset_shipments_sync_status,
 )
 from dz_fastapi.services.one_c_exchange_cadence import exchange_cadence
+from dz_fastapi.services.one_c_invoices import invoice_for, request_invoice
+from dz_fastapi.services.one_c_invoices import serialize as serialize_invoice
 from dz_fastapi.services.one_c_mapping_check import (
     check_payload,
     check_purchase_cost,
@@ -1616,3 +1618,26 @@ async def sales_history_import(
             status_code=400,
             detail=f"Не удалось разобрать файл: {exc}",
         ) from exc
+
+
+@router.get("/invoices/{order_id}", summary="Счёт на оплату по заказу клиента")
+async def get_order_invoice(
+    order_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+):
+    return serialize_invoice(await invoice_for(session, order_id))
+
+
+@router.post("/invoices/{order_id}", summary="Выставить счёт на оплату в 1С")
+async def create_order_invoice(
+    order_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: User = Depends(get_current_user),
+):
+    try:
+        invoice = await request_invoice(session, order_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await session.commit()
+    return serialize_invoice(invoice)

@@ -148,6 +148,57 @@ class Bridge:
                      job.get("kind", "shipment"), result.get("number"),
                      result.get("posted", False))
 
+    def invoices(self):
+        """Create or update the invoices managers asked for."""
+        for job in self.api("invoice-jobs")["items"]:
+            try:
+                result = self.invoice(job)
+            except HTTPError as exc:
+                result = {"error": "1С отклонила счёт: " + odata_error(exc)}
+            except ValueError as exc:
+                result = {"error": str(exc)}
+            self.api("invoice-result", body={"order_id": job["order_id"], **result})
+            LOG.info("Invoice for order %s: number=%s", job["order_id"], result.get("number"))
+
+    def invoice(self, job):
+        order = self.document("Document_ЗаказПокупателя", job["order_ref"])
+        if order is None or order["DeletionMark"]:
+            raise ValueError("Заказ не найден в 1С")
+        collection, ref = "Document_СчетНаОплату", str(UUID(job["ref"]))
+        body = self.invoice_body(order, job)
+        row = self.document(collection, ref)
+        if row is None:
+            self.send(collection, {**body, "Ref_Key": ref,
+                                   "Date": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        else:
+            self.send(f"{collection}(guid'{ref}')", body, method="PATCH")
+        self.send(f"{collection}(guid'{ref}')/Post?PostingModeOperational=false")
+        row = self.document(collection, ref)
+        return {"number": row["Number"], "date": row["Date"], "amount": row["СуммаДокумента"]}
+
+    @staticmethod
+    def invoice_body(order, job):
+        """An invoice repeats the goods of the buyer order it is based on."""
+        lines = []
+        for number, line in enumerate(order.get("Запасы") or [], start=1):
+            copied = {key: line[key] for key in (
+                "Характеристика_Key", "Количество", "ЕдиницаИзмерения",
+                "ЕдиницаИзмерения_Type", "Цена", "Сумма", "СтавкаНДС_Key", "СуммаНДС",
+                "Всего", "ПроцентСкидкиНаценки", "СуммаСкидкиНаценки",
+            ) if key in line}
+            copied["Номенклатура_Key"] = line.get("Номенклатура_Key") or line["Номенклатура"]
+            lines.append({**copied, "LineNumber": str(number)})
+        if not lines:
+            raise ValueError("В заказе 1С нет строк для счёта")
+        header = {key: order[key] for key in (
+            "Организация_Key", "Контрагент_Key", "Договор_Key", "ВалютаДокумента_Key",
+            "Кратность", "Курс", "НалогообложениеНДС", "СуммаВключаетНДС",
+            "СуммаДокумента", "ВидЦен_Key", "ТипДенежныхСредств",
+        ) if key in order}
+        return {**header, "Комментарий": job["comment"], "Запасы": lines,
+                "ДокументОснование": order["Ref_Key"],
+                "ДокументОснование_Type": "StandardODATA.Document_ЗаказПокупателя"}
+
     def deliver(self):
         """A person waits for queued documents: they go ahead of background work."""
         if time.monotonic() - self.delivered_at < DELIVERY_INTERVAL:
@@ -155,6 +206,7 @@ class Bridge:
         try:
             self.write_documents()
             self.revise_documents()
+            self.invoices()
         except (HTTPError, URLError, TimeoutError, ConnectionError, ValueError, KeyError) as exc:
             LOG.warning("Delivery deferred: %s %s", type(exc).__name__,
                         getattr(exc, "code", ""))
