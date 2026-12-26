@@ -540,6 +540,10 @@ async def _build_current_payload(
         if event.event_type == EVENT_CANCELLED:
             return event.payload
         order = await session.get(CustomerOrder, event.entity_id)
+        if (order is not None and order.deleted_at is not None
+                and event.ed_sent_at is None and event.ed_unf_ref is None):
+            # Удалён раньше, чем ушёл в УНФ, — отправлять нечего.
+            raise FullyRejectedOrder("Заказ клиента удалён до первой отправки в УНФ")
         if order is None or order.deleted_at is not None or order.status not in {
             CUSTOMER_ORDER_STATUS.PROCESSED,
             CUSTOMER_ORDER_STATUS.SENT,

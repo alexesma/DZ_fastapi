@@ -286,6 +286,9 @@ async def _apply_source_result(
     """
     deleted = bool(document.get("deleted"))
     posted = False if deleted else document.get("posted")
+    if posted is None:
+        # Ответ без признака проведения не отменяет прежнее подтверждение.
+        posted = event.ed_unf_posted
     expected_posted = event.event_type == "posted"
     synced = posted is expected_posted if posted is not None else False
     source_error: str | None = None
