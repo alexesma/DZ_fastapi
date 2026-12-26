@@ -13,6 +13,7 @@ from dz_fastapi.models.wb import WbCard, WbOrder, WbSettings
 from dz_fastapi.services import wb_batch, wb_market
 from dz_fastapi.services.diadoc_shipment_import import load_brand_index
 from dz_fastapi.services.marketplace_orders import build_stock_order
+from dz_fastapi.services.marketplace_shipped import ship_wb
 from dz_fastapi.services.ozon_offers import match_offer
 
 logger = logging.getLogger("dz_fastapi")
@@ -173,6 +174,7 @@ async def sync_orders(session, days: int = 14) -> dict:
             )
             failed += 1
     await wb_batch.post_accepted(session)
+    await ship_wb(session)
     row.synced_at = now_moscow()
     row.sync_error = None
     await session.commit()

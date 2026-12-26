@@ -109,6 +109,15 @@ async def sync_ozon_orders_task(app: FastAPI) -> None:
             continue
         except (OzonError, TimeoutError, SQLAlchemyError) as exc:
             logger.warning("Ozon automatic sync %s failed (%s)", dataset, type(exc).__name__)
+    try:
+        from dz_fastapi.services.marketplace_shipped import ship_ozon
+
+        async with app.state.session_factory() as session:
+            shipped = await ship_ozon(session)
+            if shipped:
+                logger.info("Ozon: written off %s orders shipped from the cabinet", shipped)
+    except (ValueError, LookupError, SQLAlchemyError):
+        logger.exception("Ozon: shipped orders were not written off")
 
 
 async def sync_ozon_finance_task(app) -> None:

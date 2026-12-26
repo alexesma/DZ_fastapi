@@ -128,6 +128,7 @@ from dz_fastapi.services.inventory_stock import (
     dispatch_stock_order,
     sync_posted_cross_docking_assemblies,
 )
+from dz_fastapi.services.marketplace_shipped import marketplace_states
 from dz_fastapi.services.marking_receipt_check import (
     check_receipt_marking,
     check_receipts_marking_local,
@@ -1083,7 +1084,9 @@ async def list_customer_order_summary_page(
             session, order_ids=[row.id for row in summaries], limit=len(summaries),
         )
         by_id = {row["id"]: row for row in assembly}
+        states = await marketplace_states(session, [row.id for row in summaries])
         for summary in summaries:
+            summary.marketplace_state = states.get(summary.id)
             progress = by_id.get(summary.id)
             if progress:
                 summary.fulfillment = progress["counts"]

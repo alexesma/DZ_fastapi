@@ -483,6 +483,7 @@ class CustomerOrderSummaryResponse(BaseModel):
     matching_items: List[dict] = Field(default_factory=list)
     fulfillment: dict = Field(default_factory=dict)
     next_actions: List[str] = Field(default_factory=list)
+    marketplace_state: Optional[dict] = None
 
     model_config = ConfigDict(from_attributes=True)
 

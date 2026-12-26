@@ -263,3 +263,43 @@ async def test_batch_print_posts_realization_and_not_found(
     document = await test_session.get(ShipmentDocument, result["document_id"])
     await test_session.refresh(document)
     assert document.status == ShipmentDocumentStatus.POSTED
+
+
+async def test_order_shipped_from_market_cabinet_is_written_off(
+    async_client, market, test_session, created_customers, created_autopart, created_storage,
+):
+    _, orders = market
+    warehouse = Warehouse(name="Yandex")
+    test_session.add(warehouse)
+    await test_session.flush()
+    created_storage.warehouse_id = warehouse.id
+    test_session.add(StockByLocation(
+        autopart_id=created_autopart.id, storage_location_id=created_storage.id, quantity=3,
+    ))
+    await test_session.commit()
+    part_id, customer_id, warehouse_id = created_autopart.id, created_customers[0].id, warehouse.id
+    orders.append({**ORDER, "orderId": 556})
+    await async_client.put("/yandex/key", json={"key": "ACMA:secret-token"})
+    await async_client.put("/yandex/settings", json={
+        "customer_id": customer_id, "warehouse_id": warehouse_id,
+    })
+    await async_client.put("/yandex/offers", json={"offer_id": "YA-1", "autopart_id": part_id})
+    assert (await async_client.post("/yandex/sync")).json()["created"] == 2
+
+    # оба отправлены из кабинета, а остатка хватает только на один
+    orders[:] = [
+        {**order, "status": "DELIVERY", "substatus": None} for order in orders
+    ]
+    for _ in range(2):
+        assert (await async_client.post("/yandex/sync")).status_code == 200
+        test_session.expire_all()
+        document = (await test_session.scalars(select(ShipmentDocument))).one()
+        assert document.status == ShipmentDocumentStatus.POSTED
+        stock = (await test_session.scalars(select(StockByLocation.quantity))).all()
+        assert sum(stock) == 1
+
+    page = (await async_client.get(
+        "/customer-orders/summary-page", params={"customer_group": "ozon"}
+    )).json()
+    labels = {row["order_number"]: row["marketplace_state"]["label"] for row in page["items"]}
+    assert labels == {"555": "Отправлен", "556": "Отправлен · не списан"}

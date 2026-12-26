@@ -17,6 +17,7 @@ from dz_fastapi.models.yandex import YandexOrder, YandexSettings
 from dz_fastapi.services import yandex_batch, yandex_market
 from dz_fastapi.services.diadoc_shipment_import import load_brand_index
 from dz_fastapi.services.marketplace_orders import build_stock_order
+from dz_fastapi.services.marketplace_shipped import ship_yandex
 from dz_fastapi.services.ozon_offers import match_offer
 
 logger = logging.getLogger("dz_fastapi")
@@ -131,6 +132,7 @@ async def sync_orders(session, days: int = 14) -> dict:
             )
             failed += 1
     await yandex_batch.post_accepted(session)
+    await ship_yandex(session)
     row.synced_at = now_moscow()
     row.sync_error = None
     await session.commit()
