@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dz_fastapi.core.time import now_moscow
@@ -114,8 +114,18 @@ async def control_summary(session: AsyncSession) -> dict[str, Any]:
         OneCExchangeEvent.ed_sent_at < now - CONFIRM_GRACE,
     )
     problem = and_(*active, or_(OneCExchangeEvent.ed_last_error.is_not(None), stuck))
+    # Уже проведённые документы, поставленные в очередь на сверку с нашими:
+    # в пути они не находятся.
+    rechecking = and_(
+        *active,
+        OneCExchangeEvent.ed_last_error.is_(None),
+        OneCExchangeEvent.ed_message_no.is_(None),
+        OneCExchangeEvent.ed_unf_ref.is_not(None),
+        OneCExchangeEvent.ed_unf_posted.is_(True),
+    )
     waiting = and_(
         *active,
+        not_(func.coalesce(rechecking, False)),
         OneCExchangeEvent.ed_last_error.is_(None),
         or_(
             OneCExchangeEvent.ed_message_no.is_(None),
@@ -152,11 +162,12 @@ async def control_summary(session: AsyncSession) -> dict[str, Any]:
         "counts": {
             "problems": await count(problem),
             "waiting": await count(waiting),
-            # по дате отправки: сверка обновляет ответ УНФ и у старых документов
+            "rechecking": await count(rechecking),
+            # по дате документа у нас: сверка меняет даты отправки у старых
             "done_today": await count(
                 *scope,
                 OneCExchangeEvent.ed_unf_posted.is_(True),
-                OneCExchangeEvent.ed_sent_at
+                OneCExchangeEvent.created_at
                 >= now.replace(hour=0, minute=0, second=0, microsecond=0),
             ),
             "excluded": await count(*scope, OneCExchangeEvent.ed_excluded_at.is_not(None)),
