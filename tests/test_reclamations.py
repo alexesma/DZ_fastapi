@@ -811,6 +811,19 @@ def test_oem_candidate_text_ignores_inline_image_content_ids():
     assert "01DD20D543820420" not in cleaned.upper().replace(".", "")
 
 
+def test_classify_reclamation_service_email_skips_supplier_notices():
+    for sender, subject in (
+        ("opt@stparts.ru", "График работы STParts.ru  в период 30.12. - 11.01.2027"),
+        ("opt@stparts.ru", "Просрочка поставки АВТОПАРТС для покупателя ООО"),
+        ("business@360.yandex.ru", "Есть что отметить в Телемосте"),
+    ):
+        assert classify_reclamation_service_email(sender=sender, subject=subject, body="")
+    for subject in ("Выявлена недопоставка товара", "Регламент возврата по заявке 5"):
+        assert classify_reclamation_service_email(
+            sender="opt@stparts.ru", subject=subject, body=""
+        ) is None
+
+
 def test_classify_reclamation_service_email_is_conservative():
     assert classify_reclamation_service_email(
         sender="opt@stparts.ru",

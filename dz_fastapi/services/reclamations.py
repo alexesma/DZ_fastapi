@@ -800,6 +800,22 @@ def _plain_oem_candidate_text(text: str) -> str:
     return plain_text
 
 
+# Темы писем, которые клиенты шлют на ящик возвратов, но рекламациями не являются.
+# Только явные формулировки: сомнительное письмо лучше оставить человеку.
+_NOT_A_CLAIM_SUBJECTS = (
+    ("schedule", r"график работы|схема заезда|пропуска на въезд|переезд склада"),
+    ("delivery_delay", r"просрочк[аиу] поставки|задержка доставки|ответа на просрочку"
+                       r"|просрочка просрочки"),
+    ("order_refusal", r"запрос на отмену резерва|обнаружен отказ по позиции"
+                      r"|статистика отказов"),
+    ("supplier_notice", r"запрос на исключение из трансляции|информируем вас по киз"
+                        r"|закон о защите прав потребителей|важная информация от"
+                        r"|срочное оповещение о правилах|изменение формата работы"
+                        r"|смене юр\.? ?адреса|обновление информации в реестре"),
+)
+_MARKETING_SENDERS = ("@360.yandex.ru",)
+
+
 def classify_reclamation_service_email(
     *,
     sender: str,
@@ -827,6 +843,12 @@ def classify_reclamation_service_email(
         )
     ):
         return "reconciliation_statement"
+
+    if sender_text.endswith(_MARKETING_SENDERS):
+        return "marketing"
+    for kind, pattern in _NOT_A_CLAIM_SUBJECTS:
+        if re.search(pattern, subject_text):
+            return kind
 
     return None
 
@@ -1350,18 +1372,26 @@ async def recognize_reclamation_items(
             reclamation.email_body or "",
         )
         first_item = structured_items[0]
-        reclamation.stated_document_number = fields.get("document_number")
-        document_date = fields.get("document_date")
-        reclamation.stated_document_date = (
-            date.fromisoformat(document_date) if document_date else None
+        # Номер и дата из вложения надёжнее текста письма; известное не стираем.
+        attachment_document = next(
+            (item for item in attachment_extractions if item.get("document_number")), {}
         )
+        reclamation.stated_document_number = (
+            attachment_document.get("document_number")
+            or fields.get("document_number")
+            or reclamation.stated_document_number
+        )
+        document_date = attachment_document.get("document_date") or fields.get("document_date")
+        if document_date:
+            reclamation.stated_document_date = date.fromisoformat(str(document_date))
         preferred_reason = attachment_reason or str(
             first_item.get("reason") or ""
         ).strip()
-        reclamation.stated_reason = preferred_reason or None
+        reclamation.stated_reason = preferred_reason or reclamation.stated_reason
         reclamation.reclamation_type = (
             classify_reclamation_type(preferred_reason)
             or fields.get("reclamation_type")
+            or reclamation.reclamation_type
         )
         extracted_data = dict(reclamation.extracted_data or {})
         extracted_key = (
@@ -1592,6 +1622,109 @@ async def _resolve_customer_from_orders(
     if len(item_customer_ids) == 1:
         return int(next(iter(item_customer_ids)))
     return None
+
+
+async def _customer_named_in_text(
+    session: AsyncSession, *, customer_ids: list[int], text: str
+) -> Optional[int]:
+    """Один адрес на несколько юрлиц: ищет в письме «ООО "Название"»."""
+    rows = (
+        await session.execute(
+            select(Customer.id, Customer.name).where(Customer.id.in_(customer_ids))
+        )
+    ).all()
+    haystack = _plain_email_text(text or "").casefold()
+    found = set()
+    for row in rows:
+        name = re.sub(r"\(.*?\)|^\s*(ооо|ао|ип)\s+", "", str(row.name or "").casefold())
+        name = name.strip(' "«»')
+        # Без формы юрлица или кавычек название может оказаться названием детали.
+        if name and re.search(
+            rf'(?:\b(?:ооо|ао|ип)\s*["«“]?|["«“])\s*{re.escape(name)}(?!\w)', haystack
+        ):
+            found.add(int(row.id))
+    return found.pop() if len(found) == 1 else None
+
+
+async def _auto_check(session: AsyncSession, reclamation_id: int):
+    """Сразу проверяет распознанную рекламацию; сбой не мешает приёму почты."""
+    from dz_fastapi.services.reclamation_check import run_reclamation_check
+
+    try:
+        return await run_reclamation_check(session, reclamation_id=reclamation_id)
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        logger.warning(
+            "Не удалось автоматически проверить рекламацию #%s: %s", reclamation_id, exc
+        )
+        return await session.get(Reclamation, reclamation_id)
+
+
+async def retriage_open_reclamations(
+    session: AsyncSession, *, apply: bool = False
+) -> dict[str, int]:
+    """Разбирает накопившиеся письма новыми правилами: клиент и проверка."""
+    ids = (
+        await session.execute(
+            select(Reclamation.id).where(
+                Reclamation.status.in_(
+                    [RECLAMATION_STATUS.NEW, RECLAMATION_STATUS.RECOGNIZED]
+                )
+            ).order_by(Reclamation.id)
+        )
+    ).scalars().all()
+    result = {"seen": len(ids), "not_claim": 0, "customer_found": 0, "checked": 0}
+    for reclamation_id in ids:
+        rec = (
+            await session.execute(
+                select(Reclamation)
+                .where(Reclamation.id == reclamation_id)
+                .options(selectinload(Reclamation.items))
+            )
+        ).scalar_one()
+        service_type = classify_reclamation_service_email(
+            sender=rec.sender_email or "",
+            subject=rec.email_subject or "",
+            body=rec.email_body or "",
+        )
+        if service_type:
+            result["not_claim"] += 1
+            if apply:
+                rec.status = RECLAMATION_STATUS.CLOSED
+                rec.extracted_data = {
+                    **(rec.extracted_data or {}),
+                    "service_mail_type": service_type,
+                    "archived_automatically": True,
+                }
+                await session.commit()
+            continue
+        customer_id = rec.customer_id
+        if customer_id is None:
+            candidates = await resolve_customer_ids_by_email(session, rec.sender_email)
+            customer_id = await _resolve_customer_from_orders(
+                session,
+                customer_ids=candidates,
+                oem_numbers={item.oem_number for item in rec.items},
+                document_number=rec.stated_document_number,
+            )
+            if customer_id is None and len(candidates) > 1:
+                customer_id = await _customer_named_in_text(
+                    session,
+                    customer_ids=candidates,
+                    text=f"{rec.email_subject}\n{rec.email_body}",
+                )
+            if customer_id is None:
+                continue
+            result["customer_found"] += 1
+            if apply:
+                rec.customer_id = customer_id
+                rec.status = RECLAMATION_STATUS.RECOGNIZED
+                await session.commit()
+        if rec.items:
+            result["checked"] += 1
+            if apply:
+                await _auto_check(session, int(reclamation_id))
+    return result
 
 
 def classify_attachment_kind(filename: Optional[str]) -> str:
@@ -1973,6 +2106,12 @@ async def ingest_reclamation_email(
         oem_numbers=customer_match_oems,
         document_number=fields.get("document_number"),
     )
+    if customer_id is None and len(customer_ids) > 1:
+        customer_id = await _customer_named_in_text(
+            session,
+            customer_ids=customer_ids,
+            text=f"{email.subject}\n{body_for_extraction}",
+        )
     attachment_document = next(
         (
             parsed
@@ -2306,6 +2445,8 @@ async def ingest_reclamation_email(
     )
     await session.commit()
     await session.refresh(reclamation)
+    if reclamation.customer_id and candidates:
+        reclamation = await _auto_check(session, int(reclamation.id)) or reclamation
     logger.info(
         "Создана рекламация #%s (клиент=%s, позиций=%s, вложений=%s)",
         reclamation.id,
@@ -3118,6 +3259,9 @@ async def _archive_existing_service_reclamations(
             body=rec.email_body or "",
         )
         if not service_mail_type:
+            continue
+        if (rec.extracted_data or {}).get("archived_automatically"):
+            # Сотрудник вернул письмо в работу — повторно не закрываем.
             continue
         rec.status = RECLAMATION_STATUS.CLOSED
         rec.extracted_data = {
