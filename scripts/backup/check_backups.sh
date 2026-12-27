@@ -33,7 +33,8 @@ recent() { [ -n "$(find "$1" -mmin -1560 2>/dev/null)" ]; }  # младше 26 �
 
 problems=""
 last=$(ls -1t "$ROOT"/data/db-*.dump 2>/dev/null | head -1)
-{ [ -n "$last" ] && recent "$last"; } || problems+="Копия базы не снималась больше суток. "
+# Отправленная в облако копия на сервере не остаётся, это тоже снятая копия.
+{ [ -n "$last" ] && recent "$last"; } || recent "$ROOT/offsite.last" || problems+="Копия базы не снималась больше суток. "
 recent "$ROOT/offsite.last" || problems+="Копия не уходила в облако больше суток. "
 used=$(df --output=pcent "$ROOT" 2>/dev/null | tail -1 | tr -dc 0-9)
 [ "${used:-0}" -lt 90 ] || problems+="Диск сервера заполнен на ${used}%. "

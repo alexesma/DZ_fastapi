@@ -13,6 +13,7 @@ DB_CONTAINER=${DZ_DB_CONTAINER:-dz_db_dev}
 APP_CONTAINERS=${DZ_APP_CONTAINERS:-dz_fastapi dz_scheduler}
 
 die() { echo "$*" >&2; exit 1; }
+trap 'rm -rf "$ROOT/restore"' EXIT  # скачанные из облака копии на диске не оставляем
 in_db() { docker exec -i "$DB_CONTAINER" sh -c "$1"; }
 db_name() { in_db 'printf %s "$POSTGRES_DB"' < /dev/null; }
 sql() { in_db 'psql -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d postgres' <<< "$1"; }

@@ -65,7 +65,14 @@ tar -czf "$DATA/config.tar.gz.part" -C /root/DZ_fastapi infra var/one_c_odata_br
 mv "$DATA/config.tar.gz.part" "$DATA/config.tar.gz"
 echo "$(date -Is) готово: $(du -h "$dump" | cut -f1)"
 
-if ! "$ROOT/offsite_upload.sh"; then
+if "$ROOT/offsite_upload.sh"; then
+    # Диск небольшой: дошедшую до облака копию на сервере не держим.
+    # offsite.last обновляется только после сверки размера в хранилище.
+    if [ "$ROOT/offsite.last" -nt "$dump" ] && grep -q "/$(basename "$dump").enc\$" "$ROOT/offsite.last"; then
+        rm -f "$dump" "$DATA/config.tar.gz"
+        echo "$(date -Is) копия на сервере удалена, она в облаке"
+    fi
+else
     echo "$(date -Is) ОШИБКА: копия не отправлена в облако"
     notify_admins "Резервная копия не отправлена в облако"
 fi
