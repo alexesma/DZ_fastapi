@@ -10,6 +10,7 @@ from dz_fastapi.models.inventory import (
     ShipmentDocumentStatus,
     Warehouse,
 )
+from dz_fastapi.models.ozon import OzonRecord
 from dz_fastapi.models.partner import SupplierReceipt, SupplierReceiptItem
 from dz_fastapi.models.settings import CompanyProfile
 from dz_fastapi.services import finance_ledger as ledger
@@ -62,5 +63,16 @@ async def test_debts_follow_documents_and_adjustment_fixes_balance(
     [row] = await ledger.debts(test_session, ledger.CUSTOMER, main.id)
     assert (row["adjustment"], row["debt"]) == (-350, 250)
 
+    test_session.add(OzonRecord(
+        account_id="1", dataset="cash-flow", external_id="week", status="",
+        payload={
+            "date_from": "2026-10-01T00:00:00Z", "orders_amount": 900,
+            "returns_amount": -100, "commission_amount": "-50",
+            "item_delivery_and_return_amount": "-20", "services_amount": "-10",
+        },
+    ))
+    await test_session.flush()
+
     [month] = (await ledger.profit_by_month(test_session))["months"]
     assert (month["revenue"], month["cost"], month["gross_profit"]) == (1000, 600, 400)
+    assert (month["marketplace_fees"], month["marketplace_sales"]) == (80, 800)

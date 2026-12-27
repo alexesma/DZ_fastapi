@@ -352,7 +352,7 @@ async def profit_by_month(session: AsyncSession, company_id: int | None = None) 
     prices = await _last_purchase_prices(session)
     months: dict[str, dict] = defaultdict(lambda: {
         "revenue": ZERO, "returns": ZERO, "cost": ZERO, "cost_estimated": ZERO,
-        "cost_unknown_revenue": ZERO, "marketplace_fees": ZERO, "expenses": ZERO,
+        "cost_unknown_revenue": ZERO, "marketplace_fees": ZERO, "marketplace_sales": ZERO, "expenses": ZERO,
         "taxes": ZERO, "other_income": ZERO, "unsorted_outgoing": ZERO,
         "by_category": defaultdict(lambda: ZERO),
     })
@@ -427,7 +427,7 @@ async def profit_by_month(session: AsyncSession, company_id: int | None = None) 
             month["unsorted_outgoing"] += money(txn.amount)
 
     for record in (await session.scalars(
-        select(OzonRecord).where(OzonRecord.dataset == "accruals")
+        select(OzonRecord).where(OzonRecord.dataset == "cash-flow")
     )).all():
         company = await session.scalar(
             select(CompanyProfile.id).where(CompanyProfile.ozon_account_id == record.account_id)
@@ -440,7 +440,12 @@ async def profit_by_month(session: AsyncSession, company_id: int | None = None) 
                 "commission_amount", "item_delivery_and_return_amount", "services_amount",
             )), ZERO,
         )
-        months[str(data["date_from"])[:7]]["marketplace_fees"] += fees
+        month = months[str(data["date_from"])[:7]]
+        month["marketplace_fees"] += fees
+        # Для сверки: не все продажи маркетплейса могут быть реализациями у нас
+        month["marketplace_sales"] += (
+            money(data.get("orders_amount")) + money(data.get("returns_amount"))
+        )
 
     result = []
     for key in sorted(months, reverse=True):
