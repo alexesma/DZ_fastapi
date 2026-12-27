@@ -252,7 +252,7 @@ async def create_customer_return_draft_from_reclamation(
     extraction: dict[str, Any],
 ) -> ReturnFromCustomer | None:
     parser = str(extraction.get("parser") or "").strip()
-    if parser not in {"customer_return_upd_xlsx", "torg2_xls"}:
+    if parser not in {"customer_return_upd_xlsx", "torg2_xls", "reclamation_decision"}:
         return None
     source_hash = str(extraction.get("source_sha256") or "").strip() or None
     if source_hash:
@@ -323,7 +323,10 @@ async def create_customer_return_draft_from_reclamation(
         source_file_sha256=source_hash,
         reason=str(extraction.get("reason") or "Возврат товара").strip(),
         notes=(
-            "Черновик создан автоматически из акта ТОРГ-2 клиента."
+            "Черновик создан после согласования рекламации. "
+            "Провести по факту получения товара."
+            if parser == "reclamation_decision"
+            else "Черновик создан автоматически из акта ТОРГ-2 клиента."
             if parser == "torg2_xls"
             else "Черновик создан автоматически из документа возврата клиента."
         ),
@@ -384,6 +387,55 @@ async def create_customer_return_draft_from_reclamation(
     reclamation.return_from_customer_id = draft.id
     session.add(reclamation)
     return await _load_return(session, int(draft.id))
+
+
+async def create_return_draft_after_approval(
+    session: AsyncSession, *, reclamation_id: int
+) -> ReturnFromCustomer | None:
+    """Черновик возврата (и основа УКД) по согласованной рекламации."""
+    reclamation = (
+        await session.execute(
+            select(Reclamation)
+            .where(Reclamation.id == reclamation_id)
+            .options(selectinload(Reclamation.items))
+        )
+    ).scalar_one_or_none()
+    kind = str(getattr(reclamation, "reclamation_type", "") or "")
+    if (
+        reclamation is None
+        or reclamation.return_from_customer_id
+        or not reclamation.customer_id
+        or kind.endswith("shortage")  # при недовозе возвращать нечего
+        or not any(item.oem_number for item in reclamation.items)
+    ):
+        return None
+    prices = {
+        _normalized(row.get("oem_number")): row.get("unit_price")
+        for parsed in (reclamation.extracted_data or {}).get("attachments") or []
+        for row in parsed.get("items") or []
+    }
+    stated = reclamation.stated_document_date
+    return await create_customer_return_draft_from_reclamation(
+        session,
+        reclamation=reclamation,
+        extraction={
+            "parser": "reclamation_decision",
+            "original_document_number": reclamation.stated_document_number,
+            "original_document_date": stated.isoformat() if stated else None,
+            "reason": reclamation.stated_reason,
+            "items": [
+                {
+                    "oem_number": item.oem_number,
+                    "brand_name": item.brand_name,
+                    "autopart_name": item.autopart_name,
+                    "quantity": item.quantity,
+                    "unit_price": prices.get(_normalized(item.oem_number)),
+                }
+                for item in reclamation.items
+                if item.oem_number
+            ],
+        },
+    )
 
 
 async def rematch_customer_return_draft(

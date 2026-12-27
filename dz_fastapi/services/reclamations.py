@@ -1646,6 +1646,41 @@ async def _customer_named_in_text(
     return found.pop() if len(found) == 1 else None
 
 
+async def _supplier_reply_reclamation(
+    session: AsyncSession, *, sender_email: str, subject: str
+) -> Optional[Reclamation]:
+    """Ответ поставщика на наш запрос — это не новая рекламация."""
+    number = re.search(r"рекламации\s*№\s*(\d+)", subject, re.IGNORECASE)
+    if not number or not sender_email:
+        return None
+    is_supplier = await session.scalar(
+        select(Provider.id)
+        .where(func.lower(Provider.return_request_email) == sender_email.lower())
+        .limit(1)
+    )
+    if is_supplier is None:
+        return None
+    return await session.get(Reclamation, int(number.group(1)))
+
+
+async def _auto_ask_supplier(session: AsyncSession, reclamation: Reclamation) -> None:
+    """Новая рекламация по транзитному товару: сразу спрашиваем поставщика."""
+    from dz_fastapi.services.reclamation_replies import enqueue_supplier_request
+
+    result = reclamation.check_result or {}
+    if (
+        result.get("supplier_action_code") != "request_supplier"
+        or reclamation.recommendation != "approve"
+    ):
+        return
+    reclamation_id = int(reclamation.id)
+    try:
+        await enqueue_supplier_request(session, reclamation_id=reclamation_id)
+    except ValueError as exc:  # нет адреса поставщика — решит сотрудник
+        await session.rollback()
+        logger.info("Запрос поставщику по #%s не отправлен: %s", reclamation_id, exc)
+
+
 async def _auto_check(session: AsyncSession, reclamation_id: int):
     """Сразу проверяет распознанную рекламацию; сбой не мешает приёму почты."""
     from dz_fastapi.services.reclamation_check import run_reclamation_check
@@ -2076,6 +2111,18 @@ async def ingest_reclamation_email(
         )
         return None
 
+    supplier_thread = await _supplier_reply_reclamation(
+        session, sender_email=sender, subject=email.subject or ""
+    )
+    if supplier_thread is not None:
+        supplier_thread.extracted_data = {
+            **(supplier_thread.extracted_data or {}),
+            "supplier_replied_at": now_moscow().isoformat(),
+        }
+        await _append_thread_message(session, reclamation=supplier_thread, email=email)
+        await session.commit()
+        return None
+
     customer_ids = await resolve_customer_ids_by_email(session, sender)
     attachment_extractions = []
     for attachment in email.attachments or []:
@@ -2447,6 +2494,8 @@ async def ingest_reclamation_email(
     await session.refresh(reclamation)
     if reclamation.customer_id and candidates:
         reclamation = await _auto_check(session, int(reclamation.id)) or reclamation
+        await _auto_ask_supplier(session, reclamation)
+        await session.refresh(reclamation)
     logger.info(
         "Создана рекламация #%s (клиент=%s, позиций=%s, вложений=%s)",
         reclamation.id,

@@ -518,6 +518,112 @@ def parse_torg2_sheet(sheet: Any) -> Optional[dict[str, Any]]:
     }
 
 
+_TABLE_COLUMNS = {
+    "oem_number": ("артикул",),
+    "quantity": ("кол-во", "колво", "количество"),
+    "brand_name": ("марка", "каталог", "бренд"),
+    "autopart_name": ("наименование",),
+    "reason": ("причина", "комментарий"),
+    "document_number": ("№накладной", "номервх.документа"),
+    "document_date": ("датавх.документа",),
+    "line_sum": ("сумма",),
+}
+
+
+def parse_return_table(rows: list[list[Any]]) -> Optional[dict[str, Any]]:
+    """Плоская таблица возврата: заявки Exist и акты передачи RNS."""
+    columns: dict[str, int] = {}
+    items: list[dict[str, Any]] = []
+    numbers: list[str] = []
+    dates: list[date] = []
+    for row in rows:
+        cells = [_clean_text(value) for value in row]
+        if not columns:
+            keys = ["".join(cell.lower().split()) for cell in cells]
+            found = {
+                field: next(index for index, key in enumerate(keys) if key in names)
+                for field, names in _TABLE_COLUMNS.items()
+                if any(key in names for key in keys)
+            }
+            if {"oem_number", "quantity"} <= set(found):
+                columns = found
+            continue
+
+        def cell(field: str) -> str:
+            index = columns.get(field)
+            return cells[index] if index is not None and index < len(cells) else ""
+
+        oem = _normalize_oem(cell("oem_number"))
+        quantity = _number(cell("quantity"))
+        if not oem or not quantity or quantity < 1:
+            break  # таблица закончилась: дальше подписи и примечания
+        reason = cell("reason")
+        total = _number(cell("line_sum"))
+        items.append({
+            "oem_number": oem,
+            "brand_name": cell("brand_name").upper() or None,
+            "autopart_name": cell("autopart_name") or None,
+            "quantity": int(quantity),
+            "reason": reason or None,
+            "line_sum": total,
+            "unit_price": round(total / int(quantity), 2) if total else None,
+        })
+        if cell("document_number"):
+            numbers.append(cell("document_number"))
+        parsed_date = _parse_date(cell("document_date"))
+        if parsed_date:
+            dates.append(parsed_date)
+    if not items:
+        return None
+    reasons = list(dict.fromkeys(item["reason"] for item in items if item["reason"]))
+    return {
+        "parser": "return_table",
+        "document_number": numbers[0] if len(set(numbers)) == 1 else None,
+        "document_date": dates[0].isoformat() if len(set(dates)) == 1 else None,
+        "reason": "; ".join(reasons) or None,
+        "items": items,
+    }
+
+
+def _table_from_attachment(
+    extension: str, payload: bytes
+) -> Optional[dict[str, Any]]:
+    if extension == ".xlsx":
+        workbook = load_workbook(BytesIO(payload), data_only=True, read_only=True)
+        for sheet in workbook.worksheets:
+            rows = [
+                ["" if value is None else value for value in row][:MAX_SHEET_COLS]
+                for row in sheet.iter_rows(max_row=MAX_SHEET_ROWS, values_only=True)
+            ]
+            parsed = parse_return_table(rows)
+            if parsed:
+                return parsed
+        return None
+    workbook = xlrd.open_workbook(file_contents=payload, on_demand=True)
+    for sheet in workbook.sheets():
+        rows = [
+            sheet.row_values(index)[:MAX_SHEET_COLS]
+            for index in range(min(sheet.nrows, MAX_SHEET_ROWS))
+        ]
+        parsed = parse_return_table(rows)
+        if parsed:
+            return parsed
+    return None
+
+
+def _safe_table(
+    filename: Optional[str], extension: str, payload: bytes
+) -> Optional[dict[str, Any]]:
+    try:
+        parsed = _table_from_attachment(extension, payload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to parse return table %s: %s", filename, exc)
+        return None
+    if parsed:
+        parsed["filename"] = filename
+    return parsed
+
+
 def parse_reclamation_attachment(
     filename: Optional[str], payload: bytes
 ) -> Optional[dict[str, Any]]:
@@ -544,7 +650,7 @@ def parse_reclamation_attachment(
                 filename,
                 exc,
             )
-        return None
+        return _safe_table(filename, extension, payload)
     try:
         workbook = xlrd.open_workbook(
             file_contents=payload,
@@ -562,4 +668,4 @@ def parse_reclamation_attachment(
             filename,
             exc,
         )
-    return None
+    return _safe_table(filename, extension, payload)

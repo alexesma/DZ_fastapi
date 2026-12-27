@@ -3960,3 +3960,90 @@ async def test_customer_of_second_company_is_served_by_it(test_session: AsyncSes
     customer.company_profile_id = None
     await test_session.commit()
     assert await event_company_id(test_session, event) is None
+
+
+def test_return_table_reads_exist_and_rns_layouts():
+    from dz_fastapi.services.reclamation_attachment_parser import parse_return_table
+
+    exist = parse_return_table([
+        ["Каталог", "Артикул", "Кол-во", "Сумма", "Номер вх. документа",
+         "Дата вх. документа", "Комментарий"],
+        ["Toyota", "42323-60020", 2.0, 544.0, "6185", "14.12.2026", "Отказ клиента"],
+    ])
+    assert exist["document_number"] == "6185"
+    assert exist["document_date"] == "2026-12-14"
+    assert exist["items"][0]["oem_number"] == "4232360020"
+    assert exist["items"][0]["quantity"] == 2
+    assert exist["items"][0]["unit_price"] == 272.0
+
+    rns = parse_return_table([
+        ["Дата:", "25.12.2026"],
+        ["№\nп/п", "Марка", "Артикул", "Наименование", "Колво", "Причина", "№\nнакладной"],
+        ["1", "DragonZap", "DZS1010370300", "Фонарь", "1", "Отказ клиента", "6195"],
+        ["Возвращаемый товар мною принят.", "", "", "", "", "", ""],
+    ])
+    assert [item["oem_number"] for item in rns["items"]] == ["DZS1010370300"]
+    assert rns["reason"] == "Отказ клиента"
+
+
+@pytest.mark.asyncio
+async def test_bulk_approval_replies_and_drafts_return(test_session: AsyncSession):
+    from sqlalchemy.orm import selectinload
+
+    from dz_fastapi.models.inventory import ReturnDocumentStatus, ReturnFromCustomer
+    from dz_fastapi.models.partner import EmailOutbox
+    from dz_fastapi.services.reclamation_replies import bulk_approve
+
+    customer = Customer(name="Клиент на согласование")
+    test_session.add(customer)
+    await test_session.flush()
+    ready = Reclamation(
+        status=RECLAMATION_STATUS.CHECKED, recommendation="approve",
+        customer_id=customer.id, sender_email="client@example.com",
+        items=[ReclamationItem(oem_number="ABC123", quantity=2)],
+    )
+    manual = Reclamation(
+        status=RECLAMATION_STATUS.CHECKED, recommendation="manual",
+        customer_id=customer.id, sender_email="client@example.com",
+        items=[ReclamationItem(oem_number="ABC124", quantity=1)],
+    )
+    test_session.add_all([ready, manual])
+    await test_session.commit()
+    ids = [ready.id, manual.id]
+
+    result = await bulk_approve(test_session, reclamation_ids=ids, user_id=None)
+
+    assert result["approved"] == [ids[0]]
+    assert [row["id"] for row in result["skipped"]] == [ids[1]]
+    letters = (await test_session.scalars(select(EmailOutbox))).all()
+    assert [letter.to_email for letter in letters] == ["client@example.com"]
+    draft = (
+        await test_session.scalars(
+            select(ReturnFromCustomer).options(selectinload(ReturnFromCustomer.items))
+        )
+    ).one()
+    assert draft.status == ReturnDocumentStatus.CREATED
+    assert [(item.oem_number, item.quantity) for item in draft.items] == [("ABC123", 2)]
+
+
+@pytest.mark.asyncio
+async def test_silent_supplier_is_reminded_twice(test_session: AsyncSession):
+    from dz_fastapi.models.partner import EmailOutbox
+    from dz_fastapi.services.reclamation_replies import (
+        OUTBOX_SOURCE_SUPPLIER,
+        remind_silent_suppliers,
+    )
+
+    claim = Reclamation(status=RECLAMATION_STATUS.WAITING_SUPPLIER)
+    test_session.add(claim)
+    await test_session.flush()
+    old = now_moscow() - timedelta(days=4)
+    test_session.add(EmailOutbox(
+        to_email="supplier@example.com", subject="Запрос", body_text="Позиции",
+        source_type=OUTBOX_SOURCE_SUPPLIER, source_id=claim.id, created_at=old,
+    ))
+    await test_session.commit()
+
+    assert await remind_silent_suppliers(test_session) == 1
+    # Свежее напоминание ещё не повторяем.
+    assert await remind_silent_suppliers(test_session) == 0

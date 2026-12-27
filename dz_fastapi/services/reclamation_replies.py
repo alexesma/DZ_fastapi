@@ -6,7 +6,7 @@
   которые пришли транзитом.
 """
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import select
@@ -337,7 +337,115 @@ async def apply_and_enqueue_customer_reply(
     )
     await session.commit()
     await session.refresh(row)
+    if action == "approved":
+        await _draft_return(session, reclamation_id)
+        await session.refresh(row)
     return row
+
+
+async def _draft_return(session: AsyncSession, reclamation_id: int) -> None:
+    """Черновик возврата после согласования; сбой не отменяет решение."""
+    from dz_fastapi.services.customer_return_ukd import create_return_draft_after_approval
+
+    try:
+        await create_return_draft_after_approval(session, reclamation_id=reclamation_id)
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        logger.warning(
+            "Не создан черновик возврата по рекламации #%s: %s", reclamation_id, exc
+        )
+
+
+async def bulk_approve(
+    session: AsyncSession, *, reclamation_ids: list[int], user_id: Optional[int]
+) -> dict:
+    """Согласует выбранные рекламации, которые программа рекомендует согласовать."""
+    approved: list[int] = []
+    skipped: list[dict] = []
+    for reclamation_id in dict.fromkeys(reclamation_ids):
+        rec = await _load_reclamation(session, reclamation_id)
+        supplier = (rec.check_result or {}).get("supplier_action_code")
+        reason = None
+        if rec.status != RECLAMATION_STATUS.CHECKED or rec.recommendation != "approve":
+            reason = "нет рекомендации «согласовать»"
+        elif supplier == "request_supplier":
+            reason = "сначала нужно согласие поставщика"
+        elif not rec.items:
+            reason = "нет позиций"
+        if reason is None:
+            try:
+                await apply_and_enqueue_customer_reply(
+                    session,
+                    reclamation_id=reclamation_id,
+                    action="approved",
+                    resolution_comment=None,
+                    resolved_by_user_id=user_id,
+                )
+            except ValueError as exc:
+                await session.rollback()
+                reason = str(exc)
+        if reason:
+            skipped.append({"id": reclamation_id, "reason": reason})
+        else:
+            approved.append(reclamation_id)
+    return {"approved": approved, "skipped": skipped}
+
+
+SUPPLIER_REMINDER_DAYS = 3
+SUPPLIER_REMINDERS = 2
+
+
+async def remind_silent_suppliers(session: AsyncSession) -> int:
+    """Напоминает поставщику, не ответившему на запрос о возврате."""
+    rows = (
+        await session.execute(
+            select(Reclamation).where(
+                Reclamation.status == RECLAMATION_STATUS.WAITING_SUPPLIER
+            )
+        )
+    ).scalars().all()
+    account = await get_reclamation_account(session)
+    from_email = getattr(account, "email", None)
+    border = now_moscow() - timedelta(days=SUPPLIER_REMINDER_DAYS)
+    sent = 0
+    for rec in rows:
+        if (rec.extracted_data or {}).get("supplier_replied_at"):
+            continue
+        letters = (
+            await session.execute(
+                select(EmailOutbox)
+                .where(
+                    EmailOutbox.source_type == OUTBOX_SOURCE_SUPPLIER,
+                    EmailOutbox.source_id == rec.id,
+                )
+                .order_by(EmailOutbox.id)
+            )
+        ).scalars().all()
+        by_address: dict[str, list] = {}
+        for letter in letters:
+            by_address.setdefault(letter.to_email, []).append(letter)
+        for address, history in by_address.items():
+            if len(history) > SUPPLIER_REMINDERS or history[-1].created_at > border:
+                continue
+            first = history[0]
+            await enqueue_email(
+                session,
+                to_email=address,
+                from_email=from_email,
+                subject=f"Напоминание: {first.subject}",
+                body_text=(
+                    "Здравствуйте!\n\nНапоминаем о запросе на возврат, ждём вашего "
+                    f"ответа.\n\n{first.body_text}"
+                ),
+                reply_to=from_email,
+                source_type=OUTBOX_SOURCE_SUPPLIER,
+                source_id=int(rec.id),
+                commit=False,
+            )
+            sent += 1
+    await session.commit()
+    return sent
 
 
 async def enqueue_supplier_request(

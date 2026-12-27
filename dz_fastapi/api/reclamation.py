@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -75,6 +76,7 @@ from dz_fastapi.services.reclamation_replies import (
     REPLY_KINDS,
     apply_and_enqueue_customer_reply,
     build_customer_reply_template,
+    bulk_approve,
     enqueue_customer_reply,
     enqueue_supplier_request,
 )
@@ -226,6 +228,10 @@ def _detail_from_model(rec: Reclamation, customer_name: Optional[str]):
             for event in (rec.events or [])
         ],
     )
+
+
+class ReclamationBulkIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=200)
 
 
 @router.get("/summary", response_model=ReclamationSummary)
@@ -901,6 +907,26 @@ async def reclamations_emails(
     )
     rows.sort(key=lambda r: int(r.id), reverse=True)
     return rows
+
+
+@router.post("/bulk-approve", summary="Согласовать выбранные рекламации пачкой")
+async def reclamations_bulk_approve(
+    payload: ReclamationBulkIn,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+):
+    result = await bulk_approve(
+        session, reclamation_ids=payload.ids, user_id=int(current_user.id)
+    )
+    for reclamation_id in result["approved"]:
+        await _audit_api_action(
+            session,
+            reclamation_id=reclamation_id,
+            event_type="decision_and_reply_queued",
+            current_user=current_user,
+            details={"action": "approved", "bulk": True},
+        )
+    return result
 
 
 @router.post(

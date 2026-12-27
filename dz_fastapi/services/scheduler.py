@@ -1253,6 +1253,19 @@ def start_scheduler(app: FastAPI):
         replace_existing=True,
     )
 
+    # Напоминания поставщикам, не ответившим на запрос о возврате.
+    scheduler.add_job(
+        func=remind_reclamation_suppliers_task,
+        trigger="cron",
+        args=[app],
+        id="remind_reclamation_suppliers",
+        name="Remind suppliers about return requests",
+        day_of_week="mon-fri",
+        hour=10,
+        minute=20,
+        replace_existing=True,
+    )
+
     # ── 9. Watchlist — проверка сайта ─────────────────────────────────────
     # Ночь 01–07 МСК (guard в задаче дополнительно ограничивает по настройкам)
     scheduler.add_job(
@@ -4194,6 +4207,19 @@ async def cleanup_inbox_emails_task(app: FastAPI):
             logger.info("cleanup_inbox_emails_task: deleted %s old emails", deleted)
         except Exception as e:
             logger.error("Error in cleanup_inbox_emails_task: %s", e)
+
+
+async def remind_reclamation_suppliers_task(app: FastAPI):
+    async_session_factory = app.state.session_factory
+    async with async_session_factory() as session:
+        try:
+            from dz_fastapi.services.reclamation_replies import remind_silent_suppliers
+
+            sent = await remind_silent_suppliers(session)
+            if sent:
+                logger.info("Напоминаний поставщикам о возвратах: %s", sent)
+        except Exception as e:
+            logger.error("Supplier return reminders failed: %s", e, exc_info=True)
 
 
 async def cleanup_reclamation_files_task(app: FastAPI):
