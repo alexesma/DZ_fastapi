@@ -38,8 +38,8 @@ from dz_fastapi.models.partner import (
     Customer,
     CustomerOrder,
     Provider,
-    SupplierReceipt,
     SupplierOrderItem,
+    SupplierReceipt,
     SupplierReceiptItem,
 )
 from dz_fastapi.models.settings import CompanyProfile
