@@ -16,14 +16,18 @@ UPLOADS=${DZ_UPLOADS:-/var/lib/docker/volumes/dev_inbox_uploads_data/_data}
 [ -n "${S3_BUCKET:-}" ] && [ -n "${S3_KEY_ID:-}" ] && [ -n "${S3_SECRET:-}" ] || exit 0
 ENDPOINT=${S3_ENDPOINT:-https://storage.yandexcloud.net}
 
-put() {  # файл, имя в бакете; ключи идут через stdin, чтобы не попасть в список процессов
-    printf 'user = "%s:%s"\n' "$S3_KEY_ID" "$S3_SECRET" | curl -sS --fail --retry 3 -K - \
-        --aws-sigv4 "aws:amz:ru-central1:s3" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
-        -T "$1" "$ENDPOINT/$S3_BUCKET/$2" > /dev/null
-}
+. "$(dirname "$0")/s3_common.sh"
 
 encrypt() {
     openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$ROOT/secret.key"
+}
+
+put() {  # файл, имя в бакете; после загрузки сверяем размер в хранилище
+    s3 -T "$1" "$ENDPOINT/$S3_BUCKET/$2" > /dev/null
+    local size
+    size=$(s3 -I "$ENDPOINT/$S3_BUCKET/$2" | tr -d '\r' \
+        | awk 'tolower($1)=="content-length:" {print $2}')
+    [ "$size" = "$(($(wc -c < "$1")))" ] || { echo "размер в облаке не совпал: $2"; return 1; }
 }
 
 tmp="$ROOT/offsite.tmp"
@@ -39,9 +43,12 @@ rm -rf "$tmp" && mkdir -p "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
 dump=$(ls -1t "$ROOT"/data/db-*.dump | head -1)
+weekly=""
+[ "$(date +%u)" = 7 ] && weekly=1  # воскресную копию базы храним дольше
 for file in "$dump" "$ROOT/data/config.tar.gz"; do
     encrypt < "$file" > "$tmp/file.enc"
     put "$tmp/file.enc" "db/$(date +%F)/$(basename "$file").enc"
+    [ -z "$weekly" ] || put "$tmp/file.enc" "weekly/$(date +%F)/$(basename "$file").enc"
     rm -f "$tmp/file.enc"
 done
 
@@ -52,4 +59,5 @@ if [ "$(date +%u)" = 7 ] || [ ! -f "$ROOT/uploads.sent" ]; then
         | split -b 1G --filter='"$SELF" --put "$PREFIX/$FILE"' - uploads.tar.enc.
     date -Is > "$ROOT/uploads.sent"
 fi
+echo "db/$(date +%F)/$(basename "$dump").enc" > "$ROOT/offsite.last"
 echo "$(date -Is) отправлено в облако"

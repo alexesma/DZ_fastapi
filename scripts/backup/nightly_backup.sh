@@ -56,6 +56,9 @@ docker exec dz_db_dev sh -c \
     'exec nice -n 10 pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -Z 6' > "$dump.part"
 docker exec -i dz_db_dev pg_restore -l < "$dump.part" > /dev/null
 mv "$dump.part" "$dump"
+# Сколько места понадобится для восстановления.
+docker exec dz_db_dev sh -c 'psql -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+    -c "SELECT ceil(pg_database_size(current_database())/1073741824.0)"' > "$DATA/db.size_gb"
 
 # Настройки и доступы, без которых копия базы бесполезна на новом сервере.
 tar -czf "$DATA/config.tar.gz.part" -C /root/DZ_fastapi infra var/one_c_odata_bridge_service
