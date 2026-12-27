@@ -3,13 +3,15 @@
 import logging
 from datetime import date
 from decimal import Decimal
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from dz_fastapi.api.deps import require_admin
 from dz_fastapi.core.db import get_session
 from dz_fastapi.crud.finance import (
     add_invoice_item,
@@ -41,8 +43,9 @@ from dz_fastapi.crud.finance import (
     update_supplier_document,
     update_supplier_payment,
 )
-from dz_fastapi.models.finance import InvoiceStatus
-from dz_fastapi.models.partner import Customer
+from dz_fastapi.models.finance import BankAccount, DebtAdjustment, InvoiceStatus
+from dz_fastapi.models.partner import Customer, Provider
+from dz_fastapi.models.user import User
 from dz_fastapi.schemas.finance import (
     AutoMatchResult,
     BankAccountCreate,
@@ -83,10 +86,12 @@ from dz_fastapi.schemas.finance import (
     SupplierPaymentOut,
     SupplierPaymentUpdate,
 )
+from dz_fastapi.services import finance_ledger
 from dz_fastapi.services.credit_control import (
     CreditLimitExceeded,
+    ReconciliationAct,
+    ReconciliationActLine,
     assert_customer_credit_available,
-    build_customer_reconciliation_act,
     render_reconciliation_act_html,
 )
 
@@ -592,6 +597,56 @@ def _reconciliation_act_to_out(act) -> ReconciliationActOut:
     )
 
 
+async def _ledger_act(
+    session: AsyncSession,
+    kind: str,
+    party_id: int,
+    date_from: Optional[date],
+    date_to: Optional[date],
+    company_id: Optional[int],
+) -> ReconciliationAct:
+    model = Customer if kind == finance_ledger.CUSTOMER else Provider
+    party = await session.get(model, party_id)
+    if party is None:
+        raise HTTPException(status_code=404, detail="Контрагент не найден")
+    rows = await finance_ledger.movements(
+        session, kind, party_id=party_id, company_id=company_id
+    )
+    rows.sort(key=lambda row: (row.day, row.operation == "payment"))
+    titles = {
+        "shipment": "Отгрузка", "receipt": "Приход", "return": "Возврат",
+        "payment": "Оплата", "adjustment": "Поправка долга",
+    }
+    opening = sum(
+        (row.amount for row in rows if date_from and row.day < date_from), Decimal("0.00")
+    )
+    balance, lines = opening, []
+    for row in rows:
+        if (date_from and row.day < date_from) or (date_to and row.day > date_to):
+            continue
+        balance += row.amount
+        lines.append(ReconciliationActLine(
+            operation_date=row.day,
+            operation_type="payment" if row.operation == "payment" else "invoice",
+            document_number=row.number,
+            description=titles[row.operation],
+            debit=max(row.amount, Decimal("0.00")),
+            credit=max(-row.amount, Decimal("0.00")),
+            balance=balance,
+        ))
+    return ReconciliationAct(
+        customer_id=party_id,
+        customer_name=str(party.name or ""),
+        date_from=date_from,
+        date_to=date_to,
+        opening_balance=opening,
+        debit_turnover=sum((line.debit for line in lines), Decimal("0.00")),
+        credit_turnover=sum((line.credit for line in lines), Decimal("0.00")),
+        closing_balance=balance,
+        lines=lines,
+    )
+
+
 @router.get(
     "/customers/{customer_id}/reconciliation-act",
     response_model=ReconciliationActOut,
@@ -601,17 +656,12 @@ async def customer_reconciliation_act_endpoint(
     customer_id: int,
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
+    company_id: Optional[int] = Query(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    act = await build_customer_reconciliation_act(
-        session,
-        customer_id=customer_id,
-        date_from=date_from,
-        date_to=date_to,
-    )
-    if act is None:
-        raise HTTPException(status_code=404, detail="Клиент не найден")
-    return _reconciliation_act_to_out(act)
+    return _reconciliation_act_to_out(await _ledger_act(
+        session, finance_ledger.CUSTOMER, customer_id, date_from, date_to, company_id
+    ))
 
 
 @router.get(
@@ -623,17 +673,134 @@ async def customer_reconciliation_act_print_endpoint(
     customer_id: int,
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
+    company_id: Optional[int] = Query(default=None),
     session: AsyncSession = Depends(get_session),
 ):
-    act = await build_customer_reconciliation_act(
-        session,
-        customer_id=customer_id,
-        date_from=date_from,
-        date_to=date_to,
+    return HTMLResponse(render_reconciliation_act_html(await _ledger_act(
+        session, finance_ledger.CUSTOMER, customer_id, date_from, date_to, company_id
+    )))
+
+
+# ── Долги по документам, фирмы и прибыль ─────────────────────────────────────
+
+
+LedgerKind = Literal["customer", "provider"]
+
+
+class DebtAdjustmentIn(BaseModel):
+    kind: LedgerKind
+    party_id: int
+    balance: Decimal = Field(description="Каким долг должен быть на дату")
+    on_date: date
+    company_id: Optional[int] = None
+    comment: Optional[str] = Field(default=None, max_length=500)
+
+
+class AccountCompanyIn(BaseModel):
+    company_id: Optional[int] = None
+
+
+@router.get("/ledger/companies")
+async def ledger_companies(session: AsyncSession = Depends(get_session)):
+    main, companies = await finance_ledger.companies(session)
+    accounts = (await session.scalars(select(BankAccount).order_by(BankAccount.id))).all()
+    return {
+        "companies": companies,
+        "accounts": [
+            {"id": row.id, "number": row.account_number, "bank": row.bank_name,
+             "company_id": row.company_profile_id or main}
+            for row in accounts
+        ],
+    }
+
+
+@router.put("/ledger/accounts/{account_id}", dependencies=[Depends(require_admin)])
+async def set_account_company(
+    account_id: int, data: AccountCompanyIn, session: AsyncSession = Depends(get_session)
+):
+    account = await session.get(BankAccount, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="Счёт не найден")
+    main, companies = await finance_ledger.companies(session)
+    if data.company_id not in {row["id"] for row in companies}:
+        raise HTTPException(status_code=422, detail="Фирма не найдена")
+    account.company_profile_id = None if data.company_id == main else data.company_id
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/ledger/debts")
+async def ledger_debts(
+    kind: LedgerKind = Query(default="customer"),
+    company_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+):
+    return await finance_ledger.debts(session, kind, company_id)
+
+
+@router.get("/ledger/act")
+async def ledger_act(
+    kind: LedgerKind,
+    party_id: int,
+    company_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+):
+    return _reconciliation_act_to_out(
+        await _ledger_act(session, kind, party_id, None, None, company_id)
     )
-    if act is None:
-        raise HTTPException(status_code=404, detail="Клиент не найден")
-    return HTMLResponse(render_reconciliation_act_html(act))
+
+
+@router.post("/ledger/adjustments", status_code=status.HTTP_201_CREATED)
+async def create_debt_adjustment(
+    data: DebtAdjustmentIn,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    try:
+        row = await finance_ledger.adjust_to_balance(
+            session, kind=data.kind, party_id=data.party_id, balance=data.balance,
+            on_date=data.on_date, company_id=data.company_id, comment=data.comment,
+            user_id=user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await session.commit()
+    return {"id": row.id, "amount": row.amount}
+
+
+@router.get("/ledger/adjustments")
+async def list_debt_adjustments(
+    kind: LedgerKind,
+    party_id: int,
+    session: AsyncSession = Depends(get_session),
+):
+    column = (DebtAdjustment.customer_id if kind == "customer"
+              else DebtAdjustment.provider_id)
+    rows = (await session.scalars(
+        select(DebtAdjustment).where(column == party_id).order_by(DebtAdjustment.id.desc())
+    )).all()
+    return [{"id": row.id, "date": row.adjustment_date, "amount": row.amount,
+             "comment": row.comment} for row in rows]
+
+
+@router.delete("/ledger/adjustments/{adjustment_id}", dependencies=[Depends(require_admin)])
+async def delete_debt_adjustment(
+    adjustment_id: int, session: AsyncSession = Depends(get_session)
+):
+    row = await session.get(DebtAdjustment, adjustment_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Поправка не найдена")
+    await session.delete(row)
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/ledger/profit")
+async def ledger_profit(
+    company_id: Optional[int] = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+):
+    return await finance_ledger.profit_by_month(session, company_id)
 
 
 def _supplier_document_out(document, paid: Decimal) -> SupplierDocumentOut:

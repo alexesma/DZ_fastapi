@@ -373,6 +373,10 @@ class BankAccount(Base):
     corr_account = Column(String(20), nullable=True)
     currency = Column(String(3), nullable=False, default="RUB")
     description = Column(String(255), nullable=True)
+    # Чей счёт: пусто — основная фирма, иначе дополнительная (ИП)
+    company_profile_id = Column(
+        Integer, ForeignKey("companyprofile.id", ondelete="SET NULL"), nullable=True
+    )
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), default=now_moscow)
 
@@ -560,3 +564,29 @@ class BankCounterpartyLink(Base):
     created_at = Column(
         DateTime(timezone=True), default=now_moscow, nullable=False
     )
+
+
+class DebtAdjustment(Base):
+    """Поправка долга: разница между расчётом по документам и фактом.
+
+    Знак: плюс увеличивает долг (клиента нам или наш поставщику).
+    """
+
+    __tablename__ = "debtadjustment"
+
+    customer_id = Column(
+        Integer, ForeignKey("customer.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    provider_id = Column(
+        Integer, ForeignKey("provider.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    company_profile_id = Column(
+        Integer, ForeignKey("companyprofile.id", ondelete="SET NULL"), nullable=True
+    )
+    adjustment_date = Column(Date, nullable=False)
+    amount = Column(DECIMAL(15, 2), nullable=False)
+    comment = Column(String(500), nullable=True)
+    created_by_user_id = Column(
+        Integer, ForeignKey("app_user.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at = Column(DateTime(timezone=True), default=now_moscow, nullable=False)
