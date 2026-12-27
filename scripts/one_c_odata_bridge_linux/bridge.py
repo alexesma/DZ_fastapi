@@ -115,7 +115,8 @@ class Bridge:
             **headers, "Content-Type": "application/json", "Accept": "application/json",
         })
         try:
-            with self.opener.open(req, timeout=25) as response:
+            # DragonZap отвечает на сверку после общей блокировки обмена
+            with self.opener.open(req, timeout=25 if base == UNF else 90) as response:
                 return json.load(response)
         except HTTPError as exc:
             if exc.code in AUTH_FAILURES:
@@ -1318,7 +1319,8 @@ class Bridge:
         if time.monotonic() >= deadline:
             return
         page = self.api("pending", {
-            "after_id": cursor, "limit": 18, "include_reconciled": "true",
+            # Проверка старых документов на сервере долгая: берём понемногу
+            "after_id": cursor, "limit": 6, "include_reconciled": "true",
         })
         historical = self.reconcile(page["items"], seen, deadline)
         processed = historical["processed"]
