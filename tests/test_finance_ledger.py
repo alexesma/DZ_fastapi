@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 
+from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.finance import CustomerPayment, SupplierPayment
 from dz_fastapi.models.inventory import (
     ShipmentDocument,
@@ -65,6 +66,7 @@ async def test_debts_follow_documents_and_adjustment_fixes_balance(
 
     test_session.add(OzonRecord(
         account_id="1", dataset="cash-flow", external_id="week", status="",
+        synced_at=now_moscow(),
         payload={
             "date_from": "2026-10-01T00:00:00Z", "orders_amount": 900,
             "returns_amount": -100, "commission_amount": "-50",

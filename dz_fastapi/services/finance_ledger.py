@@ -352,7 +352,8 @@ async def profit_by_month(session: AsyncSession, company_id: int | None = None) 
     prices = await _last_purchase_prices(session)
     months: dict[str, dict] = defaultdict(lambda: {
         "revenue": ZERO, "returns": ZERO, "cost": ZERO, "cost_estimated": ZERO,
-        "cost_unknown_revenue": ZERO, "marketplace_fees": ZERO, "marketplace_sales": ZERO, "expenses": ZERO,
+        "cost_unknown_revenue": ZERO, "marketplace_fees": ZERO,
+        "marketplace_sales": ZERO, "expenses": ZERO,
         "taxes": ZERO, "other_income": ZERO, "unsorted_outgoing": ZERO,
         "by_category": defaultdict(lambda: ZERO),
     })
