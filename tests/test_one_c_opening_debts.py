@@ -70,3 +70,27 @@ def test_agent_builds_one_document():
     assert result == {"number": "НФНФ-1"}
     [line] = agent.documents[PARTY]["РасчетыСПокупателями"]
     assert (line["Договор_Key"], line["ПризнакАванса"], line["Сумма"]) == ("contract", True, 50)
+
+
+def test_sole_proprietor_borrows_a_sample_without_vat():
+    class Agent(bridge.Bridge):
+        def __init__(self):
+            pass
+
+        def odata(self, collection, params=None):
+            if collection == "Catalog_СтавкиНДС":
+                return [{"Ref_Key": "no-vat", "Ставка": 0, "НеОблагается": True,
+                         "DeletionMark": False, "Расчетная": False}]
+            return [{"Ref_Key": "old", "Date": "2026-01-01", "Posted": True,
+                     "Организация_Key": "org", "ВидОперации": "ПродажаПокупателю"}]
+
+        def document(self, collection, ref):
+            return {"НалогообложениеНДС": "ОблагаетсяНДС",
+                    "Запасы": [{"ЕдиницаИзмерения": "u", "ЕдиницаИзмерения_Type": "t"}]}
+
+    body = Agent().build_body({
+        "organization": "ip", "date": "2026-12-27T12:00:00", "comment": "", "warehouse": "w",
+        "lines": [{"product": "p", "quantity": 1, "price": 1, "amount": 1, "vat_rate": None}],
+    }, "ref")
+    assert body["Организация_Key"] == "ip"
+    assert body["НалогообложениеНДС"] == "НеОблагаетсяНДС"

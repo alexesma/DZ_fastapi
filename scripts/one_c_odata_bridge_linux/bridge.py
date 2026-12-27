@@ -1056,8 +1056,9 @@ class Bridge:
         collection, operation = DOCUMENTS[kind]
         fields = "Ref_Key,Date,Posted,Организация_Key" + (",ВидОперации" if operation else "")
         rows = [row for row in self.odata(collection, {"$select": fields})
-                if row["Posted"] and row["Организация_Key"] == organization
-                and (not operation or row["ВидОперации"] == operation)]
+                if row["Posted"] and (not operation or row["ВидОперации"] == operation)]
+        # A new organization (the sole proprietor) has no documents of its own yet.
+        rows = [row for row in rows if row["Организация_Key"] == organization] or rows
         if rows:
             row = self.document(collection, max(rows, key=lambda row: row["Date"])["Ref_Key"])
             if row and row.get("Запасы"):
@@ -1122,6 +1123,10 @@ class Bridge:
             body["Number"] = job["number"]
         if operation:
             body["ВидОперации"] = operation
+        # The sample may belong to a VAT payer: lines without VAT say otherwise.
+        if job["lines"] and all("vat_rate" in line and line["vat_rate"] is None
+                                for line in job["lines"]):
+            body["НалогообложениеНДС"] = "НеОблагаетсяНДС"
         if job.get("counterparty"):
             body["Контрагент_Key"] = job["counterparty"]
         if job.get("contract"):

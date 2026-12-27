@@ -196,6 +196,8 @@ async def _resolved_payload(session: AsyncSession, event: OneCExchangeEvent) -> 
     company = await (
         _company(session) if company_id is None else _company(session, company_id)
     )
+    if company_id is not None:
+        company["second_organization"] = True
     payload = await _current_payload(session, event, repair_receipt=False)
     payload = await resolve_payload_catalogs(session, payload, company)
     blocking = format_errors(check_payload(event.entity_type, event.event_type, payload, company))
@@ -242,12 +244,13 @@ def _missing_cards(payload: dict, role: str | None) -> list[dict]:
     organization = payload.get("_odata_organization_ref")
     if not contract or not party.get("id") or not organization:
         return cards
+    seed = contract.get("seed") or ""
     if role == "customer":
-        own = _guid("customer-contract", party["id"])
+        own = _guid("customer-contract", f"{party['id']}{seed}")
     elif contract.get("id"):
-        own = _guid("supplier-document-contract", contract["id"])
+        own = _guid("supplier-document-contract", f"{contract['id']}{seed}")
     else:
-        own = _guid("supplier-contract", party["id"])
+        own = _guid("supplier-contract", f"{party['id']}{seed}")
     title = contract.get("name") or contract.get("number")
     if (contract.get("guid") or own) == own and title:
         contract["guid"] = own

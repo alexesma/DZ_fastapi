@@ -308,6 +308,10 @@ async def resolve_payload_catalogs(
             continue
         request = _party_request(party, role)
         contract = party.get("one_c_contract") or {}
+        if contract and company.get("second_organization") and organization:
+            # Договор в УНФ принадлежит одной организации: у ИП он свой.
+            contract.pop("guid", None)
+            contract["seed"] = f":{organization}"
         try:
             ref = (await _catalog_lookup(session, "counterparty", {request})).get(request)
         except AmbiguousCatalogMatch:
@@ -325,9 +329,10 @@ async def resolve_payload_catalogs(
                                 "СПокупателем" if role == "customer" else "СПоставщиком",
                                 contract.get("number"), contract.get("date"), organization)
             kind = "customer-contract" if role == "customer" else "supplier-contract"
-            generated = _guid(kind, party["id"])
+            seed = contract.get("seed") or ""
+            generated = _guid(kind, f"{party['id']}{seed}")
             if role == "provider" and contract.get("id"):
-                generated = _guid("supplier-document-contract", contract["id"])
+                generated = _guid("supplier-document-contract", f"{contract['id']}{seed}")
             query = (generated, key)
             match = (await _catalog_lookup(session, "contract", {query})).get(query)
             if match:
