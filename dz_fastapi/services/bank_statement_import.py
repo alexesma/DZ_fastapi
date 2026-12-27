@@ -10,8 +10,10 @@ import io
 import logging
 import os
 import zipfile
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from typing import Iterable, Optional
 
 from sqlalchemy import select
@@ -191,6 +193,50 @@ async def resolve_bank_account(
     return account
 
 
+def _txn_key(txn) -> tuple:
+    direction = str(getattr(txn.direction, "value", txn.direction)).lower()
+    return (
+        txn.value_date,
+        Decimal(txn.amount),
+        direction,
+        (txn.doc_number or "").strip(),
+        (txn.counterparty_inn or "").strip(),
+        " ".join((txn.purpose or "").split()),
+    )
+
+
+async def _new_transactions(
+    session: AsyncSession,
+    bank_account: Optional[BankAccount],
+    parsed: ParsedStatement,
+) -> list:
+    """Операции, которых по этому счёту ещё нет.
+
+    Банк присылает выписки за день, неделю и месяц: операции в них повторяются.
+    Считаем количество, поэтому два одинаковых платежа в одной выписке остаются.
+    """
+    if bank_account is None or not parsed.transactions:
+        return list(parsed.transactions)
+    dates = [txn.value_date for txn in parsed.transactions]
+    existing = await session.scalars(
+        select(BankTransaction)
+        .join(BankStatement, BankStatement.id == BankTransaction.statement_id)
+        .where(
+            BankStatement.bank_account_id == bank_account.id,
+            BankTransaction.value_date.between(min(dates), max(dates)),
+        )
+    )
+    known = Counter(_txn_key(txn) for txn in existing)
+    fresh = []
+    for txn in parsed.transactions:
+        key = _txn_key(txn)
+        if known[key]:
+            known[key] -= 1
+        else:
+            fresh.append(txn)
+    return fresh
+
+
 async def store_parsed_statement(
     session: AsyncSession,
     parsed: ParsedStatement,
@@ -217,7 +263,7 @@ async def store_parsed_statement(
     )
     session.add(statement)
     await session.flush()
-    for pt in parsed.transactions:
+    for pt in await _new_transactions(session, bank_account, parsed):
         session.add(
             BankTransaction(
                 statement_id=statement.id,

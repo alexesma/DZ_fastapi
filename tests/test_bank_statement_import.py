@@ -1,5 +1,7 @@
 import io
 import zipfile
+from datetime import date
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
@@ -9,7 +11,10 @@ from dz_fastapi.services.bank_statement_import import (
     bank_for_sender,
     extract_statement_files,
     import_statement_from_email,
+    resolve_bank_account,
+    store_parsed_statement,
 )
+from dz_fastapi.services.bank_statement_parser import ParsedStatement, ParsedTransaction
 
 ACCOUNT = "40702810500000000001"
 
@@ -689,3 +694,37 @@ async def test_category_analytics_groups_by_month_and_compares(test_session):
     # Операция без статьи видна как требующая внимания.
     assert data["totals"]["unmatched_count"] == 1
     assert data["totals"]["unmatched_outgoing"] == Decimal("70.00")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_statements_do_not_repeat_operations(test_session):
+    """Дневная, недельная и месячная выписки несут одни и те же операции."""
+    day = date(2026, 11, 27)
+
+    def txn(number):
+        return ParsedTransaction(
+            doc_number=number, doc_date=day, value_date=day, direction="incoming",
+            amount=Decimal("111651.00"), vat_amount=None, currency="RUB",
+            purpose="Оплата по договору", balance_after=None,
+            counterparty_name="ООО Фроза", counterparty_inn="7700000000",
+            counterparty_kpp=None, counterparty_account=None,
+            counterparty_bank=None, counterparty_bik=None,
+        )
+
+    def statement(transactions):
+        return ParsedStatement(
+            format="1c_exchange", period_from=day, period_to=day,
+            account_number="40702810001020001193", bank_name="Альфа", bik=None,
+            opening_balance=None, closing_balance=None, total_incoming=None,
+            total_outgoing=None, transactions=transactions,
+        )
+
+    for transactions in ([txn("1")], [txn("1"), txn("2")], [txn("1"), txn("2")]):
+        parsed = statement(transactions)
+        account = await resolve_bank_account(test_session, parsed)
+        await store_parsed_statement(
+            test_session, parsed, filename="v.txt", bank_account=account
+        )
+
+    numbers = (await test_session.scalars(select(BankTransaction.doc_number))).all()
+    assert sorted(numbers) == ["1", "2"]
