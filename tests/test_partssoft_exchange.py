@@ -1,10 +1,21 @@
+from datetime import date
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from dz_fastapi.models.autopart import StorageLocation
+from dz_fastapi.models.barter import BarterAccount
 from dz_fastapi.models.finance import PaymentInvoice
+from dz_fastapi.models.inventory import (
+    ShipmentDocument,
+    ShipmentDocumentStatus,
+    StockByLocation,
+    StockLot,
+    Warehouse,
+)
+from dz_fastapi.models.one_c import OneCExchangeEvent
 from dz_fastapi.models.partner import (
     CustomerExternalReference,
     ProviderExternalReference,
@@ -366,3 +377,61 @@ async def test_full_product_sync_handles_more_than_asyncpg_parameter_limit(
     assert result["counts"]["remote_missing_queued"] == total
     queued = await test_session.scalar(select(func.count(PartsSoftProductOutbox.id)))
     assert queued == total
+
+
+@pytest.mark.asyncio
+async def test_barter_invoice_becomes_a_posted_shipment_outside_1c(
+    test_session, created_customers, created_providers, created_autopart, created_brand,
+    monkeypatch,
+):
+    customer, provider = created_customers[0], created_providers[0]
+    warehouse = Warehouse(name="Основной склад")
+    test_session.add_all([
+        warehouse,
+        CustomerExternalReference(
+            customer_id=customer.id, source_system=PARTS_SOFT_SOURCE,
+            external_customer_id=703, is_active=True, is_verified=True,
+        ),
+        BarterAccount(
+            provider_id=provider.id, customer_id=customer.id, name="Бартер",
+            start_date=date(2026, 9, 1), unf_operational=True,
+        ),
+    ])
+    await test_session.flush()
+    location = StorageLocation(name="A 1", warehouse_id=warehouse.id)
+    test_session.add(location)
+    await test_session.flush()
+    test_session.add_all([
+        StockByLocation(
+            autopart_id=created_autopart.id, storage_location_id=location.id, quantity=5
+        ),
+        StockLot(
+            autopart_id=created_autopart.id, storage_location_id=location.id,
+            initial_quantity=5, remaining_quantity=5,
+        ),
+    ])
+    await test_session.commit()
+    item = {
+        "oem": created_autopart.oem_number, "make_name": created_brand.name,
+        "qnt": 2, "price": 600, "effective_nds_percent": 22,
+    }
+    rows = [
+        {"id": 9100, "customer_id": 703, "no": "9100", "sum": 1200,
+         "created_at": "18-09-2026 16:29", "invoice_items": [item]},
+        {"id": 9101, "customer_id": 703, "no": "9101", "sum": 1200,
+         "created_at": "18-08-2026 16:29", "invoice_items": [item]},
+    ]
+
+    async def fake_fetch(endpoint, collection_key, *, since):
+        return rows if collection_key == "invoices" else []
+
+    monkeypatch.setattr(service, "_fetch_documents", fake_fetch)
+    await service.sync_partssoft_documents(test_session, days=30)
+    await service.sync_partssoft_documents(test_session, days=30)
+
+    [shipment] = (await test_session.scalars(select(ShipmentDocument))).all()
+    assert shipment.status == ShipmentDocumentStatus.POSTED, shipment.notes
+    assert shipment.doc_number == "9100"
+    event = await test_session.scalar(select(OneCExchangeEvent))
+    assert event.ed_excluded_at is not None
+    assert await test_session.scalar(select(func.count(PaymentInvoice.id))) == 0

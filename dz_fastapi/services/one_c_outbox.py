@@ -836,7 +836,7 @@ async def enqueue_shipment_event(
     payload = await build_shipment_snapshot(session, shipment_id)
     if request_unf_number:
         payload["unf_numbering"] = True
-    return await enqueue_one_c_event(
+    event = await enqueue_one_c_event(
         session,
         entity_type=ENTITY_SHIPMENT,
         entity_id=shipment_id,
@@ -844,6 +844,12 @@ async def enqueue_shipment_event(
         payload=payload,
         refresh_pending=refresh_pending,
     )
+    shipment = await session.get(ShipmentDocument, shipment_id)
+    if (shipment.external_id or "").startswith("partssoft:invoice:"):
+        # Бартер с Автеком считается только у нас: в 1С такая реализация не идёт.
+        event.ed_excluded_at = event.ed_excluded_at or now_moscow()
+        event.ed_exclusion_reason = "Бартер: накладная сайта, в 1С не передаётся"
+    return event
 
 
 async def enqueue_shipment_correction_event(

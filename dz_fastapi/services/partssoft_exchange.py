@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -20,9 +21,15 @@ from dz_fastapi.api.validators import normalize_brand_name
 from dz_fastapi.core.constants import get_upload_dir
 from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.autopart import AutoPart, preprocess_oem_number
+from dz_fastapi.models.barter import BarterAccount
 from dz_fastapi.models.brand import Brand
 from dz_fastapi.models.finance import InvoiceStatus, PaymentInvoice, PaymentInvoiceItem
-from dz_fastapi.models.inventory import SyncStatus
+from dz_fastapi.models.inventory import (
+    ShipmentDocument,
+    ShipmentDocumentItem,
+    SyncStatus,
+    Warehouse,
+)
 from dz_fastapi.models.partner import (
     CustomerExternalReference,
     ProviderExternalReference,
@@ -30,6 +37,7 @@ from dz_fastapi.models.partner import (
     SupplierReceiptItem,
 )
 from dz_fastapi.models.partssoft import PartsSoftDocumentSnapshot, PartsSoftProductOutbox
+from dz_fastapi.services.inventory_stock import post_shipment_document
 from dz_fastapi.services.partssoft_order_reconciliation import (
     PAGE_SIZE,
     _integer,
@@ -38,6 +46,9 @@ from dz_fastapi.services.partssoft_order_reconciliation import (
     _text,
 )
 from dz_fastapi.services.partssoft_reconciliation import PARTS_SOFT_SOURCE
+
+logger = logging.getLogger("dz_fastapi")
+SITE_SHIPMENT_PREFIX = "partssoft:invoice:"
 
 
 def _decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
@@ -50,6 +61,11 @@ def _decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
 def _document_date(payload: dict[str, Any]) -> date | None:
     value = payload.get("document_created_at") or payload.get("created_at")
     parsed = _parse_datetime(value)
+    if parsed is None and value:
+        try:  # накладные приходят с датой вида «18-12-2026 16:29»
+            parsed = datetime.strptime(str(value)[:10], "%d-%m-%Y")
+        except ValueError:
+            return None
     return parsed.date() if parsed else None
 
 
@@ -427,6 +443,76 @@ async def _find_autopart(
     )
 
 
+async def _import_barter_shipment(
+    session: AsyncSession,
+    snapshot: PartsSoftDocumentSnapshot,
+    payload: dict[str, Any],
+    barter: BarterAccount,
+) -> bool:
+    """Накладная сайта клиенту по бартеру: проведённая реализация, без 1С."""
+    if snapshot.document_date < barter.start_date:
+        snapshot.import_status = "before_barter_start"
+        return False
+    external_id = f"{SITE_SHIPMENT_PREFIX}{snapshot.external_document_id}"
+    if await session.scalar(
+        select(ShipmentDocument.id).where(ShipmentDocument.external_id == external_id)
+    ):
+        snapshot.import_status = "imported"
+        return True
+    number = _text(payload.get("no")) or str(snapshot.external_document_id)
+    moment = datetime.combine(snapshot.document_date, now_moscow().timetz())
+    shipment = ShipmentDocument(
+        doc_number=number,
+        number_assigned_at=now_moscow(),  # номер остаётся как на сайте
+        doc_date=moment,
+        customer_id=barter.customer_id,
+        warehouse_id=await session.scalar(
+            select(Warehouse.id).order_by(Warehouse.id).limit(1)
+        ),
+        reason=f"Накладная сайта № {number} (бартер)",
+        external_id=external_id,
+    )
+    session.add(shipment)
+    await session.flush()
+    missing = []
+    for item in payload.get("invoice_items") or []:
+        if not isinstance(item, dict):
+            continue
+        autopart = await _find_autopart(session, item.get("make_name"), item.get("oem"))
+        quantity = _integer(item.get("qnt")) or 0
+        if autopart is None or quantity <= 0:
+            missing.append(
+                f"{_text(item.get('make_name'))} {_text(item.get('oem'))} "
+                f"× {quantity} по {_decimal(item.get('price'))}"
+            )
+            continue
+        session.add(
+            ShipmentDocumentItem(
+                document_id=shipment.id,
+                autopart_id=autopart.id,
+                quantity=quantity,
+                price=_decimal(item.get("price")),
+                vat_rate=_decimal(
+                    item.get("effective_nds_percent"),
+                    _decimal(payload.get("nds_percent")),
+                ),
+            )
+        )
+    await session.flush()
+    snapshot.import_status = "imported"
+    if missing:
+        shipment.notes = "Не проведено, нет в каталоге: " + "; ".join(missing)
+        return True
+    try:
+        async with session.begin_nested():
+            await post_shipment_document(session, shipment.id)
+    except Exception as exc:  # остаётся черновиком: проведут вручную
+        logger.warning("Barter shipment %s was not posted: %s", shipment.id, exc)
+        await session.refresh(shipment)
+        shipment.notes = f"Не проведено: {exc}"[:1000]
+    return True
+
+
 async def _import_customer_invoice(
     session: AsyncSession,
     snapshot: PartsSoftDocumentSnapshot,
@@ -445,6 +531,11 @@ async def _import_customer_invoice(
         return False
     if snapshot.document_date is None:
         raise ValueError("Parts-Soft customer invoice has no valid document date")
+    barter = await session.scalar(
+        select(BarterAccount).where(BarterAccount.customer_id == reference.customer_id)
+    )
+    if barter is not None:
+        return await _import_barter_shipment(session, snapshot, payload, barter)
     invoice = PaymentInvoice(
         customer_id=reference.customer_id,
         invoice_number=f"PS-{snapshot.external_document_id}",
