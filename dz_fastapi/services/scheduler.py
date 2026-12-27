@@ -1266,6 +1266,17 @@ def start_scheduler(app: FastAPI):
         replace_existing=True,
     )
 
+    # Закупочные цены в 1С: по ним товар передаётся от ООО к ИП.
+    scheduler.add_job(
+        func=export_cost_prices_to_1c_task,
+        trigger="cron",
+        args=[app],
+        id="export_cost_prices_to_1c",
+        name="Send purchase prices to 1C",
+        minute=35,
+        replace_existing=True,
+    )
+
     # ── 9. Watchlist — проверка сайта ─────────────────────────────────────
     # Ночь 01–07 МСК (guard в задаче дополнительно ограничивает по настройкам)
     scheduler.add_job(
@@ -4220,6 +4231,20 @@ async def remind_reclamation_suppliers_task(app: FastAPI):
                 logger.info("Напоминаний поставщикам о возвратах: %s", sent)
         except Exception as e:
             logger.error("Supplier return reminders failed: %s", e, exc_info=True)
+
+
+async def export_cost_prices_to_1c_task(app: FastAPI):
+    async_session_factory = app.state.session_factory
+    async with async_session_factory() as session:
+        try:
+            from dz_fastapi.services.one_c_prices import request_cost_export
+
+            export = await request_cost_export(session)
+            await session.commit()
+            if export is not None:
+                logger.info("Закупочные цены для 1С: %s", export.total)
+        except Exception as e:
+            logger.error("Cost price export to 1C failed: %s", e, exc_info=True)
 
 
 async def cleanup_reclamation_files_task(app: FastAPI):
