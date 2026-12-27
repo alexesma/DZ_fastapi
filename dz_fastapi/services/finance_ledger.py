@@ -39,6 +39,7 @@ from dz_fastapi.models.partner import (
     CustomerOrder,
     Provider,
     SupplierReceipt,
+    SupplierOrderItem,
     SupplierReceiptItem,
 )
 from dz_fastapi.models.settings import CompanyProfile
@@ -320,15 +321,25 @@ async def adjust_to_balance(
 
 
 async def _last_purchase_prices(session: AsyncSession) -> dict[int, Decimal]:
+    """Оценка закупочной цены: последний приход, а без него — последний заказ."""
+    order = SupplierOrderItem
+    ordered = await session.execute(
+        select(order.autopart_id, order.price)
+        .where(order.price > 0, order.autopart_id.is_not(None))
+        .distinct(order.autopart_id)
+        .order_by(order.autopart_id, order.id.desc())
+    )
     item, receipt = SupplierReceiptItem, SupplierReceipt
-    rows = await session.execute(
+    received = await session.execute(
         select(item.autopart_id, item.price)
         .join(receipt, receipt.id == item.receipt_id)
         .where(receipt.posted_at.is_not(None), item.price > 0, item.autopart_id.is_not(None))
         .distinct(item.autopart_id)
         .order_by(item.autopart_id, receipt.posted_at.desc(), item.id.desc())
     )
-    return {autopart_id: money(price) for autopart_id, price in rows}
+    prices = {autopart_id: money(price) for autopart_id, price in ordered}
+    prices.update({autopart_id: money(price) for autopart_id, price in received})
+    return prices
 
 
 async def profit_by_month(session: AsyncSession, company_id: int | None = None) -> dict:
