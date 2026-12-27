@@ -1637,6 +1637,7 @@ def build_customer_response_short(customer: Customer) -> CustomerResponseShort:
         credit_limit=customer.credit_limit,
         payment_terms_days=customer.payment_terms_days or 0,
         return_window_days=customer.return_window_days,
+        company_profile_id=customer.company_profile_id,
         external_references=[
             CustomerExternalReferenceOut.model_validate(reference)
             for reference in (customer.external_references or [])
@@ -1723,6 +1724,7 @@ async def build_customer_response_short_aggregated(
         credit_limit=customer.credit_limit,
         payment_terms_days=customer.payment_terms_days or 0,
         return_window_days=customer.return_window_days,
+        company_profile_id=customer.company_profile_id,
         external_references=[
             CustomerExternalReferenceOut.model_validate(reference)
             for reference in (customer.external_references or [])

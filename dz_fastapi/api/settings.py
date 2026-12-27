@@ -14,7 +14,7 @@ from dz_fastapi.crud.settings import (
     crud_scheduler_setting,
     crud_system_metric_snapshot,
 )
-from dz_fastapi.models.settings import SupplierHoliday
+from dz_fastapi.models.settings import CompanyProfile, SupplierHoliday
 from dz_fastapi.schemas.settings import (
     CompanyProfileOut,
     CompanyProfileUpdate,
@@ -49,6 +49,20 @@ async def get_company_profile(session: AsyncSession = Depends(get_session)):
     from dz_fastapi.services.company_profile import get_profile_payload
 
     return CompanyProfileOut(**await get_profile_payload(session))
+
+
+@router.get(
+    "/settings/seller-companies",
+    tags=["settings"],
+    summary="Дополнительные наши фирмы, от которых можно продавать",
+)
+async def list_seller_companies(session: AsyncSession = Depends(get_session)):
+    rows = (await session.scalars(
+        select(CompanyProfile)
+        .where(CompanyProfile.ozon_account_id.is_not(None))
+        .order_by(CompanyProfile.id)
+    )).all()
+    return [{"id": row.id, "name": row.short_name or row.full_name} for row in rows]
 
 
 @router.put(

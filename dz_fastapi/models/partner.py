@@ -434,6 +434,10 @@ class Customer(Client):
     one_c_contract_number = Column(String(100), nullable=True)
     one_c_contract_date = Column(Date, nullable=True)
     one_c_contract_guid = Column(String(36), nullable=True)
+    # От какой нашей фирмы продаём этому клиенту. Пусто — основная организация.
+    company_profile_id = Column(
+        Integer, ForeignKey("companyprofile.id", ondelete="SET NULL"), nullable=True
+    )
     inn = Column(String(32), nullable=True, index=True)
     kpp = Column(String(32), nullable=True, index=True)
     legal_address = Column(Text, nullable=True)

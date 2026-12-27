@@ -3935,3 +3935,28 @@ async def test_thread_reply_creates_notification_and_audit_event(
     assert notification.link == (
         f"/reclamations?openId={reclamation.id}"
     )
+
+
+@pytest.mark.asyncio
+async def test_customer_of_second_company_is_served_by_it(test_session: AsyncSession):
+    from types import SimpleNamespace
+
+    from dz_fastapi.models.partner import CustomerOrder
+    from dz_fastapi.models.settings import CompanyProfile
+    from dz_fastapi.services.one_c_enterprise_dispatch import event_company_id
+
+    profile = CompanyProfile(short_name="ИП Тест", ozon_account_id="test-account")
+    test_session.add(profile)
+    await test_session.flush()
+    customer = Customer(name="Клиент ИП", company_profile_id=profile.id)
+    test_session.add(customer)
+    await test_session.flush()
+    order = CustomerOrder(customer_id=customer.id)
+    test_session.add(order)
+    await test_session.commit()
+
+    event = SimpleNamespace(entity_type="customer_order", entity_id=order.id)
+    assert await event_company_id(test_session, event) == profile.id
+    customer.company_profile_id = None
+    await test_session.commit()
+    assert await event_company_id(test_session, event) is None

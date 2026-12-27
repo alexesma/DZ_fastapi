@@ -87,7 +87,9 @@ async def render_invoice_html(
 
     from dz_fastapi.services.company_profile import load_company_requisites
 
-    company = await load_company_requisites(session)
+    company = await load_company_requisites(
+        session, getattr(customer, "company_profile_id", None)
+    )
     template = _jinja_env.get_template("invoice_print.html")
     html = template.render(
         invoice=invoice,

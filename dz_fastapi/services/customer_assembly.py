@@ -884,7 +884,7 @@ async def print_own_labels(session: AsyncSession, stock_item_ids: list[int],
 
 async def realization_preview(session: AsyncSession, orders, assembly):
     customer = await session.get(Customer, orders[0].customer_id, populate_existing=True)
-    seller = await load_company_requisites(session)
+    seller = await load_company_requisites(session, customer.company_profile_id)
     contract = {
         "name": customer.one_c_contract_name,
         "number": customer.one_c_contract_number,

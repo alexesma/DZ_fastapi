@@ -364,7 +364,7 @@ async def _company(session: AsyncSession, profile_id: int | None = None) -> dict
 
 
 async def event_company_id(session: AsyncSession, event: OneCExchangeEvent) -> int | None:
-    """id организации документа: ИП Ozon для продаж через Ozon, иначе None (основная)."""
+    """id организации документа: ИП для Ozon и клиентов ИП, иначе None (основная)."""
     shipment_id = None
     order_id = None
     if event.entity_type == ENTITY_SHIPMENT:
@@ -387,10 +387,15 @@ async def event_company_id(session: AsyncSession, event: OneCExchangeEvent) -> i
     else:
         link = link.where(OzonFulfillment.order_id == order_id)
     account = await session.scalar(link.limit(1))
-    if account is None:
-        return None
+    if account is not None:
+        return await session.scalar(
+            select(CompanyProfile.id).where(CompanyProfile.ozon_account_id == account)
+        )
+    model = ShipmentDocument if shipment_id is not None else CustomerOrder
     return await session.scalar(
-        select(CompanyProfile.id).where(CompanyProfile.ozon_account_id == account)
+        select(Customer.company_profile_id)
+        .join(model, model.customer_id == Customer.id)
+        .where(model.id == (shipment_id if shipment_id is not None else order_id))
     )
 
 

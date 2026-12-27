@@ -102,11 +102,13 @@ def _party(name: str | None, inn: str | None, kpp: str | None,
     }
 
 
-async def load_seller(session: AsyncSession) -> dict[str, Any]:
+async def load_seller(
+    session: AsyncSession, profile_id: int | None = None
+) -> dict[str, Any]:
     """Реквизиты продавца из «Настройки → Реквизиты организации»."""
     from dz_fastapi.services.company_profile import load_company_requisites
 
-    return await load_company_requisites(session)
+    return await load_company_requisites(session, profile_id)
 
 
 def _buyer(customer: Any) -> dict[str, str]:
@@ -237,8 +239,8 @@ def _doc_number(doc: ShipmentDocument) -> str:
 async def _base_context(
     session: AsyncSession, doc: ShipmentDocument
 ) -> dict[str, Any]:
-    seller = await load_seller(session)
     customer = getattr(doc, "customer", None)
+    seller = await load_seller(session, getattr(customer, "company_profile_id", None))
     return {
         "doc": doc,
         "doc_number": _doc_number(doc),

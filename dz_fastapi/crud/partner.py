@@ -1548,6 +1548,7 @@ class CRUDCustomer(CRUDBase[Customer, CustomerCreate, CustomerUpdate]):
         "credit_limit",
         "payment_terms_days",
         "return_window_days",
+        "company_profile_id",
         "description",
         "comment",
         "email_contact",

@@ -92,9 +92,18 @@ async def save_profile(session: AsyncSession, values: dict[str, Any]) -> None:
     await session.commit()
 
 
-async def load_company_requisites(session: AsyncSession) -> dict[str, Any]:
-    """Реквизиты для документов в плоском виде (единые ключи для всех форм)."""
-    data = await get_profile_payload(session)
+async def load_company_requisites(
+    session: AsyncSession, profile_id: int | None = None
+) -> dict[str, Any]:
+    """Реквизиты для документов в плоском виде (единые ключи для всех форм).
+
+    profile_id — другая наша фирма, от имени которой продаём этому клиенту.
+    """
+    row = await session.get(CompanyProfile, profile_id) if profile_id else None
+    data = (
+        {field: getattr(row, field) for field in PROFILE_FIELDS}
+        if row is not None else await get_profile_payload(session)
+    )
     name = data.get("short_name") or data.get("full_name") or ""
     postal = data.get("postal_address") or data.get("legal_address") or ""
     return {

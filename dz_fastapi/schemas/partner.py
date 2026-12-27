@@ -280,6 +280,7 @@ class ProviderUpdate(BaseModel):
 class CustomerBase(ClientBase):
     order_reply_mode: Optional[Literal["standard", "received", "manual"]] = None
     dispatch_calendar: Optional[DispatchCalendar] = None
+    company_profile_id: Optional[int] = None
     legal_name: Optional[str] = Field(default=None, max_length=512)
     one_c_contract_name: Optional[str] = Field(default=None, max_length=255)
     one_c_contract_number: Optional[str] = Field(default=None, max_length=100)
