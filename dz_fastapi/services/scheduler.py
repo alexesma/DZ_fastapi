@@ -104,7 +104,7 @@ from dz_fastapi.services.one_c_enterprise_data_apply import apply_inbox
 from dz_fastapi.services.one_c_enterprise_dispatch import dispatch_next
 from dz_fastapi.services.order_timing import (
     OUTSIDE_WINDOW_SLOW_SECONDS,
-    get_overdue_customer_windows,
+    get_order_watch,
     get_overdue_supplier_responses,
     is_in_any_order_window,
 )
@@ -2600,28 +2600,32 @@ async def check_order_timing_alerts_task(app: FastAPI):
                 return (await session.execute(stmt)).scalar_one_or_none() is not None
 
             # --- Missing customer orders ---
-            missing_orders = await get_overdue_customer_windows(session)
-            for alert in missing_orders:
-                title = f"Заказ не получен: {alert.customer_name}"
+            for row in (await get_order_watch(session))["customers"]:
+                if row["status"] not in ("late", "silent"):
+                    continue
+                title = f"Заказ не получен: {row['customer_name']}"
                 if await _already_notified(title):
                     continue
-                received = alert.received_count
-                expected = alert.expected_count
-                if received > 0:
-                    orders_txt = f"получено {received} из {expected} заказов"
+                if row["status"] == "silent":
+                    # пока не настало обычное время, о молчании не напоминаем
+                    if _now().strftime("%H:%M") <= row["deadline"]:
+                        continue
+                    msg = (
+                        f"Клиент «{row['customer_name']}» не заказывает: пропущено "
+                        f"дней подряд — {row['missed_days']}, последний заказ "
+                        f"{row['last_order_date']}."
+                    )
                 else:
-                    orders_txt = "заказы не получены"
-                msg = (
-                    f"Клиент «{alert.customer_name}» — {orders_txt}. "
-                    f'Окно: {alert.expected_start.strftime("%H:%M")}–'
-                    f'{alert.expected_end.strftime("%H:%M")}.'
-                )
+                    msg = (
+                        f"Клиент «{row['customer_name']}» обычно присылает заказ к "
+                        f"{row['deadline']}, сегодня его ещё нет."
+                    )
                 await notify_admin_all(
                     session,
                     title=title,
                     message=msg,
                     level="warning",
-                    link="/orders",
+                    link="/admin/order-windows",
                     commit=False,
                 )
             await session.commit()

@@ -148,7 +148,7 @@ from dz_fastapi.services.customer_pricelist_jobs import enqueue_job, get_job_sta
 from dz_fastapi.services.email_outbox import customer_pricelist_has_successful_delivery
 from dz_fastapi.services.inventory_stock import ensure_default_warehouse
 from dz_fastapi.services.monitoring import provider_config_intake_problems
-from dz_fastapi.services.order_timing import get_today_order_windows_status
+from dz_fastapi.services.order_timing import get_order_watch
 from dz_fastapi.services.pricelist_explorer import (
     ExplorerFilters,
     explore_pricelist,
@@ -5360,23 +5360,12 @@ async def delete_supplier_response_config(
 @router.get(
     "/admin/order-windows/today",
     tags=["admin", "order-windows"],
-    summary="Today order arrival windows per customer",
+    summary="Контроль заказов оптовых клиентов на сегодня",
 )
 async def get_today_order_windows(
     session: AsyncSession = Depends(get_session),
 ):
-    """
-    Returns today's expected order arrival windows for all customers
-    that have enough historical data, along with their current status.
-    """
-    data = await get_today_order_windows_status(session)
-    from dz_fastapi.core.time import now_moscow as _now
-
-    return {
-        "generated_at": _now().isoformat(),
-        "windows": data,
-    }
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return await get_order_watch(session)
 
 
 # ── Почты клиента для рекламаций ─────────────────────────────────────────

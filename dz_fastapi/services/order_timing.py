@@ -5,6 +5,7 @@ import statistics
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +32,14 @@ RESPONSE_WINDOW_END_MINUTES = 120  # stop checking after 2 hours
 # Outside all windows → reduce polling to this interval (seconds)
 OUTSIDE_WINDOW_SLOW_SECONDS = 20 * 60  # 20 minutes
 
+# Контроль заказов оптовых клиентов
+WATCH_WEEKS = 8
+WATCH_MIN_DAYS = 6  # меньше заказов — не о чем судить
+WATCH_SHARE = 0.6  # заказывал в этот день недели не реже 6 раз из 10
+WATCH_GRACE_MINUTES = 30
+WATCH_SILENT_DAYS = 2  # пропущено ожидаемых дней подряд
+MOSCOW = ZoneInfo("Europe/Moscow")
+
 # After window ends: keep intensive polling for this long (seconds)
 GRACE_PERIOD_SECONDS = 60 * 60  # 1 hour grace period after missed window
 
@@ -47,16 +56,6 @@ class CustomerWindowInfo:
     window_index: int = 0  # 0 = only/morning, 1 = evening
     split_minute: float | None = None
     # minute-of-day divider for 2-window customers
-
-
-@dataclass
-class MissingOrderAlert:
-    customer_id: int
-    customer_name: str
-    expected_start: datetime
-    expected_end: datetime
-    expected_count: int
-    received_count: int
 
 
 @dataclass
@@ -184,12 +183,10 @@ async def compute_customer_order_windows(
     for r in rows:
         if not r.customer_id or not r.received_at:
             continue
-        key = (r.customer_id, r.received_at.weekday())
+        received = _local(r.received_at)
+        key = (r.customer_id, received.weekday())
         entries_by_group[key].append(
-            (
-                float(r.received_at.hour * 60 + r.received_at.minute),
-                r.received_at.date(),
-            )
+            (float(received.hour * 60 + received.minute), received.date())
         )
 
     windows: list[CustomerWindowInfo] = []
@@ -282,52 +279,132 @@ async def is_in_any_order_window(session: AsyncSession) -> bool:
     return False
 
 
-async def get_overdue_customer_windows(
-    session: AsyncSession,
-) -> list[MissingOrderAlert]:
+def _local(moment: datetime) -> datetime:
+    return moment.astimezone(MOSCOW) if moment.tzinfo else moment
+
+
+def _clock(minute: int) -> str:
+    return f"{minute // 60:02d}:{minute % 60:02d}"
+
+
+def build_order_watch(
+    orders: dict[int, list[datetime]],
+    names: dict[int, str],
+    holiday_set: set[date],
+    now: datetime,
+) -> list[dict]:
+    """Кто из регулярных клиентов должен был прислать заказ и не прислал.
+
+    Клиент ждётся в этот день недели, если заказывал в него не реже чем в
+    WATCH_SHARE случаев; праздники не считаются ни ожиданием, ни пропуском.
+    Крайний срок — время, к которому он обычно уже присылает первый заказ.
     """
-    Find customers whose expected window for TODAY has ended but the number of
-    received orders is less than expected.
-    """
-    now = now_moscow()
     today = now.date()
-    weekday = now.weekday()
-    tz = now.tzinfo
-
-    windows = await compute_customer_order_windows(session)
-    alerts: list[MissingOrderAlert] = []
-
-    for w in windows:
-        if w.weekday != weekday:
+    now_minute = now.hour * 60 + now.minute
+    result = []
+    for customer_id, moments in orders.items():
+        first: dict[date, int] = {}
+        for moment in sorted(_local(value) for value in moments):
+            first.setdefault(moment.date(), moment.hour * 60 + moment.minute)
+        past = sorted(day for day in first if day < today)
+        if len(past) < WATCH_MIN_DAYS:
             continue
-        window_end_dt = datetime.combine(today, w.window_end).replace(
-            tzinfo=tz
-        )
-        if now <= window_end_dt:
+        history = [
+            past[0] + timedelta(days=offset)
+            for offset in range((today - past[0]).days)
+        ]
+        working = [day for day in history if day not in holiday_set]
+        shares = {}
+        for weekday in range(7):
+            days = [day for day in working if day.weekday() == weekday][-8:]
+            if len(days) >= 3:
+                shares[weekday] = sum(day in first for day in days) / len(days)
+        usual = {weekday for weekday, share in shares.items() if share >= WATCH_SHARE}
+        if not usual:
             continue
 
-        window_start_dt = datetime.combine(today, w.window_start).replace(
-            tzinfo=tz
-        )
-        received = await _count_orders_in_window(
-            session,
-            customer_id=w.customer_id,
-            window_start_dt=window_start_dt,
-            window_end_dt=window_end_dt,
-        )
-        if received < w.expected_order_count:
-            alerts.append(
-                MissingOrderAlert(
-                    customer_id=w.customer_id,
-                    customer_name=w.customer_name,
-                    expected_start=window_start_dt,
-                    expected_end=window_end_dt,
-                    expected_count=w.expected_order_count,
-                    received_count=received,
-                )
-            )
+        missed = 0  # сколько ожидаемых дней подряд прошло без заказа
+        for day in reversed(working):
+            if day in first:
+                break
+            missed += day.weekday() in usual
+        expected_today = today.weekday() in usual and today not in holiday_set
 
-    return alerts
+        same = [first[day] for day in past if day.weekday() == today.weekday()]
+        minutes = sorted(same if len(same) >= 4 else (first[day] for day in past))
+        deadline = min(
+            minutes[int(0.9 * (len(minutes) - 1))] + WATCH_GRACE_MINUTES, 23 * 60 + 59
+        )
+
+        if today in first:
+            status = "received"
+        elif missed >= WATCH_SILENT_DAYS:
+            status = "silent"
+        elif not expected_today:
+            continue
+        elif now_minute <= deadline:
+            status = "waiting"
+        else:
+            status = "late"
+        result.append({
+            "customer_id": customer_id,
+            "customer_name": names.get(customer_id, f"Клиент #{customer_id}"),
+            "status": status,
+            "usual_time": _clock(minutes[len(minutes) // 2]),
+            "deadline": _clock(deadline),
+            "share": round(shares.get(today.weekday(), 0) * 100),
+            "missed_days": missed,
+            "orders_per_week": round(len(past) / max(1, len(history) / 7), 1),
+            "received_at": _clock(first[today]) if today in first else None,
+            "last_order_date": past[-1].isoformat(),
+        })
+    order = {"silent": 0, "late": 1, "waiting": 2, "received": 3}
+    result.sort(key=lambda row: (
+        order[row["status"]], -row["orders_per_week"], row["customer_name"]
+    ))
+    return result
+
+
+async def get_order_watch(session: AsyncSession) -> dict:
+    """Контроль заказов оптовых клиентов на сегодня.
+
+    Маркетплейсы, розница и бартер не участвуют: их заказы не по расписанию.
+    """
+    from dz_fastapi.models.barter import BarterAccount
+    from dz_fastapi.models.partner import TYPE_PRICES, Customer
+    from dz_fastapi.services.holidays import get_effective_holiday_set
+
+    now = _local(now_moscow())
+    since = now - timedelta(weeks=WATCH_WEEKS)
+    marketplaces = (
+        select(CustomerOrder.customer_id)
+        .where(func.lower(CustomerOrder.external_source).in_(("ozon", "yandex")))
+        .distinct()
+    )
+    rows = (await session.execute(
+        select(CustomerOrder.customer_id, CustomerOrder.received_at, Customer.name)
+        .join(Customer, Customer.id == CustomerOrder.customer_id)
+        .where(
+            CustomerOrder.received_at >= since,
+            CustomerOrder.deleted_at.is_(None),
+            Customer.type_prices == TYPE_PRICES.WHOLESALE,
+            Customer.id.not_in(marketplaces),
+            Customer.id.not_in(select(BarterAccount.customer_id)),
+        )
+    )).all()
+    orders: dict[int, list[datetime]] = defaultdict(list)
+    names = {}
+    for customer_id, received_at, name in rows:
+        orders[customer_id].append(received_at)
+        names[customer_id] = name
+    holiday_set = await get_effective_holiday_set(session, {since.year, now.year})
+    today = now.date()
+    return {
+        "generated_at": now.isoformat(),
+        "non_working_day": today.weekday() >= 5 or today in holiday_set,
+        "holiday": today in holiday_set,
+        "customers": build_order_watch(orders, names, holiday_set, now),
+    }
 
 
 async def get_active_supplier_response_provider_ids(
@@ -392,149 +469,3 @@ async def get_overdue_supplier_responses(
             )
         )
     return alerts
-
-
-async def get_today_order_windows_status(
-    session: AsyncSession,
-) -> list[dict]:
-    """
-    Returns today's order window status per customer (and per sub-window
-    if the customer has both morning and evening windows).
-
-    Each row includes:
-      window_index  – 0 = single/morning, 1 = evening
-      window_label  – None (single), 'Утро', or 'Вечер'
-      status        – 'received' | 'partial' | 'pending' | 'grace' | 'overdue'
-    """
-    now = now_moscow()
-    weekday = now.weekday()
-    current_t = now.time().replace(second=0, microsecond=0)
-    today = now.date()
-    tz = now.tzinfo
-
-    windows = await compute_customer_order_windows(session)
-    today_windows = [w for w in windows if w.weekday == weekday]
-
-    if not today_windows:
-        return []
-
-    # Determine which customers have 2 windows today (for labelling)
-    customers_with_two_windows: set[int] = set()
-    customer_window_counts: dict[int, int] = defaultdict(int)
-    for w in today_windows:
-        customer_window_counts[w.customer_id] += 1
-    for cid, cnt in customer_window_counts.items():
-        if cnt >= 2:
-            customers_with_two_windows.add(cid)
-
-    # Fetch all of today's orders for relevant customers
-    customer_ids = list({w.customer_id for w in today_windows})
-    day_start = datetime.combine(today, time(0, 0)).replace(tzinfo=tz)
-
-    stmt = (
-        select(
-            CustomerOrder.id,
-            CustomerOrder.customer_id,
-            CustomerOrder.received_at,
-        )
-        .where(
-            CustomerOrder.customer_id.in_(customer_ids),
-            CustomerOrder.received_at >= day_start,
-        )
-        .order_by(CustomerOrder.received_at.asc())
-    )
-    order_rows = (await session.execute(stmt)).all()
-
-    # Map customer_id → list of (order_id, received_at)
-    orders_today: dict[int, list[tuple[int, datetime]]] = defaultdict(list)
-    for row in order_rows:
-        orders_today[row.customer_id].append((row.id, row.received_at))
-
-    result = []
-    for w in today_windows:
-        all_customer_orders = orders_today.get(w.customer_id, [])
-
-        # Partition orders to this specific window using split_minute
-        if w.split_minute is not None:
-            split_t = w.split_minute  # minutes since midnight
-            if w.window_index == 0:
-                window_orders = [
-                    (oid, rat)
-                    for oid, rat in all_customer_orders
-                    if rat.hour * 60 + rat.minute <= split_t
-                ]
-            else:
-                window_orders = [
-                    (oid, rat)
-                    for oid, rat in all_customer_orders
-                    if rat.hour * 60 + rat.minute > split_t
-                ]
-        else:
-            window_orders = all_customer_orders
-
-        received_count = len(window_orders)
-        first_order_id = window_orders[0][0] if window_orders else None
-        first_received_at = window_orders[0][1] if window_orders else None
-        last_received_at = window_orders[-1][1] if window_orders else None
-
-        window_end_dt = datetime.combine(today, w.window_end).replace(
-            tzinfo=tz
-        )
-        window_ended = current_t > w.window_end
-
-        if received_count >= w.expected_order_count:
-            status = "received"
-        elif not window_ended:
-            status = "partial" if received_count > 0 else "pending"
-        else:
-            elapsed = (now - window_end_dt).total_seconds()
-            if elapsed <= GRACE_PERIOD_SECONDS:
-                status = "partial" if received_count > 0 else "grace"
-            else:
-                status = "partial" if received_count > 0 else "overdue"
-
-        # Label only if this customer has 2 windows
-        if w.customer_id in customers_with_two_windows:
-            window_label = "Утро" if w.window_index == 0 else "Вечер"
-        else:
-            window_label = None
-
-        result.append(
-            {
-                "customer_id": w.customer_id,
-                "customer_name": w.customer_name,
-                "window_index": w.window_index,
-                "window_label": window_label,
-                "window_start": w.window_start.strftime("%H:%M"),
-                "window_end": w.window_end.strftime("%H:%M"),
-                "sample_count": w.sample_count,
-                "expected_order_count": w.expected_order_count,
-                "received_count": received_count,
-                "status": status,
-                "first_order_received_at": (
-                    first_received_at.isoformat()
-                    if first_received_at
-                    else None
-                ),
-                "last_order_received_at": (
-                    last_received_at.isoformat() if last_received_at else None
-                ),
-                "order_id": first_order_id,
-            }
-        )
-
-    STATUS_ORDER = {
-        "overdue": 0,
-        "grace": 1,
-        "partial": 2,
-        "pending": 3,
-        "received": 4,
-    }
-    result.sort(
-        key=lambda x: (
-            STATUS_ORDER.get(x["status"], 9),
-            x["customer_name"],
-            x["window_index"],
-        )
-    )
-    return result
