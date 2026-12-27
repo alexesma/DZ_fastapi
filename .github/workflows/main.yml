@@ -334,6 +334,9 @@ jobs:
             if curl --fail --silent --max-time 5 http://127.0.0.1:8000/health >/dev/null \
               && curl --fail --silent --max-time 5 http://127.0.0.1:3000/ >/dev/null; then
               echo "DragonZap успешно запущен"
+              # Прошлые образы остаются без тега и забивают диск. Убираем их
+              # только после успешного запуска; сбой очистки деплой не ломает.
+              sudo docker image prune -f </dev/null || true
               exit 0
             fi
             if [ "$i" -eq 60 ]; then
