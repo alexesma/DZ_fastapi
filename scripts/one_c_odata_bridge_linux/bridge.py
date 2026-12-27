@@ -343,9 +343,11 @@ class Bridge:
         return [row for row in self.everything(collection, params) if not row["DeletionMark"]]
 
     def opening_debt(self, job):
-        organizations = self.living("Catalog_Организации")
+        # Долги принадлежат ООО; вторая организация (ИП) в 1С им не мешает.
+        organizations = [row for row in self.living("Catalog_Организации")
+                         if row.get("ЮридическоеФизическоеЛицо") != "ФизическоеЛицо"]
         if len(organizations) != 1:
-            raise ValueError("В 1С должна быть ровно одна организация")
+            raise ValueError("В 1С должно быть ровно одно юридическое лицо")
         organization = organizations[0]["Ref_Key"]
         parties, problems = {}, []
         for card in self.living("Catalog_Контрагенты"):

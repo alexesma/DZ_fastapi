@@ -41,7 +41,12 @@ class _Agent(bridge.Bridge):
 
     def everything(self, collection, params=None):
         if collection == "Catalog_Организации":
-            return [{"Ref_Key": "org", "DeletionMark": False}]
+            return [
+                {"Ref_Key": "org", "DeletionMark": False,
+                 "ЮридическоеФизическоеЛицо": "ЮридическоеЛицо"},
+                {"Ref_Key": "ip", "DeletionMark": False,
+                 "ЮридическоеФизическоеЛицо": "ФизическоеЛицо"},
+            ]
         if collection == "Catalog_Контрагенты":
             return [{"Ref_Key": PARTY, "DeletionMark": False, "ИНН": "7700000000"}]
         return [{"Ref_Key": "contract", "DeletionMark": False, "Owner": PARTY,
