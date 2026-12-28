@@ -59,6 +59,7 @@ from dz_fastapi.api.watchlist import router as watchlist_router
 from dz_fastapi.api.wb import router as wb_router
 from dz_fastapi.api.webchat import router as webchat_router
 from dz_fastapi.api.yandex import router as yandex_router
+from dz_fastapi.api.zzap import router as zzap_router
 from dz_fastapi.core.config import settings
 from dz_fastapi.core.constants import get_upload_dir
 from dz_fastapi.core.db import dispose_engines, get_async_session
@@ -258,6 +259,7 @@ app.include_router(finance_router, dependencies=AUTH_REQUIRED)
 app.include_router(ozon_router)
 app.include_router(yandex_router)
 app.include_router(wb_router)
+app.include_router(zzap_router)
 app.include_router(tiss_router)
 app.include_router(suppliers_api_router)
 app.include_router(emex_router)

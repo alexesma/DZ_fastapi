@@ -1,4 +1,8 @@
-"""Запросы к API продавца Wildberries (токен категорий «Маркетплейс» и «Контент»)."""
+"""Запросы к API продавца Wildberries.
+
+Категории токена: «Маркетплейс», «Контент», «Цены и скидки», «Возвраты
+покупателями», «Вопросы и отзывы», «Финансы».
+"""
 
 import httpx
 from cryptography.fernet import InvalidToken
@@ -10,6 +14,10 @@ from dz_fastapi.services.tiss import _cipher
 MARKET = "https://marketplace-api.wildberries.ru"
 CONTENT = "https://content-api.wildberries.ru"
 COMMON = "https://common-api.wildberries.ru"
+PRICES = "https://discounts-prices-api.wildberries.ru"
+RETURNS = "https://returns-api.wildberries.ru"
+FEEDBACKS = "https://feedbacks-api.wildberries.ru"
+FINANCE = "https://finance-api.wildberries.ru"
 TIMEOUT = 60
 
 
@@ -179,3 +187,94 @@ async def cards(key: str) -> list[dict]:
         if len(batch) < 100 or not found.get("nmID"):
             return rows
         cursor = {"limit": 100, "updatedAt": found.get("updatedAt"), "nmID": found["nmID"]}
+
+
+async def seller_warehouses(key: str) -> list[dict]:
+    return await request(key, "GET", f"{MARKET}/api/v3/warehouses") or []
+
+
+async def send_stocks(key: str, warehouse_id: int, stocks: list[dict]):
+    """stocks: [{"chrtId": …, "amount": …}], не больше тысячи."""
+    await request(key, "PUT", f"{MARKET}/api/v3/stocks/{warehouse_id}", body={"stocks": stocks})
+
+
+async def goods(key: str) -> list[dict]:
+    """Все товары с ценами и скидками."""
+    rows, offset = [], 0
+    while True:
+        data = await request(
+            key, "GET", f"{PRICES}/api/v2/list/goods/filter",
+            params={"limit": 1000, "offset": offset},
+        )
+        batch = (data.get("data") or {}).get("listGoods") or []
+        rows += batch
+        if len(batch) < 1000:
+            return rows
+        offset += len(batch)
+
+
+async def upload_prices(key: str, items: list[dict]) -> dict:
+    data = await request(key, "POST", f"{PRICES}/api/v2/upload/task", body={"data": items})
+    return data.get("data") or {}
+
+
+async def price_task(key: str, task_id: int) -> dict:
+    data = await request(
+        key, "GET", f"{PRICES}/api/v2/history/tasks", params={"uploadID": task_id}
+    )
+    return data.get("data") or {}
+
+
+async def claims(key: str, archive: bool) -> list[dict]:
+    data = await request(
+        key, "GET", f"{RETURNS}/api/v1/claims",
+        params={"is_archive": "true" if archive else "false", "limit": 200},
+    )
+    return data.get("claims") or []
+
+
+async def answer_claim(key: str, claim_id: str, action: str, comment: str | None):
+    await request(
+        key, "PATCH", f"{RETURNS}/api/v1/claim",
+        body={"id": claim_id, "action": action, **({"comment": comment} if comment else {})},
+    )
+
+
+async def reviews(key: str, kind: str, answered: bool) -> list[dict]:
+    """kind: feedbacks (отзывы) или questions (вопросы)."""
+    data = await request(
+        key, "GET", f"{FEEDBACKS}/api/v1/{kind}",
+        params={
+            "isAnswered": "true" if answered else "false",
+            "take": 100, "skip": 0, "order": "dateDesc",
+        },
+    )
+    return (data.get("data") or {}).get(kind) or []
+
+
+async def answer_feedback(key: str, feedback_id: str, text: str):
+    await request(
+        key, "POST", f"{FEEDBACKS}/api/v1/feedbacks/answer",
+        body={"id": feedback_id, "text": text},
+    )
+
+
+async def answer_question(key: str, question_id: str, text: str):
+    await request(
+        key, "PATCH", f"{FEEDBACKS}/api/v1/questions",
+        body={"id": question_id, "answer": {"text": text}, "state": "wbRu"},
+    )
+
+
+async def balance(key: str) -> dict:
+    return await request(key, "GET", f"{FINANCE}/api/v1/account/balance")
+
+
+async def sales_report(key: str, date_from: str, date_to: str) -> list[dict]:
+    """Строки отчёта реализации. WB разрешает один такой запрос в минуту."""
+    data = await request(
+        key, "POST", f"{FINANCE}/api/finance/v1/sales-reports/detailed",
+        body={"dateFrom": date_from, "dateTo": date_to, "limit": 100000, "rrdId": 0},
+    )
+    # 204 без данных приходит пустым словарём
+    return data if isinstance(data, list) else []

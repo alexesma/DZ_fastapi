@@ -68,8 +68,9 @@ async def create_stock_order(session, row: WbSettings, record: WbOrder) -> None:
     )
 
 
-async def load_cards(session, key: str) -> int:
-    found = await wb_market.cards(key)
+async def load_cards(session, key: str, found: list[dict] | None = None) -> int:
+    if found is None:
+        found = await wb_market.cards(key)
     known = {card.nm_id: card for card in (await session.scalars(select(WbCard))).all()}
     for data in found:
         card = known.get(data["nmID"])

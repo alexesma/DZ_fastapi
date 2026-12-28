@@ -4,7 +4,17 @@
 account_id вида «wb:<id продавца>».
 """
 
-from sqlalchemy import JSON, BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+)
 
 from dz_fastapi.core.db import Base
 from dz_fastapi.core.time import now_moscow
@@ -21,6 +31,14 @@ class WbSettings(Base):
     warehouse_id = Column(Integer, ForeignKey("warehouse.id", ondelete="SET NULL"), nullable=True)
     synced_at = Column(DateTime(timezone=True), nullable=True)
     sync_error = Column(String(500), nullable=True)
+    # склад продавца на WB, куда передаём остатки
+    stock_warehouse_id = Column(BigInteger, nullable=True)
+    # откуда берём остаток: "pricelist" (наш прайс) или "warehouse" (склад)
+    stock_mode = Column(String(12), nullable=True)
+    stock_config_id = Column(
+        Integer, ForeignKey("providerpricelistconfig.id", ondelete="SET NULL"), nullable=True
+    )
+    auto_stock = Column(Boolean, nullable=False, default=False)
 
 
 class WbCard(Base):
@@ -33,6 +51,23 @@ class WbCard(Base):
     name = Column(String(500), nullable=True)
     image = Column(String(1000), nullable=True)
     need_kiz = Column(Boolean, nullable=False, default=False)
+
+
+class WbOffer(Base):
+    """Размер карточки WB (chrtId): по нему передаются остатки."""
+
+    __tablename__ = "wb_offers"
+
+    chrt_id = Column(BigInteger, nullable=False, unique=True, index=True)
+    nm_id = Column(BigInteger, nullable=False, index=True)
+    article = Column(String(255), nullable=False, index=True)
+    size = Column(String(64), nullable=True)
+    barcode = Column(String(64), nullable=True)
+    price = Column(Numeric(12, 2), nullable=True)
+    discount = Column(Integer, nullable=True)
+    sent_stock = Column(Integer, nullable=True)
+    sent_at = Column(DateTime(timezone=True), nullable=True)
+    error = Column(String(500), nullable=True)
 
 
 class WbOrder(Base):

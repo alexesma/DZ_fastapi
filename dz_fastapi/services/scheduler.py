@@ -149,8 +149,10 @@ from dz_fastapi.services.telegram_delivery import deliver_telegram_outbox, serve
 from dz_fastapi.services.watchlist import send_watchlist_daily_notifications
 from dz_fastapi.services.watchlist_site import check_watchlist_site
 from dz_fastapi.services.wb_orders import run_wb_orders_task
+from dz_fastapi.services.wb_stock import run_wb_stock_task
 from dz_fastapi.services.yandex_orders import run_yandex_orders_task
 from dz_fastapi.services.yandex_stock import run_yandex_stock_task
+from dz_fastapi.services.zzap import run_zzap_orders_task
 
 logger = logging.getLogger("dz_fastapi")
 EMAIL_NAME_ORDER = os.getenv("EMAIL_NAME_ORDERS")
@@ -1654,9 +1656,18 @@ def start_scheduler(app: FastAPI):
         minutes=10, replace_existing=True, max_instances=1,
     )
 
+    scheduler.add_job(
+        run_zzap_orders_task, "interval", args=[app], id="zzap_orders",
+        minutes=10, replace_existing=True, max_instances=1,
+    )
+
     # работает, только если в настройках включена автоматическая передача
     scheduler.add_job(
         run_yandex_stock_task, "interval", args=[app], id="yandex_stocks",
+        minutes=30, replace_existing=True, max_instances=1,
+    )
+    scheduler.add_job(
+        run_wb_stock_task, "interval", args=[app], id="wb_stocks",
         minutes=30, replace_existing=True, max_instances=1,
     )
 

@@ -143,3 +143,93 @@ async def test_marked_goods_wait_for_the_code(
     sent = [body for _, path, body in wildberries.calls if path.endswith("/meta/sgtin")]
     assert sent == [{"sgtins": [full]}]
     assert (await async_client.get("/wb/batch")).json()["awaiting"] == []
+
+
+async def test_offers_stocks_and_prices(
+    async_client, wildberries, monkeypatch, test_session, created_customers, created_autopart,
+    created_storage,
+):
+    base = wb_market.request
+
+    async def request(key, method, url, *, params=None, body=None):
+        path = url.split(".ru", 1)[1]
+        if path == "/content/v2/get/cards/list":
+            return {"cursor": {}, "cards": [{
+                "nmID": 11, "vendorCode": "HAVALWBTEST1", "title": "Фильтр",
+                "sizes": [{"chrtID": 111, "techSize": "0", "skus": ["2000000001"]}],
+            }]}
+        if path == "/api/v2/list/goods/filter":
+            return {"data": {"listGoods": [{
+                "nmID": 11, "discount": 10, "sizes": [{"sizeID": 111, "price": 2000}],
+            }]}}
+        result = await base(key, method, url, params=params, body=body)
+        if path == "/api/v2/upload/task":
+            return {"data": {"id": 55}}
+        return result
+
+    monkeypatch.setattr(wb_market, "request", request)
+    await prepare(async_client, test_session, created_customers[0], created_autopart,
+                  created_storage)
+    response = await async_client.post("/wb/offers/load")
+    assert response.json() == {"loaded": 1, "linked": 1, "warning": None}, response.text
+    # склад WB ещё не выбран
+    assert (await async_client.post("/wb/stocks/send")).status_code == 502
+    response = await async_client.put(
+        "/wb/stock-settings", json={"warehouse_id": 77, "mode": "warehouse"}
+    )
+    assert response.status_code == 200, response.text
+    row = (await async_client.get("/wb/offers")).json()["items"][0]
+    assert (row["price"], row["discount"], row["sent_stock"]) == (2000.0, 10, None), row
+    result = (await async_client.post("/wb/stocks/send")).json()
+    assert result["sent"] == 1, result
+    sent = [body for _, path, body in wildberries.calls if path == "/api/v3/stocks/77"]
+    row = (await async_client.get("/wb/offers")).json()["items"][0]
+    assert sent == [{"stocks": [{"chrtId": 111, "amount": row["sent_stock"]}]}]
+
+    response = await async_client.post("/wb/prices", json={"items": [{"nm_id": 11, "price": 990}]})
+    assert response.json() == {"task_id": 55, "sent": 1}, response.text
+    assert (await async_client.post(
+        "/wb/prices", json={"items": [{"nm_id": 12, "price": 990}]}
+    )).status_code == 409
+
+
+async def test_returns_reviews_and_money(async_client, wildberries, monkeypatch):
+    base = wb_market.request
+
+    async def request(key, method, url, *, params=None, body=None):
+        path = url.split(".ru", 1)[1]
+        result = await base(key, method, url, params=params, body=body)
+        if path == "/api/v1/claims":
+            return {"claims": [{"id": "c-1", "actions": ["approve1", "rejectcustom"]}]}
+        if path == "/api/v1/feedbacks":
+            return {"data": {"feedbacks": [{"id": "f-1", "text": "Ок", "pros": "Цена"}]}}
+        if path.endswith("/sales-reports/detailed"):
+            return [
+                {"docTypeName": "Продажа", "sellerOperName": "Продажа", "forPay": "900",
+                 "retailAmount": "1000"},
+                {"docTypeName": "Возврат", "sellerOperName": "Возврат", "forPay": "90",
+                 "retailAmount": "100"},
+                {"sellerOperName": "Логистика", "deliveryService": "50"},
+            ]
+        return result
+
+    monkeypatch.setattr(wb_market, "request", request)
+    await async_client.put("/wb/key", json={"key": "wb-secret-token"})
+
+    assert (await async_client.get("/wb/returns")).json()[0]["actions"][0] == "approve1"
+    assert (await async_client.post(
+        "/wb/returns/answer", json={"id": "c-1", "action": "rejectcustom", "comment": "нет"}
+    )).status_code == 422
+    assert (await async_client.post(
+        "/wb/returns/answer", json={"id": "c-1", "action": "approve1"}
+    )).status_code == 200
+    assert (await async_client.get("/wb/reviews")).json()[0]["text"] == "Ок\nПлюсы: Цена"
+    assert (await async_client.post(
+        "/wb/reviews/answer", json={"kind": "questions", "id": "q-1", "text": "Да"}
+    )).status_code == 200
+    assert ("PATCH", "/api/v1/questions",
+            {"id": "q-1", "answer": {"text": "Да"}, "state": "wbRu"}) in wildberries.calls
+    total = (await async_client.get(
+        "/wb/money", params={"date_from": "2026-12-01", "date_to": "2026-12-20"}
+    )).json()["total"]
+    assert (total["for_pay"], total["logistics"], total["result"]) == (810.0, 50.0, 760.0)
