@@ -139,7 +139,6 @@ async def orders(
             "comment": row.payload.get("comment"),
             "response": row.payload.get("response"),
             "customer_order_id": row.customer_order_id,
-            "released": row.released,
             "error": row.error,
         } for row in rows],
     }
@@ -164,15 +163,6 @@ async def take(code_order: int, session: AsyncSession = Depends(get_session)):
         raise HTTPException(409, str(error)) from None
     await session.commit()
     return {"customer_order_id": order_id}
-
-
-@router.post("/orders/{code_order}/release")
-async def release(code_order: int, session: AsyncSession = Depends(get_session)):
-    """Не держать товар: складской заказ закроется в обычный срок."""
-    order = await known_order(session, code_order)
-    order.released = True
-    await session.commit()
-    return {"released": True}
 
 
 class Status(BaseModel):

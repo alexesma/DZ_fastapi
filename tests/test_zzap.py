@@ -1,11 +1,14 @@
 """ZZap: загрузка розничных заказов, комплектация и статус."""
 
+from datetime import timedelta
+
 from sqlalchemy import select
 
+from dz_fastapi.core.time import now_moscow
 from dz_fastapi.models.inventory import StockByLocation, Warehouse
 from dz_fastapi.models.partner import TYPE_PRICES, CustomerOrder, StockOrder
 from dz_fastapi.services import zzap
-from dz_fastapi.services.stock_order_expiry import _open_marketplace_orders
+from dz_fastapi.services.stock_order_expiry import close_expired_stock_orders
 
 
 async def test_retail_order_is_taken_to_assembly(
@@ -54,15 +57,16 @@ async def test_retail_order_is_taken_to_assembly(
     await test_session.commit()
     assert (await async_client.put("/zzap/settings", json=settings)).status_code == 200
 
-    assert (await async_client.post("/zzap/sync")).json() == {"loaded": 1, "new": 1}
-    assert (await async_client.post("/zzap/sync")).json() == {"loaded": 1, "new": 0}
-    response = await async_client.post("/zzap/orders/1234567176/take")
-    assert response.status_code == 200, response.text
+    assert (await async_client.post("/zzap/sync")).json() == {
+        "loaded": 1, "new": 1, "taken": 1
+    }
+    assert (await async_client.post("/zzap/sync")).json() == {
+        "loaded": 1, "new": 0, "taken": 0
+    }
     assert (await async_client.post("/zzap/orders/1234567176/take")).status_code == 409
     created = (await test_session.scalars(select(CustomerOrder))).one()
     assert (created.external_source, created.order_number) == ("zzap", "1234567176")
     assert (await test_session.scalars(select(StockOrder))).one().customer_id == customer_id
-    assert created.id in await _open_marketplace_orders(test_session)
 
     response = await async_client.post(
         "/zzap/orders/1234567176/status", json={"code_track": 5, "comment": "Ждём"}
@@ -70,5 +74,11 @@ async def test_retail_order_is_taken_to_assembly(
     assert response.json() == {"status": "Готов"}, response.text
     assert ("POST", "/orders/1234567176/status",
             {"code_track": 5, "response": "Ждём"}) in calls
-    await async_client.post("/zzap/orders/1234567176/release")
-    assert created.id not in await _open_marketplace_orders(test_session)
+    # резерв живёт до конца следующего рабочего дня, как у остальных
+    assert (await close_expired_stock_orders(test_session))["orders"] == 0
+    later = now_moscow() + timedelta(days=30)
+    assert (await close_expired_stock_orders(test_session, now=later))["expired_quantity"] == 2
+
+    # выполненный на ZZap заказ в комплектацию не попадает
+    order.update(code_order=1234567177, code_track=11)
+    assert (await async_client.post("/zzap/sync")).json()["taken"] == 0

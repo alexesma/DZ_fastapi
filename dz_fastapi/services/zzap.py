@@ -29,6 +29,8 @@ logger = logging.getLogger("dz_fastapi")
 BASE = "https://b52-api.zzap.pro/api/client/v1"
 INTERVAL = 3.0
 ACCOUNT = "zzap"
+# выполнен, получен, архив, отменён покупателем или продавцом
+CLOSED_TRACKS = {11, 153, 169, 10, 142}
 
 _lock = asyncio.Lock()
 _last_request = 0.0
@@ -140,7 +142,7 @@ async def sync_orders(session, days: int = 14) -> dict:
         code = int(data["code_order"])
         order = known.get(code)
         if order is None:
-            order = known[code] = ZzapOrder(code_order=code, released=False)
+            order = known[code] = ZzapOrder(code_order=code)
             session.add(order)
             new += 1
         order.partnumber = str(data.get("partnumber") or "")[:255]
@@ -151,9 +153,33 @@ async def sync_orders(session, days: int = 14) -> dict:
         order.status_name = str(data.get("class_track") or "")[:255] or None
         order.ordered_at = str(data.get("create_date") or "")[:32] or None
         order.payload = data
+    taken = await _take_open(session, row, list(known.values()))
     row.synced_at, row.sync_error = now_moscow(), None
     await session.commit()
-    return {"loaded": len(found), "new": new}
+    return {"loaded": len(found), "new": new, "taken": taken}
+
+
+async def _take_open(session, row: ZzapSettings, orders: list[ZzapOrder]) -> int:
+    """Действующие заказы сразу в комплектацию. Резерв снимается по общему сроку."""
+    if not row.customer_id or not row.warehouse_id:
+        return 0
+    await session.flush()
+    waiting = [
+        order.code_order for order in orders
+        if order.code_track not in CLOSED_TRACKS and not order.customer_order_id
+    ]
+    taken = 0
+    for code in waiting:
+        try:
+            async with session.begin_nested():
+                await take(session, code)
+            taken += 1
+        except ValueError as error:
+            order = await session.scalar(
+                select(ZzapOrder).where(ZzapOrder.code_order == code)
+            )
+            order.error = str(error)[:500]
+    return taken
 
 
 def offer_id(order: ZzapOrder) -> str:
@@ -209,7 +235,7 @@ async def take(session, code_order: int) -> int:
             "payload": {"zzap_code_order": order.code_order},
         }],
     )
-    order.error, order.released = None, False
+    order.error = None
     return order.customer_order_id
 
 

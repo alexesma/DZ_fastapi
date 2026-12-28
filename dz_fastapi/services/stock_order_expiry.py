@@ -27,7 +27,6 @@ from dz_fastapi.models.partner import (
 )
 from dz_fastapi.models.wb import WbOrder
 from dz_fastapi.models.yandex import YandexOrder
-from dz_fastapi.models.zzap import ZzapOrder
 from dz_fastapi.services.customer_order_closing import (
     _REAL_SHIPMENT,
     _shipped_by_item,
@@ -54,11 +53,7 @@ async def _open_marketplace_orders(session) -> set[int]:
             WbOrder.wb_status.is_(None) | WbOrder.wb_status.not_in(CANCELLED_BY_WB),
         )
     )
-    # розницу ZZap держим, пока пользователь сам не снял её с комплектации
-    zzap = await session.scalars(
-        select(ZzapOrder.customer_order_id).where(ZzapOrder.released.is_(False))
-    )
-    return {*ozon.all(), *yandex.all(), *wb.all(), *zzap.all()} - {None}
+    return {*ozon.all(), *yandex.all(), *wb.all()} - {None}
 
 
 async def close_expired_stock_orders(session, *, now=None) -> dict:
