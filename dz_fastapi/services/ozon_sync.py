@@ -69,7 +69,10 @@ async def sync_dataset(
         )
     now = datetime.now(timezone.utc)
     if dataset in {Dataset.PRODUCTS, Dataset.WAREHOUSES}:
-        await session.execute(delete(OzonRecord).where(*scope(account, dataset)))
+        # Только пропавшие: у оставшихся сохраняется «Цена для Ozon».
+        await session.execute(delete(OzonRecord).where(
+            *scope(account, dataset), OzonRecord.external_id.not_in(list(items)),
+        ))
     rows = [
         dict(account_id=account, dataset=dataset.value, external_id=key, status=status_value,
              payload=payload, synced_at=now)

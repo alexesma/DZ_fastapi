@@ -303,6 +303,7 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
             association.pricelist_id == pricelist_id,
             association.autopart_id.in_(
                 [member for group in groups.values() for member in group]
+                + ([autopart_id] if kit else [])
             ),
         ))).mappings().all()
     if not rows:
@@ -327,7 +328,12 @@ async def incoming_price_stock(session, config, pricelist_id, autopart_id, brand
         # Обычной карточке предлагаем сумму по кроссам; деталь комплекта
         # отгружается одним артикулом, поэтому там берём наибольший.
         available.append(best // per_kit if kit else total)
-    return min(2**31 - 1, *available)
+    ready = 0
+    if kit and autopart_id in quantities:
+        # Собранные наборы стоят в прайсе отдельной строкой, сверх россыпи.
+        pending = await unshipped_quantity(session, autopart_id)
+        ready = max(0, int(quantities[autopart_id]) - pending - settings.ozon_stock_buffer)
+    return min(2**31 - 1, ready + min(available))
 
 
 async def available_for_ozon(session, autopart_id: int, warehouse_id: int) -> int | None:
