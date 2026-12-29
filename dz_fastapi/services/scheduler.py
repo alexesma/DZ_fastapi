@@ -1686,7 +1686,7 @@ def start_scheduler(app: FastAPI):
     # работает, только если ежедневная отправка включена на странице Ozon
     scheduler.add_job(
         run_ozon_price_task, "cron", args=[app], id="ozon_publish_prices",
-        hour=9, minute=10, replace_existing=True, max_instances=1,
+        hour="9,13,17", minute=10, replace_existing=True, max_instances=1,
     )
     if settings.ozon_auto_finance:
         scheduler.add_job(
