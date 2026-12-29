@@ -444,6 +444,37 @@ async def pending_stock_order_quantity(session, autopart_id):
     )
 
 
+async def kit_stock_view(session, account: str, kit_id: int, kit, warehouse_id):
+    """Для карточки: сколько наборов уйдёт в Ozon и что есть из состава.
+
+    Источник тот же, что и при отправке остатков: склад или входящий прайс.
+    """
+    source = await stock_source(session, account)
+    error = None
+    if source.mode == "pricelist":
+        from dz_fastapi.services.process import load_provider_filter_brand_aliases
+
+        config, latest, error = await incoming_price(session, source.provider_config_id)
+        aliases = await load_provider_filter_brand_aliases(session)
+
+        async def count(part_id, parts=()):
+            if error:
+                return 0
+            return await incoming_price_stock(
+                session, config, latest.id, part_id, aliases, parts,
+            )
+
+        total = await count(kit_id, kit)
+        components = [(part_id, await count(part_id), per_kit) for part_id, per_kit in kit]
+    else:
+        total = await warehouse_kit_stock(session, kit, warehouse_id) if warehouse_id else 0
+        components = []
+        for part_id, per_kit in kit:
+            free = (await stock_donor(session, part_id, warehouse_id))[1] if warehouse_id else 0
+            components.append((part_id, free or 0, per_kit))
+    return {"source": source.mode, "error": error, "total": total, "components": components}
+
+
 async def publish_ozon_stock(app, account: str) -> None:
     if not settings.ozon_allow_stock_writes:
         return

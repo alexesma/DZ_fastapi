@@ -58,6 +58,7 @@ from dz_fastapi.services.ozon_auto_stock import (
     group_stock,
     incoming_price,
     invalidate_stock_publication,
+    kit_stock_view,
     own_price,
     stock_donor,
     stock_source,
@@ -1086,12 +1087,34 @@ async def donor_prices(session, rows):
     return result
 
 
+async def kit_donor(session, account, autopart_id, kit, warehouse_id):
+    """Набор на складе отдельным товаром не лежит: показываем его состав."""
+    view = await kit_stock_view(session, account, autopart_id, kit, warehouse_id)
+    variants = []
+    for part_id, free, per_kit in view["components"]:
+        row = (await session.execute(
+            select(AutoPart.id, AutoPart.oem_number, Brand.name.label("brand"))
+            .join(Brand, Brand.id == AutoPart.brand_id).where(AutoPart.id == part_id)
+        )).mappings().one()
+        variants.append({
+            **row, "free": free, "per_kit": per_kit,
+            "own_price": await own_price(session, part_id),
+        })
+    return {
+        "id": autopart_id, "kit": True, "source": view["source"], "error": view["error"],
+        "total": view["total"], "variants": variants,
+    }
+
+
 @router.get("/stock-donor")
 async def get_stock_donor(
     autopart_id: int = Query(gt=0), session: AsyncSession = Depends(get_session),
 ):
-    account_id()
+    account = account_id()
     warehouse_id = settings.ozon_fbs_warehouse_id
+    kit = await kit_components(session, autopart_id)
+    if kit:
+        return await kit_donor(session, account, autopart_id, kit, warehouse_id)
     donor_id, free = autopart_id, None
     if warehouse_id:
         donor_id, free = await stock_donor(session, autopart_id, warehouse_id)
