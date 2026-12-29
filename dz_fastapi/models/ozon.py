@@ -1,6 +1,7 @@
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -56,6 +57,18 @@ class OzonStockConfig(Base):
         Integer, ForeignKey("providerpricelistconfig.id", ondelete="SET NULL"), nullable=True,
     )
     offer_ids = Column(JSON, nullable=False)
+
+
+class OzonPriceConfig(Base):
+    """Ежедневная отправка «Цены для Ozon» и итог последнего запуска."""
+
+    __tablename__ = "ozon_price_configs"
+    id = None
+
+    account_id = Column(String(64), primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=False)
+    last_run_at = Column(DateTime(timezone=True), nullable=True)
+    last_result = Column(JSON, nullable=True)
 
 
 class OzonFulfillment(Base):

@@ -110,6 +110,7 @@ from dz_fastapi.services.order_timing import (
 )
 from dz_fastapi.services.ozon_automation import run_ozon_fbs_task, run_ozon_stock_task
 from dz_fastapi.services.ozon_carriage import run_ozon_carriage_task
+from dz_fastapi.services.ozon_prices import run_ozon_price_task
 from dz_fastapi.services.ozon_sync import sync_ozon_finance_task, sync_ozon_orders_task
 from dz_fastapi.services.partssoft_exchange import process_product_outbox, sync_partssoft_documents
 from dz_fastapi.services.partssoft_order_reconciliation import (
@@ -1682,6 +1683,11 @@ def start_scheduler(app: FastAPI):
             run_ozon_stock_task, "interval", args=[app], id="ozon_publish_stock",
             minutes=5, replace_existing=True, max_instances=1,
         )
+    # работает, только если ежедневная отправка включена на странице Ozon
+    scheduler.add_job(
+        run_ozon_price_task, "cron", args=[app], id="ozon_publish_prices",
+        hour=9, minute=10, replace_existing=True, max_instances=1,
+    )
     if settings.ozon_auto_finance:
         scheduler.add_job(
             sync_ozon_finance_task, "cron", args=[app], id="ozon_refresh_finance",

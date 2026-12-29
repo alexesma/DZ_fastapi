@@ -4,10 +4,12 @@ from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
 
-from dz_fastapi.models.ozon import OzonOfferLink, OzonRecord
+from dz_fastapi.core.config import settings
+from dz_fastapi.models.ozon import OzonOfferLink, OzonPriceConfig, OzonRecord
 from dz_fastapi.models.partner import CustomerPriceListExportRow
-from dz_fastapi.services.ozon_seller import Dataset
-from dz_fastapi.services.ozon_sync import scope
+from dz_fastapi.services.notifications import notify_admin_all
+from dz_fastapi.services.ozon_seller import Dataset, OzonError
+from dz_fastapi.services.ozon_sync import OzonBusy, lock, open_seller, scope
 
 CENT = Decimal("0.01")
 
@@ -103,3 +105,80 @@ async def customer_list_prices(session, account, pricelist_id, offer_ids):
         for part_id, price in rows:
             prices[part_id].add(rubles(price))
     return links, prices
+
+
+# Большой скачок чаще всего ошибка в цене, а не переоценка.
+MAX_PRICE_JUMP = Decimal("0.2")
+
+
+async def publish_saved_prices(session, client, account) -> dict:
+    """Отправить «Цену для Ozon» там, где она отличается от цены в Ozon."""
+    rows = (await session.execute(select(
+        OzonRecord.external_id, OzonRecord.local_price,
+    ).where(
+        *scope(account, Dataset.PRODUCTS), OzonRecord.local_price.is_not(None),
+    ).order_by(OzonRecord.id))).all()
+    result = {"total": len(rows), "sent": 0, "unchanged": 0, "held": [], "failed": []}
+    for offset in range(0, len(rows), 100):
+        batch = dict(rows[offset:offset + 100])
+        remote = await current_price_by_offer(client, list(batch))
+        items = []
+        for offer, price in batch.items():
+            price = rubles(price)
+            current = rubles(remote.get(offer, {}).get("price"))
+            if current is None or remote[offer].get("currency_code") != "RUB":
+                result["failed"].append({"offer_id": offer, "error": "нет цены в Ozon"})
+            elif current == price:
+                result["unchanged"] += 1
+            elif abs(price - current) > current * MAX_PRICE_JUMP:
+                result["held"].append(
+                    {"offer_id": offer, "current": str(current), "new": str(price)}
+                )
+            else:
+                items.append({
+                    "offer_id": offer, "currency_code": "RUB", "price": str(price),
+                    "auto_action_enabled": "UNKNOWN", "price_strategy_enabled": "UNKNOWN",
+                })
+        if not items:
+            continue
+        replies = {row.get("offer_id"): row for row in await client.set_prices(items)}
+        for item in items:
+            reply = replies.get(item["offer_id"], {})
+            if reply.get("updated") is True:
+                result["sent"] += 1
+                continue
+            errors = reply.get("errors") or []
+            text = "; ".join(str(e.get("message") or e.get("code")) for e in errors)
+            result["failed"].append(
+                {"offer_id": item["offer_id"], "error": text or "Ozon не принял цену"}
+            )
+    return result
+
+
+async def run_ozon_price_task(app) -> None:
+    account = settings.ozon_client_id.strip()
+    if not account or not settings.ozon_allow_product_writes:
+        return
+    async with app.state.session_factory() as session:
+        config = await session.get(OzonPriceConfig, account)
+        if config is None or not config.enabled:
+            return
+        try:
+            await lock(session, account, Dataset.PRODUCTS)
+            async with open_seller(account) as client:
+                result = await publish_saved_prices(session, client, account)
+        except (OzonBusy, OzonError, TimeoutError) as exc:
+            result = {"error": str(exc)[:300] or "Ozon не ответил вовремя"}
+        config.last_run_at = datetime.now(timezone.utc)
+        config.last_result = result
+        problems = [row["offer_id"] for row in result.get("held", []) + result.get("failed", [])]
+        if problems or result.get("error"):
+            await notify_admin_all(
+                session, title="Ozon: не все цены отправлены",
+                message=result.get("error") or (
+                    f"Не отправлено: {len(problems)} — {', '.join(problems[:5])}. "
+                    "Скачок больше 20% отправляйте вручную из карточки товара."
+                ),
+                level="warning", link="/ozon", commit=False,
+            )
+        await session.commit()

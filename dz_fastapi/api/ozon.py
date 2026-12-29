@@ -39,6 +39,7 @@ from dz_fastapi.models.ozon import (
     OzonOfferLink,
     OzonPackagePosting,
     OzonPayoutLink,
+    OzonPriceConfig,
     OzonRecord,
     OzonReturnLink,
     OzonStockConfig,
@@ -1186,6 +1187,37 @@ async def import_ozon_prices_excel(
                 updated += 1
         await session.commit()
     return {"updated": updated, "unchanged": len(prices) - updated}
+
+
+class AutoPriceChange(BaseModel):
+    enabled: bool
+
+
+@router.get("/prices/auto")
+async def get_auto_prices(session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    config = await session.get(OzonPriceConfig, account)
+    saved = await session.scalar(select(func.count()).select_from(OzonRecord).where(
+        *scope(account, Dataset.PRODUCTS), OzonRecord.local_price.is_not(None),
+    ))
+    return {
+        "enabled": bool(config and config.enabled),
+        "writes": settings.ozon_allow_product_writes,
+        "saved_prices": saved,
+        "last_run_at": config.last_run_at if config else None,
+        "last_result": config.last_result if config else None,
+    }
+
+
+@router.put("/prices/auto")
+async def set_auto_prices(data: AutoPriceChange, session: AsyncSession = Depends(get_session)):
+    account = account_id()
+    stmt = insert(OzonPriceConfig).values(account_id=account, enabled=data.enabled)
+    await session.execute(stmt.on_conflict_do_update(
+        index_elements=[OzonPriceConfig.account_id], set_={"enabled": data.enabled},
+    ))
+    await session.commit()
+    return await get_auto_prices(session)
 
 
 @router.post("/prices/preview")
