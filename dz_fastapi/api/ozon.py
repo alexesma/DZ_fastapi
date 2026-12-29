@@ -94,7 +94,7 @@ from dz_fastapi.services.ozon_price_workbook import (
     build_price_workbook,
     read_price_workbook,
 )
-from dz_fastapi.services.ozon_prices import import_current_prices, price_preview
+from dz_fastapi.services.ozon_prices import import_current_prices, price_preview, publish_and_record
 from dz_fastapi.services.ozon_seller import MOSCOW, Dataset, OzonError, compact_record, objects
 from dz_fastapi.services.ozon_split import package_postings
 from dz_fastapi.services.ozon_sync import (
@@ -1216,6 +1216,21 @@ async def set_auto_prices(data: AutoPriceChange, session: AsyncSession = Depends
     await session.execute(stmt.on_conflict_do_update(
         index_elements=[OzonPriceConfig.account_id], set_={"enabled": data.enabled},
     ))
+    await session.commit()
+    return await get_auto_prices(session)
+
+
+@router.post("/prices/auto/run")
+async def run_auto_prices(session: AsyncSession = Depends(get_session)):
+    if not settings.ozon_allow_product_writes:
+        raise HTTPException(403, "Изменение цен Ozon отключено на сервере.")
+    account = account_id()
+    config = await session.get(OzonPriceConfig, account)
+    if config is None:
+        config = OzonPriceConfig(account_id=account, enabled=False)
+        session.add(config)
+    with translate_ozon_errors():
+        await publish_and_record(session, config)
     await session.commit()
     return await get_auto_prices(session)
 

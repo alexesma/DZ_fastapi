@@ -155,6 +155,17 @@ async def publish_saved_prices(session, client, account) -> dict:
     return result
 
 
+async def publish_and_record(session, config) -> dict:
+    """Отправить цены и запомнить итог: и по расписанию, и по кнопке."""
+    account = config.account_id
+    await lock(session, account, Dataset.PRODUCTS)
+    async with open_seller(account) as client:
+        result = await publish_saved_prices(session, client, account)
+    config.last_run_at = datetime.now(timezone.utc)
+    config.last_result = result
+    return result
+
+
 async def run_ozon_price_task(app) -> None:
     account = settings.ozon_client_id.strip()
     if not account or not settings.ozon_allow_product_writes:
@@ -164,13 +175,11 @@ async def run_ozon_price_task(app) -> None:
         if config is None or not config.enabled:
             return
         try:
-            await lock(session, account, Dataset.PRODUCTS)
-            async with open_seller(account) as client:
-                result = await publish_saved_prices(session, client, account)
+            result = await publish_and_record(session, config)
         except (OzonBusy, OzonError, TimeoutError) as exc:
             result = {"error": str(exc)[:300] or "Ozon не ответил вовремя"}
-        config.last_run_at = datetime.now(timezone.utc)
-        config.last_result = result
+            config.last_run_at = datetime.now(timezone.utc)
+            config.last_result = result
         problems = [row["offer_id"] for row in result.get("held", []) + result.get("failed", [])]
         if problems or result.get("error"):
             await notify_admin_all(
