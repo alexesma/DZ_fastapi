@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from dz_fastapi.core.time import now_moscow
-from dz_fastapi.models.ozon import OzonRecord
+from dz_fastapi.models.ozon import OzonOfferLink, OzonRecord, OzonStockConfig
 from dz_fastapi.services import ozon_auto_stock
 from dz_fastapi.services.ozon_prices import publish_saved_prices
 from dz_fastapi.services.ozon_seller import Dataset
@@ -53,3 +53,17 @@ async def test_kit_stock_view_counts_full_sets(test_session, monkeypatch):
 
     assert view["total"] == 8
     assert view["components"] == [(1, 70, 8), (2, 9, 1)]
+
+
+async def test_all_offers_mode_takes_every_mapped_offer(test_session, created_autopart):
+    test_session.add(OzonOfferLink(
+        account_id="1", offer_id="mapped", autopart_id=created_autopart.id, vat_rate=0,
+    ))
+    test_session.add(OzonStockConfig(
+        account_id="1", mode="warehouse", offer_ids=[], all_offers=True,
+    ))
+    await test_session.flush()
+
+    source = await ozon_auto_stock.stock_source(test_session, "1")
+
+    assert source.offers == {"mapped"}

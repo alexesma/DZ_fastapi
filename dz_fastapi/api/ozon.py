@@ -617,6 +617,7 @@ class StockSourceChange(BaseModel):
     mode: Literal["warehouse", "pricelist"]
     provider_config_id: int | None = Field(default=None, gt=0)
     offer_ids: list[str] = Field(max_length=2000)
+    all_offers: bool = False
 
     @model_validator(mode="after")
     def validate_source(self):
@@ -635,7 +636,8 @@ async def get_stock_config(session: AsyncSession = Depends(get_session)):
     source = await stock_source(session, account_id())
     return {
         "mode": source.mode, "provider_config_id": source.provider_config_id,
-        "offer_ids": sorted(source.offers), "stock_buffer": settings.ozon_stock_buffer,
+        "offer_ids": sorted(source.offers), "all_offers": source.all_offers,
+        "stock_buffer": settings.ozon_stock_buffer,
         "automatic": auto_fbs_ready() and settings.ozon_allow_stock_writes,
     }
 
@@ -661,7 +663,8 @@ async def set_stock_config(data: StockSourceChange, session: AsyncSession = Depe
         config, latest, error = await incoming_price(session, provider_config_id)
         if config is None or latest is None or error:
             raise HTTPException(422, error or "В выбранном источнике нет загруженного прайса")
-    if data.offer_ids:
+    # в режиме «все товары» список не действует и может быть длинным
+    if data.offer_ids and not data.all_offers:
         mapped = set((await session.scalars(select(OzonOfferLink.offer_id).where(
             OzonOfferLink.account_id == account, OzonOfferLink.offer_id.in_(data.offer_ids),
         ))).all())
@@ -671,12 +674,13 @@ async def set_stock_config(data: StockSourceChange, session: AsyncSession = Depe
     stmt = insert(OzonStockConfig).values(
         account_id=account, mode=data.mode,
         provider_config_id=provider_config_id, offer_ids=data.offer_ids,
+        all_offers=data.all_offers,
     )
     await session.execute(stmt.on_conflict_do_update(
         index_elements=[OzonStockConfig.account_id],
         set_={
             "mode": stmt.excluded.mode, "provider_config_id": stmt.excluded.provider_config_id,
-            "offer_ids": stmt.excluded.offer_ids,
+            "offer_ids": stmt.excluded.offer_ids, "all_offers": stmt.excluded.all_offers,
         },
     ))
     await session.commit()

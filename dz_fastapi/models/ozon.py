@@ -57,6 +57,8 @@ class OzonStockConfig(Base):
         Integer, ForeignKey("providerpricelistconfig.id", ondelete="SET NULL"), nullable=True,
     )
     offer_ids = Column(JSON, nullable=False)
+    # Обновлять все сопоставленные товары, а не только перечисленные
+    all_offers = Column(Boolean, nullable=False, default=False, server_default="false")
 
 
 class OzonPriceConfig(Base):

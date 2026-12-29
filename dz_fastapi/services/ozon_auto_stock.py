@@ -66,13 +66,21 @@ class StockSource:
     mode: str
     provider_config_id: int | None
     offers: frozenset[str]
+    all_offers: bool = False
 
 
 async def stock_source(session, account: str) -> StockSource:
     config = await session.get(OzonStockConfig, account)
     if config is None:
         return StockSource("warehouse", None, frozenset(auto_stock_offers()))
-    return StockSource(config.mode, config.provider_config_id, frozenset(config.offer_ids))
+    offers = config.offer_ids
+    if config.all_offers:
+        offers = await session.scalars(
+            select(OzonOfferLink.offer_id).where(OzonOfferLink.account_id == account)
+        )
+    return StockSource(
+        config.mode, config.provider_config_id, frozenset(offers), config.all_offers,
+    )
 
 
 def business_days_since(day, today) -> int:
